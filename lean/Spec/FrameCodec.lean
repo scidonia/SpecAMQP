@@ -1,4 +1,5 @@
 import Harness.Runner
+import Spec.Codec.Json
 import Spec.Frame
 
 /-!

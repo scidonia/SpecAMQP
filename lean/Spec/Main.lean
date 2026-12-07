@@ -1,5 +1,6 @@
 import Harness.Runner
 import Spec.Codec
+import Spec.Codec.Json
 import Spec.FrameCodec
 import Spec.Message
 import Spec.SessionCodec

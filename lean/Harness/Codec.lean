@@ -1,3 +1,4 @@
+import Harness.Octets
 import Lean.Data.Json
 
 /-!
@@ -15,8 +16,6 @@ therefore identical for both artefacts by construction.
 -/
 
 namespace SpecAMQP.Harness
-
-abbrev Octets := Array UInt8
 
 /-- Octets to a corpus value, and back, for one artefact.
 
