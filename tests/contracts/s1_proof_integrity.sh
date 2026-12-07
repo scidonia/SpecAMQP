@@ -23,9 +23,10 @@
 #   3. generated modules are out of scope by construction — the scan names the
 #      directories it covers, so an omission is visible rather than implied. The
 #      scope does include `lean/Harness`; only `lean/Generated` is excluded.
-#   **Every clause reports on every run: a failure is recorded and the gate continues,
-#   so one red clause does not hide the later ones.** A success line is printed only
-#   when the clauses before it passed, so a green clause 1 is not evidence about clause 2.
+#   **Failures reported through `problem()` accumulate; those recorded failures do
+#   not stop later clauses on their own, but an unhandled shell failure may terminate
+#   the script early.** A success line is printed only when the clauses before it
+#   passed, so a green clause 1 is not evidence about clause 2.
 #   4. the whole package builds. Every other gate here — this one included until
 #      now — builds *named* targets, and a text scan cannot see an unclosed goal,
 #      so a proof module that does not compile is invisible to all of them until
@@ -58,7 +59,8 @@ die() {
 problems=0
 last_problems=0
 
-# A clause failure is recorded and the gate continues, so every clause reports on every run.
+# Failures reported through `problem()` accumulate; those recorded failures do not stop
+# later clauses on their own, but an unhandled shell failure may terminate the script early.
 problem() { printf 'problem: %s\n' "$1" >&2; problems=$((problems + 1)); }
 
 # A note states that the checks before it passed. It says so only if they did, because a
