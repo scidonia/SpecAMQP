@@ -56,6 +56,10 @@ proved is the point of that track's record.
   import `Transport`, so the boundary stays a property of the directory rather than a reading
   of two files — which is why R1's loopback binaries live outside it in `scripts/loopback/`,
   under a `lean_lib` whose `srcDir` points there.
+- `lean/Client/` — the client engine's pure layer: the freeform message model and, as items
+  land, the client's state, broker-profile vocabulary and emitters. It imports `lean/Spec/` and
+  not the proof tree, is unproved, and is planned and evidenced in `ROADMAP.md`; it is not part
+  of the specification and not covered by the endpoint conformance proof.
 - `packages/amqp-leanin/` (planned) — the LeanIn adapter for the client: socket, TLS,
   runtime, mailboxes, and service host. It is a separate Lake package, unproved IO code,
   and not part of the root `lake build`.

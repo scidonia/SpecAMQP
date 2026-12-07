@@ -15,7 +15,7 @@ between them means one has misread the standard.
 - **24 test corpora**, replayed step by step against the specification's executable semantics and against the
   reference implementation, comparing each step's verdict and the condition behind every refusal.
 - **19 gates** in `tests/contracts/`, each a script with a pass/fail exit status, runnable offline.
-- **76 Lean modules**, and an endpoint in `lean/Impl/` compiled by Lean's own C backend whose protocol core
+- **A Lean module tree**, and an endpoint in `lean/Impl/` compiled by Lean's own C backend whose protocol core
   is proved to conform to the specification.
 
 
@@ -28,6 +28,7 @@ Conformance is defined as a state machine over a fixed interface alphabet, so an
 | `spec/oasis/` | the vendored OASIS artifacts, byte-identity pinned in `toolchain/sources.toml`; every clause id, disposition and citation refers to these bytes |
 | `lean/Generated/` | the standard's declared surface — descriptors, encodings, types, fields, choices — as generated Lean data |
 | `lean/Spec/` | the handwritten semantics: executable, total, and independent of every consumer |
+| `lean/Client/` | the client engine's pure layer; unproved runtime code, planned and evidenced in `ROADMAP.md` |
 | `lean/Ref/` | a second, independently written reading of the same artifacts, sharing no definition with `lean/Spec/`; where the two disagree on a vector, one of them has misread the standard |
 | `lean/Impl/` | the shipped endpoint: its protocol core, proved to conform, and `Transport.lean`, its socket boundary — the one module there that is not proved |
 | `lean/Shell/` | the shipped process: the recv/feed/write loop and the socket lifecycle |
