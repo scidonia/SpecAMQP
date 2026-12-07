@@ -71,6 +71,28 @@ lean_lib Proofs where
   globs := #[.submodules `Proofs]
 
 /--
+## The client vocabulary
+
+`Client/` holds the pure client engine's vocabulary. The E0 roots — `Client.State`,
+`Client.BrokerProfile` and `Client.Test.Interface` — declare no `IO`; their explicit
+dependency closure imports `Spec` rather than the proof tree, and keeps out `IO`, `LeanIn`
+and the runtime. The LeanIn adapter that owns the socket, TLS and runtime is a separate
+Lake package, and the root build does not include it.
+
+The `.submodules` glob below selects the whole `Client` tree, not just those roots, so the
+other modules it picks up lie outside that boundary and may declare `IO`. The no-`IO`
+claim above therefore applies to the named roots, not to every module under `Client/`.
+
+The same `.submodules` glob as the other root libraries, for the same reason: the tree has
+no root module, and a `Glob.one` would select a phantom `Client` module. Verification
+modules placed under `Test/` are consumers of these public modules and stay inside the
+glob, so a build of `Client` compiles them together with the vocabulary they exercise.
+-/
+@[default_target]
+lean_lib Client where
+  globs := #[.submodules `Client]
+
+/--
 ## The transport shell (R1, `PLAN.md` §23.1)
 
 `Impl` holds the shipped endpoint's Lean side. Today that is one module,
