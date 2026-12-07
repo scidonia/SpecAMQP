@@ -73,6 +73,8 @@ if ! LAKE_NO_CACHE=1 lake build amqp-endpoint amqp-endpoint-probe >"$work/build.
   exit 1
 fi
 
+bin_dir=".lake/build/bin"
+
 port_base="${SPECAMQP_ENDPOINT_PORT_BASE:-$((48100 + ($$ % 300)))}"
 port_attempts="${SPECAMQP_ENDPOINT_PORT_ATTEMPTS:-40}"
 
@@ -115,8 +117,8 @@ start_endpoint_server() {
     srv_fifo="$work/$label.$attempt.fifo"
     srv_log="$work/$label.$attempt.log"
     mkfifo "$srv_fifo"
-    printf '$ lake exe %s server %s %s\n' "$exe" "$port" "$read_size"
-    timeout 120 lake exe "$exe" server "$port" "$read_size" >"$srv_fifo" 2>&1 &
+    printf '$ %s server %s %s\n' "$bin_dir/$exe" "$port" "$read_size"
+    timeout 120 "$bin_dir/$exe" server "$port" "$read_size" >"$srv_fifo" 2>&1 &
     srv_pid=$!
     exec 3<"$srv_fifo"
     # the readiness line is the *server's own announcement*, not merely a first line: a server that fails
@@ -146,8 +148,8 @@ collect() {
 
 printf '\n=== case open-close: header split across reads, then the peer closes ===\n'
 if start_endpoint_server open-close "$port_base" 3 amqp-endpoint; then
-  printf '$ lake exe amqp-endpoint client %s 5\n' "$port"
-  timeout 120 lake exe amqp-endpoint client "$port" 5 >"$work/open-close.client.log" 2>&1
+  printf '$ %s client %s 5\n' "$bin_dir/amqp-endpoint" "$port"
+  timeout 120 "$bin_dir/amqp-endpoint" client "$port" 5 >"$work/open-close.client.log" 2>&1
   cli_status=$?
   cli="$work/open-close.client.log"
   collect
@@ -173,8 +175,8 @@ fi
 
 printf '\n=== case short-write: a ~3 kB open in 1024-octet sends ===\n'
 if start_endpoint_server short-write "$((port_base + 100))" 7 amqp-endpoint-probe; then
-  printf '$ SPECAMQP_SHIM_CONTROL=short-send lake exe amqp-endpoint-probe client %s 13\n' "$port"
-  SPECAMQP_SHIM_CONTROL=short-send timeout 120 lake exe amqp-endpoint-probe client "$port" 13 \
+  printf '$ SPECAMQP_SHIM_CONTROL=short-send %s client %s 13\n' "$bin_dir/amqp-endpoint-probe" "$port"
+  SPECAMQP_SHIM_CONTROL=short-send timeout 120 "$bin_dir/amqp-endpoint-probe" client "$port" 13 \
     >"$work/short-write.client.log" 2>&1
   cli_status=$?
   cli="$work/short-write.client.log"
