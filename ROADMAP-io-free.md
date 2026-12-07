@@ -1,10 +1,11 @@
 # Roadmap: IO-free client dependency boundary
 
 E0's user-steered criterion is the **full explicit transitive no-IO** closure, with the implicit
-`Init` prelude excluded. E0's own modules import `Spec`, which reaches `Init.System.IO` through
-`Spec.Codec → Harness.Runner → Harness.Codec → Lean.Data.Json`; E0 cannot edit those paths. This
-one-item roadmap adds the separate prerequisite the user chose: an IO-free client boundary or a
-Spec/Harness decoupling that preserves the existing contracts. E0 resumes after this item lands.
+`Init` prelude excluded. Before this item, E0's own modules imported `Spec`, which reached
+`Init.System.IO` through `Spec.Codec → Harness.Runner → Harness.Codec → Lean.Data.Json`; E0 could
+not edit those paths. E0P landed at `90df689`: the current three-root C4 graph from
+`Client.State`, `Client.BrokerProfile`, and `Client.Test.Interface` has no IO, and the JSON path
+is isolated in `Spec/Codec/Json.lean`. E0 resumes on that landed boundary.
 
 ## E0P - IO-free client dependency boundary
 
