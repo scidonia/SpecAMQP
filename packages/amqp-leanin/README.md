@@ -1,0 +1,50 @@
+# amqp-leanin
+
+The LeanIn adapter for the SpecAMQP client. It is a separate Lake package and
+unproved IO code: its runtime, socket layer, and later TLS session are not part
+of the root package's specification or proof tree. The pure client engine lives
+under `lean/Client/`; this package is the runtime boundary beneath it.
+
+## Pins
+
+| component | pin |
+|---|---|
+| Lean | `leanprover/lean4:v4.35.0` (`lean-toolchain`) |
+| LeanIn | `scidonia/leanin` `v0.7.0`, commit `a4a58bfea00fe28e54c572797389cbf5e54dfc12` |
+| sc_tls | `scidonia/sc-tls-lean` `v0.2.0`, commit `1dfd5e1bdf635544ff67ba07e0c9390b4b594681` |
+
+The root `flake.lock` records the upstream LeanIn and sc_tls revisions and their
+content hashes, and the root flake materialises those sources. The `spec` and
+`leanin` shells copy them to the gitignored `lean/.lake/amqp-leanin/packages`;
+the package's `lake-manifest.json` records them as path dependencies there, so a
+build resolves both locally instead of fetching a Git revision. Build results are
+written to `lean/.lake/amqp-leanin/build`.
+
+The `leanin` shell is the pinned `spec` shell plus libuv and OpenSSL development
+headers, which the socket shim and the transitive sc_tls C bridge need. The root
+`spec` shell keeps its existing compiler environment and the aggregate gate runs
+there; the package's default Lean library and its materialised source
+dependencies build there without native inputs. Native-link targets are built
+explicitly through `leanin`.
+
+## Building
+
+The package is not part of the root `lake build`. From the repository root:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline --no-update-lock-file .#spec --command \
+  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build'
+```
+
+The first realisation of the flake needs the network; later shell entries and the
+package build are offline. Lake 4.35 keeps a compiled configuration cache in the
+package's own `.lake/config`, which is not configurable; it is transient build
+state and is removed after the package checks.
+
+## API surface
+
+The package imports LeanIn narrowly: `LeanIn.Net.Tcp` for the client half and
+`LeanIn.Runtime.Net` for the listener and connection operations. It does not
+import the `LeanIn` umbrella, the HTTP library, or the TLS session. The package's
+default target is its Lean library; the native-link executable is a separate
+target.

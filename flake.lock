@@ -85,6 +85,23 @@
         "type": "github"
       }
     },
+    "leanin": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796391609,
+        "narHash": "sha256-DXSx4ZNclFQfdkgYXJk5JpZZduJYux8rs49ErN2BpYE=",
+        "owner": "scidonia",
+        "repo": "leanin",
+        "rev": "a4a58bfea00fe28e54c572797389cbf5e54dfc12",
+        "type": "github"
+      },
+      "original": {
+        "owner": "scidonia",
+        "repo": "leanin",
+        "rev": "a4a58bfea00fe28e54c572797389cbf5e54dfc12",
+        "type": "github"
+      }
+    },
     "mathlib": {
       "flake": false,
       "locked": {
@@ -176,11 +193,30 @@
         "importGraph": "importGraph",
         "lean4cli": "lean4cli",
         "leanSearchClient": "leanSearchClient",
+        "leanin": "leanin",
         "mathlib": "mathlib",
         "nixpkgs": "nixpkgs",
         "plausible": "plausible",
         "proofwidgets": "proofwidgets",
-        "quote4": "quote4"
+        "quote4": "quote4",
+        "sc_tls": "sc_tls"
+      }
+    },
+    "sc_tls": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796212927,
+        "narHash": "sha256-chRrBE569cYjI3qhaEsMZdR9CHmeW+zkUgp/TlWyBo4=",
+        "owner": "scidonia",
+        "repo": "sc-tls-lean",
+        "rev": "1dfd5e1bdf635544ff67ba07e0c9390b4b594681",
+        "type": "github"
+      },
+      "original": {
+        "owner": "scidonia",
+        "repo": "sc-tls-lean",
+        "rev": "1dfd5e1bdf635544ff67ba07e0c9390b4b594681",
+        "type": "github"
       }
     }
   },

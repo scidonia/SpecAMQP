@@ -51,6 +51,18 @@
       url = "github:leanprover/lean4-cli/c24fe6078c630e89b489bffe59b3e20ac30d12c8";
       flake = false;
     };
+
+    # The LeanIn client package and the sc_tls session bridge it requires.
+    # These are the upstream release commits; `flake.lock` records them, and
+    # the spec shell materialises the trees so the package builds offline.
+    leanin = {
+      url = "github:scidonia/leanin/a4a58bfea00fe28e54c572797389cbf5e54dfc12";
+      flake = false;
+    };
+    sc_tls = {
+      url = "github:scidonia/sc-tls-lean/1dfd5e1bdf635544ff67ba07e0c9390b4b594681";
+      flake = false;
+    };
   };
 
   outputs =
@@ -66,6 +78,8 @@
       leanSearchClient,
       plausible,
       lean4cli,
+      leanin,
+      sc_tls,
       ...
     }:
     let
@@ -267,26 +281,39 @@
           GIT_CONFIG_COUNT = toString (builtins.length repositories);
         };
 
-      specShell = pkgs.mkShell {
-        name = "spec";
+      mkLeanShell =
+        {
+          name,
+          nativePackages ? [ ],
+        }:
+        pkgs.mkShell {
+          inherit name;
 
-        packages = [
-          leanDistribution
-          leanWorkspace
-          pkgs.git
-          pkgs.python3
-        ];
+          packages = [
+            leanDistribution
+            leanWorkspace
+            pkgs.git
+            pkgs.python3
+          ] ++ nativePackages;
 
-        env = leanWorkspaceGitSafeDirectory // {
-          SPECAMQP_LEAN_TOOLCHAIN = "leanprover/lean4:v4.35.0";
-          SPECAMQP_MATHLIB_REVISION = "56a005855ea17e0b0958f73ec801ae140b0a1679";
+          env = leanWorkspaceGitSafeDirectory // {
+            SPECAMQP_LEAN_TOOLCHAIN = "leanprover/lean4:v4.35.0";
+            SPECAMQP_MATHLIB_REVISION = "56a005855ea17e0b0958f73ec801ae140b0a1679";
 
-          # The prewarmed workspace the shell provisions from: a store path, so
-          # nothing is fetched.
-          SPECAMQP_LEAN_WORKSPACE = "${leanWorkspace}";
-        };
+            # The prewarmed workspace the shell provisions from: a store path,
+            # so nothing is fetched.
+            SPECAMQP_LEAN_WORKSPACE = "${leanWorkspace}";
 
-        shellHook = ''
+            # The LeanIn and sc_tls sources at the revisions in `flake.lock`.
+            # The shell copies them into the package's configured path
+            # dependencies; every byte comes from these store paths, so the
+            # copies are the locked sources and nothing is fetched. These are
+            # sources only: the `leanin` shell adds the native inputs.
+            SPECAMQP_LEANIN_SOURCE = "${leanin}";
+            SPECAMQP_SC_TLS_SOURCE = "${sc_tls}";
+          };
+
+          shellHook = ''
           # The host may have an unrelated elan/lean on PATH; the pinned
           # toolchain must win, otherwise `lake` would resolve `lean-toolchain`
           # through elan and try to download a toolchain during an offline run.
@@ -345,9 +372,9 @@
               lean() { command "${pkgs.coreutils}/bin/nice" -n 19 "${leanDistribution}/bin/lean" "$@"; }
               export -nf lake lean
             else
-              printf 'spec: the low-priority Lean shim could not be installed: %s\n' "$spec_nice_failure" >&2
-              printf 'spec: Lean would run at normal priority, which this shell does not do\n' >&2
-              printf 'spec: set SPECAMQP_LEAN_NICE=0 if an unshimmed shell is what you want\n' >&2
+              printf '${name}: the low-priority Lean shim could not be installed: %s\n' "$spec_nice_failure" >&2
+              printf '${name}: Lean would run at normal priority, which this shell does not do\n' >&2
+              printf '${name}: set SPECAMQP_LEAN_NICE=0 if an unshimmed shell is what you want\n' >&2
               # Louder than the provisioning policy below, which warns in an
               # interactive shell: an unshimmed Lean is not the state this shell
               # promises, and the escape hatch exists to make that deliberate.
@@ -373,8 +400,8 @@
           # dependency copy. The hook decides whether that failure is fatal; the
           # marker stays absent after any failure, so the next entry retries.
           provision_step_failed() {
-            printf 'spec: provisioning the writable Lean workspace failed: %s\n' "$1" >&2
-            printf 'spec: the Lean project would resolve against an incomplete %s/.lake\n' "$PWD/lean" >&2
+            printf '${name}: provisioning the writable Lean workspace failed: %s\n' "$1" >&2
+            printf '${name}: the Lean project would resolve against an incomplete %s/.lake\n' "$PWD/lean" >&2
           }
 
           provision_lean_project() {
@@ -416,23 +443,81 @@
             done
           }
 
+          # The package's two path dependencies are materialised through the
+          # flake at the revisions in `flake.lock` and copied into the ignored
+          # `lean/.lake/amqp-leanin/packages` tree that the package's Lake
+          # configuration names. Lake therefore resolves them without a Git
+          # revision to fetch, and the package directory holds no dependency
+          # copy. The marker names the source store path, so a changed pin
+          # replaces both copies while an unchanged one is left alone.
+          provision_leanin_dependencies() {
+            local project="$PWD/lean" root marker dep source stamp
+            [ -n "''${SPECAMQP_LEANIN_SOURCE:-}" ] || return 0
+            [ -n "''${SPECAMQP_SC_TLS_SOURCE:-}" ] || return 0
+            [ -d "$project" ] || return 0
+            root="$project/.lake/amqp-leanin"
+            marker="$root/.specamqp-source"
+            stamp="$SPECAMQP_LEANIN_SOURCE:$SPECAMQP_SC_TLS_SOURCE"
+            if [ "$(cat "$marker" 2>/dev/null)" != "$stamp" ]; then
+              mkdir -p "$root/packages" ||
+                { provision_step_failed "mkdir -p $root/packages"; return 1; }
+              for dep in LeanIn sc_tls; do
+                case "$dep" in
+                  LeanIn) source="$SPECAMQP_LEANIN_SOURCE" ;;
+                  sc_tls) source="$SPECAMQP_SC_TLS_SOURCE" ;;
+                esac
+                rm -rf "$root/packages/$dep" ||
+                  { provision_step_failed "rm -rf $root/packages/$dep"; return 1; }
+                cp -a "$source" "$root/packages/$dep" ||
+                  { provision_step_failed "cp -a $source $root/packages/$dep"; return 1; }
+                chmod -R u+w "$root/packages/$dep" ||
+                  { provision_step_failed "chmod -R u+w $root/packages/$dep"; return 1; }
+              done
+              printf '%s\n' "$stamp" >"$marker" ||
+                { provision_step_failed "writing $marker"; return 1; }
+            fi
+          }
+
           # Automation (including `nix develop --command`) must fail loudly
           # rather than run with an unusable Lean project, so a failed
           # provisioning exits the shell. An interactive shell is only warned:
           # tearing down the user's session would be worse than the diagnostic
           # above, and the next entry retries once the cause is fixed.
-          if ! provision_lean_project; then
+          provision_failed() {
             case "$-" in
-              *i*) printf 'spec: this interactive shell keeps running with an unusable Lean project\n' >&2 ;;
-              *) printf 'spec: refusing to run commands against a half-provisioned Lean project\n' >&2
+              *i*) printf '${name}: this interactive shell keeps running with an unusable Lean project\n' >&2 ;;
+              *) printf '${name}: refusing to run commands against a half-provisioned Lean project\n' >&2
                  exit 1 ;;
             esac
+          }
+
+          if ! provision_lean_project || ! provision_leanin_dependencies; then
+            provision_failed
           fi
         '';
       };
+
+      specShell = mkLeanShell { name = "spec"; };
+
+      leaninShell = mkLeanShell {
+        name = "leanin";
+        # The LeanIn TCP executable links libuv, and Lake builds the transitive
+        # sc_tls extern library for it, whose C bridge includes OpenSSL headers
+        # even though this TCP-only package links no TLS symbols. The root
+        # `spec` shell keeps its existing compiler environment, so the gate's
+        # default-library build needs none of these.
+        nativePackages = [
+          pkgs.libuv
+          pkgs.libuv.dev
+          pkgs.openssl.dev
+        ];
+      };
     in
     {
-      devShells.${system}.spec = specShell;
+      devShells.${system} = {
+        spec = specShell;
+        leanin = leaninShell;
+      };
 
       packages.${system} = {
         inherit leanDistribution leanWorkspace;
