@@ -1,7 +1,7 @@
 # amqp-leanin
 
 The LeanIn adapter for the SpecAMQP client. It is a separate Lake package and
-unproved IO code: its runtime, socket layer, and later TLS session are not part
+unproved IO code: its runtime, socket layer, and verified TLS channel are not part
 of the root package's specification or proof tree. The pure client engine lives
 under `lean/Client/`; this package is the runtime boundary beneath it.
 
@@ -45,6 +45,6 @@ state and is removed after the package checks.
 
 The package imports LeanIn narrowly: `LeanIn.Net.Tcp` for the client half and
 `LeanIn.Runtime.Net` for the listener and connection operations. It does not
-import the `LeanIn` umbrella, the HTTP library, or the TLS session. The package's
+import the `LeanIn` umbrella or the HTTP library; verified TLS uses `LeanIn.Net.Tls`. The package's
 default target is its Lean library; the native-link executable is a separate
 target.

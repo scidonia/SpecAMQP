@@ -30,6 +30,8 @@ interpreter needs the package's shared library and each dependency's shared
 library loaded for LeanIn's native socket shim; the module build precedes the
 caller, and the package is addressed explicitly because the caller runs from
 `tests/channel`.
+The command below runs F28; use another scenario identifier with the same
+command to select a different case.
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline \
@@ -42,7 +44,7 @@ cd tests/channel
 L=$PWD/../../../../lean/.lake/amqp-leanin/packages/LeanIn/.lake/build/lib
 S=$PWD/../../../../lean/.lake/amqp-leanin/packages/sc_tls/.lake/build/lib
 A=$PWD/../../../../lean/.lake/amqp-leanin/build/lib
-F2_CASE=F21 LAKE_NO_CACHE=1 lake --dir ../.. env lean \
+F2_CASE=F28 LAKE_NO_CACHE=1 lake --dir ../.. env lean \
   --load-dynlib="$S/libopenssl.so" --load-dynlib="$S/libtls_Tls.so" \
   --load-dynlib="$L/libnetuv.so" --load-dynlib="$L/libleanin_LeanIn.so" \
   --load-dynlib="$A/libamqp_x2dleanin_AmqpLeanIn.so" --run driver.lean
@@ -109,6 +111,31 @@ but carrying no DNS identity for `localhost`. The caller trusts that CA file.
 **Then:** the result is `.error (.tls (.connect _))`, asserted structurally. If
 a Channel is returned unexpectedly, the caller closes it before evaluating the
 assertion.
+
+
+### F28
+
+**An incomplete TLS read after an abrupt transport close is a typed TLS I/O error.**
+
+**Actor:** a compiled caller of `AmqpLeanIn.Channel`.
+
+**Given:** `peer.py tls-truncate` is ready on `127.0.0.1`, presenting
+`fixtures/trusted-leaf.pem` and `fixtures/trusted-leaf-key.pem` signed by
+`fixtures/trusted-ca.pem`, and the caller trusts that CA file. After the TLS
+handshake, the peer sends the fixed seven-byte plaintext `short!!`, detaches
+the TLS socket without sending `close_notify`, closes the underlying TCP socket,
+and reports `ABRUPT 7`. The caller requests 16 bytes.
+
+**When:** the caller invokes
+`connect("127.0.0.1", port, { caFile := some "fixtures/trusted-ca.pem" })`,
+then calls `readExact` for 16 bytes.
+
+**Then:** `readExact` returns `.error (.tls (.io _))`, checked by matching both
+constructors; a successful short buffer or any other error fails the assertion.
+The caller waits for the peer's `ABRUPT 7` report before evaluating the result,
+so the peer's completion signal is a setup barrier, not the verdict. The
+30-second peer socket timeout is only a setup/teardown watchdog; the assertion
+uses neither elapsed time nor random input.
 
 
 ### F31

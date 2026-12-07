@@ -9,10 +9,13 @@ observed. Each observation is one line on stdout, flushed immediately:
   HANDSHAKE ok | HANDSHAKE fail
   REQUEST <hex>          the length-prefixed request's payload, as parsed
   RESPONSE <hex>         the length-prefixed response's payload, as sent
+  ABRUPT <length>        underlying TCP closed without TLS close_notify
   EOF
 
 Modes:
   tls-exchange CERT KEY            verified TLS exchange, one connection
+  tls-truncate CERT KEY            send a fixed prefix and close TCP without
+                                   TLS close_notify
   tls-handshake CERT KEY           TLS listener reporting handshake completion
   tls-handshake-localhost CERT KEY TLS listener on every loopback address
                                    the system resolver returns for localhost
@@ -31,9 +34,11 @@ import sys
 # bytes; the peer sends the same framing back. Both constants are contract
 # inputs, fixed here and in driver.lean.
 RESPONSE_PAYLOAD = bytes(((i * 7) + 3) & 0xFF for i in range(32))
+TRUNCATION_PREFIX = b"short!!"
 
 ACCEPT_TIMEOUT = 15.0
 SOCKET_TIMEOUT = 10.0
+TRUNCATION_SOCKET_TIMEOUT = 30.0
 
 
 def note(line):
@@ -160,6 +165,48 @@ def tls_exchange(cert_file, key_file):
             pass
 
 
+def tls_truncate(cert_file, key_file):
+    srv, port = listen_v4()
+    note(f"READY {port}")
+    srv.settimeout(ACCEPT_TIMEOUT)
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        note("CONNECTION none")
+        srv.close()
+        return
+    note("CONNECTION accepted")
+    conn.settimeout(TRUNCATION_SOCKET_TIMEOUT)
+    try:
+        stream = server_context(cert_file, key_file).wrap_socket(
+            conn, server_side=True)
+    except Exception:
+        note("HANDSHAKE fail")
+        try:
+            conn.close()
+        except OSError:
+            pass
+        srv.close()
+        return
+    note("HANDSHAKE ok")
+    try:
+        stream.settimeout(TRUNCATION_SOCKET_TIMEOUT)
+        stream.sendall(TRUNCATION_PREFIX)
+        # Detach before closing so the TLS layer cannot send close_notify.
+        raw = socket.socket(fileno=stream.detach())
+        raw.close()
+    except Exception:
+        note("TRUNCATION fail")
+        try:
+            stream.close()
+        except OSError:
+            pass
+        srv.close()
+        return
+    srv.close()
+    note(f"ABRUPT {len(TRUNCATION_PREFIX)}")
+
+
 def tls_handshake(cert_file, key_file, localhost=False):
     if localhost:
         listeners, port, hosts = listen_localhost()
@@ -235,6 +282,8 @@ def main(argv):
         tls_exchange(argv[2], argv[3])
     elif mode == "tls-handshake" and len(argv) == 4:
         tls_handshake(argv[2], argv[3])
+    elif mode == "tls-truncate" and len(argv) == 4:
+        tls_truncate(argv[2], argv[3])
     elif mode == "tls-handshake-localhost" and len(argv) == 4:
         tls_handshake(argv[2], argv[3], localhost=True)
     elif mode == "plain" and len(argv) == 2:

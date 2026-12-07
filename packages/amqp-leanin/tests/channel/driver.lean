@@ -66,6 +66,8 @@ private def requestPayload : ByteArray := Id.run do
 /-- The response payload the peer sends: the same fixed shape, distinct from
 the request so an echo cannot satisfy the response relation. -/
 private def responseLength : Nat := 32
+private def truncationReadCount : Nat := 16
+private def truncationPrefixLength : Nat := 7
 
 private def lengthPrefix (n : Nat) : ByteArray :=
   ByteArray.mk #[
@@ -169,6 +171,10 @@ private def isCancelled : AmqpLeanIn.Error → Bool
   | .net .cancelled => true
   | _ => false
 
+private def isTlsIo : AmqpLeanIn.Error → Bool
+  | .tls (.io _) => true
+  | _ => false
+
 /-- F22/F23: a refused TLS establishment is typed `.tls (.connect _)`. An
 unexpected Channel is closed before the assertion is evaluated. -/
 private def tlsRefusalProgram (id host : String) (port : UInt16)
@@ -204,6 +210,45 @@ private def optionRefusalProgram (id : String) (port : UInt16)
       sayA s!"{id}|assertion-failed|expected=error({expectWord})|observed=ok(channel)"
       pure 1
 
+/-- F28: a verified TLS read reports a typed TLS I/O error when the peer
+closes its underlying TCP socket before the requested byte count arrives. -/
+private def f28Program (peer : IO.FS.Handle) (port : UInt16) : Task.Async UInt32 := do
+  match ← capture (AmqpLeanIn.Channel.connect "127.0.0.1" port
+      { caFile := some "fixtures/trusted-ca.pem" }) with
+  | .error err =>
+      sayA s!"F28|setup-failed|connect={errorWord err}"
+      pure 2
+  | .ok channel =>
+      let result ← capture (AmqpLeanIn.Channel.readExact channel truncationReadCount {})
+      let (abrupt?, seen) ← Task.Async.ofIO (awaitLine peer "ABRUPT " 10 #[])
+      closeQuietly channel
+      match abrupt? with
+      | some line =>
+          if line == s!"ABRUPT {truncationPrefixLength}" &&
+              seen.contains "CONNECTION accepted" && seen.contains "HANDSHAKE ok" then
+            match result with
+            | .error err =>
+                if isTlsIo err then do
+                  sayA s!"F28|ok|observed=error({errorWord err})"
+                  pure 0
+                else do
+                  sayA s!"F28|assertion-failed|expected=error(tls.io)|observed=error({errorWord err})"
+                  pure 1
+            | .ok bytes =>
+                let actual := if bytes.size < truncationReadCount then
+                  s!"short-success(size={bytes.size})"
+                else
+                  s!"success(size={bytes.size})"
+                sayA s!"F28|assertion-failed|expected=error(tls.io)|observed={actual}"
+                pure 1
+          else do
+            sayA s!"F28|setup-failed|peer-report-invalid|seen={showSeen seen}"
+            pure 2
+      | none =>
+          sayA s!"F28|setup-failed|peer-did-not-report-abrupt-close|seen={showSeen seen}"
+          pure 2
+
+
 private def spawnPeer (args : Array String) : IO (IO.Process.Child
     { stdin := .piped, stdout := .piped, stderr := .inherit }) :=
   IO.Process.spawn {
@@ -229,6 +274,24 @@ private def runExchange (e : Exe) : IO UInt32 := do
       child.kill
       let _ ← child.wait
       return rc
+
+private def runTruncate (e : Exe) : IO UInt32 := do
+  let child ← spawnPeer #["peer.py", "tls-truncate",
+    "fixtures/trusted-leaf.pem", "fixtures/trusted-leaf-key.pem"]
+  let ready ← child.stdout.getLine
+  match parseReady ready with
+  | none =>
+      IO.println s!"F28|setup-failed|peer-not-ready|line={ready}"
+      child.kill
+      let _ ← child.wait
+      return 2
+  | some port =>
+      let rc ← Runtime.run e (f28Program child.stdout port)
+      Runtime.Io.stop
+      child.kill
+      let _ ← child.wait
+      return rc
+
 
 private def runTlsRefusal (e : Exe) (id mode cert key host : String) : IO UInt32 := do
   let child ← spawnPeer #["peer.py", mode, cert, key]
@@ -278,6 +341,7 @@ private def runCase (case : String) : IO UInt32 := do
     | "F21" => runExchange e
     | "F22" => runTlsRefusal e "F22" "tls-handshake" "fixtures/untrusted-leaf.pem" "fixtures/untrusted-leaf-key.pem" "127.0.0.1"
     | "F23" => runTlsRefusal e "F23" "tls-handshake-localhost" "fixtures/mismatch-leaf.pem" "fixtures/mismatch-leaf-key.pem" "localhost"
+    | "F28" => runTruncate e
     | "F31" => runPlainOption e "F31"
     | "F32" => runPlainOption e "F32"
     | other => do
