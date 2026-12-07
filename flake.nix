@@ -1,52 +1,54 @@
 {
   description = "SpecAMQP — lock-pinned Lean environment for the AMQP 1.0 specification";
 
-  # Lean and mathlib are pinned to exactly the revisions TemperMint pins
-  # (`../TemperMint/toolchain/pins.toml`), so the specification's modules can be
-  # required directly by downstream proof work with no version surgery. The
-  # values are repeated literally here because Nix only sees files tracked by
-  # Git, and `tests/contracts/s0_lean_environment.sh` is what keeps this record
-  # and the specification's own record of the downstream pins in agreement.
+  # Lean and mathlib are pinned to this repository's own Lean 4.35.0 closure.
+  # TemperMint, the downstream implementation work, remains at its Lean 4.31
+  # pin (`../TemperMint/toolchain/pins.toml`), so the two toolchains diverge:
+  # the specification's modules cannot be required by that downstream proof
+  # work until TemperMint moves or pins an older SpecAMQP revision. The values
+  # are repeated literally here because Nix only sees files tracked by Git, and
+  # `toolchain/downstream-pins.toml` records TemperMint's values so the
+  # divergence stays explicit.
   #
-  # This repository needs no Rust, Charon or Aeneas: it holds the specification,
-  # not an implementation.
+  # This repository needs no Rust, Charon or Aeneas: the Rust implementation and
+  # its extraction belong to TemperMint.
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/b3d51a0365f6695e7dd5cdf3e180604530ed33b4";
 
     mathlib = {
-      url = "github:leanprover-community/mathlib4/fabf563a7c95a166b8d7b6efca11c8b4dc9d911f";
+      url = "github:leanprover-community/mathlib4/56a005855ea17e0b0958f73ec801ae140b0a1679";
       flake = false;
     };
     batteries = {
-      url = "github:leanprover-community/batteries/fa08db58b30eb033edcdab331bba000827f9f785";
+      url = "github:leanprover-community/batteries/66e469188fe07963e5cf666c7d4433f45b8131c5";
       flake = false;
     };
     quote4 = {
-      url = "github:leanprover-community/quote4/f46324995fca5f0483b742e4eb4daec7f4ee50d2";
+      url = "github:leanprover-community/quote4/dce0ad79c486cb1fb504af04f953c3466b0c6db8";
       flake = false;
     };
     aesop = {
-      url = "github:leanprover-community/aesop/e3cb2f741431ce31bf73549fb52316a57368b06f";
+      url = "github:leanprover-community/aesop/4a174c490d8707121c4a9290800489f105d85e07";
       flake = false;
     };
     proofwidgets = {
-      url = "github:leanprover-community/ProofWidgets4/24b0d9dc081c5423f8eec7e866c441e5184f29d9";
+      url = "github:leanprover-community/ProofWidgets4/df72b022e558978a1c50264cfc4d7fec86fa8e04";
       flake = false;
     };
     importGraph = {
-      url = "github:leanprover-community/import-graph/5c7542ed018c78194f1e2b903eaf6a792b74c03d";
+      url = "github:leanprover-community/import-graph/a41f0e9a4dea23188ea9cc1c41ac9f8bbafe0b93";
       flake = false;
     };
     leanSearchClient = {
-      url = "github:leanprover-community/LeanSearchClient/c5d5b8fe6e5158def25cd28eb94e4141ad97c843";
+      url = "github:leanprover-community/LeanSearchClient/d6b4c7be5be75ec4917c873ac50c756dc1436372";
       flake = false;
     };
     plausible = {
-      url = "github:leanprover-community/plausible/63045536fe95024e6c18fc7b48e03f506701c5bc";
+      url = "github:leanprover-community/plausible/dfa4f38190d07c37e315953e08b90fe2d95b3c24";
       flake = false;
     };
     lean4cli = {
-      url = "github:leanprover/lean4-cli/92564e5770e4d09f2d86dfbf8ada1e9c715b384c";
+      url = "github:leanprover/lean4-cli/c24fe6078c630e89b489bffe59b3e20ac30d12c8";
       flake = false;
     };
   };
@@ -71,17 +73,17 @@
 
       pkgs = import nixpkgs { inherit system; };
 
-      # Lean `v4.31.0`, the toolchain the pinned mathlib revision expects. The
+      # Lean `v4.35.0`, the toolchain the pinned mathlib revision expects. The
       # release tarball is pinned by SHA-256 rather than installed through elan:
       # elan resolves `lean-toolchain` by downloading from the network, which an
       # offline acceptance run may not do.
       leanDistribution = pkgs.stdenv.mkDerivation {
         pname = "lean4";
-        version = "4.31.0";
+        version = "4.35.0";
 
         src = pkgs.fetchurl {
-          url = "https://github.com/leanprover/lean4/releases/download/v4.31.0/lean-4.31.0-linux.tar.zst";
-          hash = "sha256-B6YzzI2RUcvAiCXqTN2lDUsCosnLhSwBMbEwRvScrX8=";
+          url = "https://github.com/leanprover/lean4/releases/download/v4.35.0/lean-4.35.0-linux.tar.zst";
+          hash = "sha256-colZekRUMkbJInuMrlAXZ+CVzhf21Ei5X8So3Jcmj20=";
         };
 
         nativeBuildInputs = [
@@ -90,7 +92,7 @@
         ];
         buildInputs = [ pkgs.stdenv.cc.cc.lib ];
 
-        sourceRoot = "lean-4.31.0-linux";
+        sourceRoot = "lean-4.35.0-linux";
         dontConfigure = true;
         dontBuild = true;
 
@@ -276,8 +278,8 @@
         ];
 
         env = leanWorkspaceGitSafeDirectory // {
-          SPECAMQP_LEAN_TOOLCHAIN = "leanprover/lean4:v4.31.0";
-          SPECAMQP_MATHLIB_REVISION = "fabf563a7c95a166b8d7b6efca11c8b4dc9d911f";
+          SPECAMQP_LEAN_TOOLCHAIN = "leanprover/lean4:v4.35.0";
+          SPECAMQP_MATHLIB_REVISION = "56a005855ea17e0b0958f73ec801ae140b0a1679";
 
           # The prewarmed workspace the shell provisions from: a store path, so
           # nothing is fetched.
@@ -309,12 +311,13 @@
           # Applied to every command this shell runs, interactive or not. The
           # classification is per repository and rests on that repository's
           # evidence contract: nothing here compares a recorded environment.
-          # `s0_lean_environment.sh` reads `lean --version` and the planner-owned
-          # manifest rather than executable-path identity, and the wrapper execs
-          # the same pinned store binary unchanged, so what a contract observes is
-          # unchanged by construction. SPECAMQP_LEAN_NICE=0 is the only opt-out:
-          # set it before entering the shell for a diagnostic or evidence shell
-          # that must see an unmodified PATH.
+          # `s0_lean_environment.sh` reads `lean --version` and the committed
+          # Lake resolution manifest rather than executable-path identity, and
+          # the wrapper execs the same pinned store binary unchanged, so what a
+          # contract observes is unchanged by construction.
+          # SPECAMQP_LEAN_NICE=0 is the only opt-out: set it before entering the
+          # shell for a diagnostic or evidence shell that must see an unmodified
+          # PATH.
           if [ "''${SPECAMQP_LEAN_NICE:-1}" != "0" ]; then
             spec_nice_dir="''${TMPDIR:-/tmp}/specamqp-lean-nice"
             spec_nice_failure=""

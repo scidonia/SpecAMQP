@@ -98,7 +98,7 @@ theorem callOctets_agrees (call : ApiCall) :
       cases hx : SpecAMQP.Harness.ofHex arg with
       | ok octets => rfl
       | error message => rfl
-    · simp only [if_neg h]
+    · simp [h]
 
 /-! ## The four plumbing equalities
 
