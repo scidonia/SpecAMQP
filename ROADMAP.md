@@ -79,6 +79,30 @@ vectors.
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#steering",
+      "reason": "Correct the T1 proof-module count: four tactic-only modules and two identifier-only modules, plus the syntax-only Ref/Message change.",
+      "changes": [
+        {
+          "item": "T1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the generated tables are consistent with the new build",
+            "the root contract suite, including s1_proof_integrity.sh, passes on the new toolchain",
+            "s0_lean_environment.sh passes on 4.35 and records the downstream divergence",
+            "the five tactic-only proof files and the syntax-only Ref/Message change preserve statements, signatures, definitions, and axioms"
+          ],
+          "to": [
+            "the generated tables are consistent with the new build",
+            "the root contract suite, including s1_proof_integrity.sh, passes on the new toolchain",
+            "s0_lean_environment.sh passes on 4.35 and records the downstream divergence",
+            "four tactic-only proof modules (CodecFrameLaws, FrameConformance, ReadersAgree, EndpointConformance) and two identifier-only modules (ValueCarrierAgreement, ValueLayerLaws) preserve statements, signatures, definitions, and axioms; the Ref/Message change is syntax-only"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/amqp-servicebus",
@@ -243,7 +267,7 @@ vectors.
         "the generated tables are consistent with the new build",
         "the root contract suite, including s1_proof_integrity.sh, passes on the new toolchain",
         "s0_lean_environment.sh passes on 4.35 and records the downstream divergence",
-        "the five tactic-only proof files and the syntax-only Ref/Message change preserve statements, signatures, definitions, and axioms"
+        "four tactic-only proof modules (CodecFrameLaws, FrameConformance, ReadersAgree, EndpointConformance) and two identifier-only modules (ValueCarrierAgreement, ValueLayerLaws) preserve statements, signatures, definitions, and axioms; the Ref/Message change is syntax-only"
       ],
       "commit": "toolchain: move to Lean 4.35"
     },
