@@ -833,7 +833,7 @@ theorem valueCarrierAgree_of_agrees (h : ValueCarrierAgrees 64) : ValueCarrierAg
 
 /-! ## The JSON layer under `map`
 
-`Array.fromJson? (α := Array β)` parses each element of a JSON array as a `β`, and the element
+`Lean.Array.fromJson? (α := Array β)` parses each element of a JSON array as a `β`, and the element
 instance for `Json` is the identity, so the reference's `getObjValAs? (Array Json) "pairs"` and the
 specification's `getObjValAs? (Array (Array Json)) "pairs"` read the *same* payload: they differ only
 in that the specification parses each element as an array, while the reference leaves the element as
@@ -869,14 +869,14 @@ theorem list_fromJson?_json (l : List Json) :
 
 /-- The reference's read of an array at the identity element instance is the array itself. -/
 theorem arrayFromJson?_json (raw : Array Json) :
-    Array.fromJson? (α := Json) (.arr raw) = .ok raw := by
-  simp only [Array.fromJson?, Array.mapM_eq_mapM_toList, list_fromJson?_json]
+    Lean.Array.fromJson? (α := Json) (.arr raw) = .ok raw := by
+  simp only [Lean.Array.fromJson?, Array.mapM_eq_mapM_toList, list_fromJson?_json]
   simp
 
 /-- The specification's read of an array parses each element in place. -/
 theorem arrayFromJson?_array (raw : Array Json) :
-    Array.fromJson? (α := Array Json) (.arr raw) =
-      raw.mapM (Array.fromJson? (α := Json)) := rfl
+    Lean.Array.fromJson? (α := Array Json) (.arr raw) =
+      raw.mapM (Lean.Array.fromJson? (α := Json)) := rfl
 
 /-- A JSON value that reads as an array *is* the array it reads as: `getArr?` hides nothing. -/
 theorem eq_arr_of_getArr? (e : Json) (a : Array Json) (h : e.getArr? = .ok a) :
@@ -895,52 +895,52 @@ theorem eq_arr_of_getArr? (e : Json) (a : Array Json) (h : e.getArr? = .ok a) :
 
 /-- The element the nested read accepted is the array it is wrapped in. -/
 theorem eq_arr_of_fromJson?_array (e : Json) (b : Array Json)
-    (h : Array.fromJson? (α := Json) e = .ok b) : e = Json.arr b := by
+    (h : Lean.Array.fromJson? (α := Json) e = .ok b) : e = Json.arr b := by
   cases e with
   | arr a =>
     rw [arrayFromJson?_json a] at h
     injection h with hb
     subst hb
     rfl
-  | null => simp_all [Array.fromJson?]
-  | bool b' => simp_all [Array.fromJson?]
-  | num n => simp_all [Array.fromJson?]
-  | str s => simp_all [Array.fromJson?]
-  | obj o => simp_all [Array.fromJson?]
+  | null => simp_all [Lean.Array.fromJson?]
+  | bool b' => simp_all [Lean.Array.fromJson?]
+  | num n => simp_all [Lean.Array.fromJson?]
+  | str s => simp_all [Lean.Array.fromJson?]
+  | obj o => simp_all [Lean.Array.fromJson?]
 
 /-- `getArr?` and the array reader are the same read, so a successful `getArr?` is a successful
 parse. -/
 theorem getArr?_eq_fromJson?_array (e : Json) (a : Array Json) (h : e.getArr? = .ok a) :
-    Array.fromJson? (α := Json) e = .ok a := by
+    Lean.Array.fromJson? (α := Json) e = .ok a := by
   rw [eq_arr_of_getArr? e a h]
   exact arrayFromJson?_json a
 
 /-- An element the nested read parsed as an array *is* an array, and `getArr?` gives it back. -/
 theorem getArr?_of_fromJson?_array (e : Json) (b : Array Json)
-    (h : Array.fromJson? (α := Json) e = .ok b) : e.getArr? = .ok b := by
+    (h : Lean.Array.fromJson? (α := Json) e = .ok b) : e.getArr? = .ok b := by
   rw [eq_arr_of_fromJson?_array e b h]
   rfl
 
 /-- A successful read at the identity element instance identifies the payload: it is the array the
 read returned. -/
 theorem eq_arr_of_fromJson?_json (j : Json) (raw : Array Json)
-    (h : Array.fromJson? (α := Json) j = .ok raw) : j = Json.arr raw := by
+    (h : Lean.Array.fromJson? (α := Json) j = .ok raw) : j = Json.arr raw := by
   cases j with
   | arr a =>
     rw [arrayFromJson?_json a] at h
     injection h with hb
     subst hb
     rfl
-  | null => simp_all [Array.fromJson?]
-  | bool b' => simp_all [Array.fromJson?]
-  | num n => simp_all [Array.fromJson?]
-  | str s => simp_all [Array.fromJson?]
-  | obj o => simp_all [Array.fromJson?]
+  | null => simp_all [Lean.Array.fromJson?]
+  | bool b' => simp_all [Lean.Array.fromJson?]
+  | num n => simp_all [Lean.Array.fromJson?]
+  | str s => simp_all [Lean.Array.fromJson?]
+  | obj o => simp_all [Lean.Array.fromJson?]
 
 /-- The list-level bridge: what the specification parses as a list of arrays, the reference parses as
 a list of JSON values that are those arrays — the same payload, parsed one step less far. -/
 theorem list_mapM_fromJson?_array (l : List Json) (a : List (Array Json))
-    (h : (l.mapM (Array.fromJson? (α := Json)) : Except String (List (Array Json))) = .ok a) :
+    (h : (l.mapM (Lean.Array.fromJson? (α := Json)) : Except String (List (Array Json))) = .ok a) :
     l.mapM (fun e => e.getArr?) = .ok a ∧ l = a.map (fun b => Json.arr b) := by
   induction l generalizing a with
   | nil =>
@@ -950,11 +950,11 @@ theorem list_mapM_fromJson?_array (l : List Json) (a : List (Array Json))
     exact ⟨rfl, rfl⟩
   | cons e es ih =>
     simp only [List.mapM_cons, Bind.bind, Except.bind] at h
-    cases he : Array.fromJson? (α := Json) e with
+    cases he : Lean.Array.fromJson? (α := Json) e with
     | error err => simp [he] at h
     | ok b =>
       simp only [he] at h
-      cases hes : es.mapM (Array.fromJson? (α := Json)) with
+      cases hes : es.mapM (Lean.Array.fromJson? (α := Json)) with
       | error err => simp [hes] at h
       | ok bs =>
         simp only [hes] at h
@@ -972,7 +972,7 @@ theorem list_mapM_fromJson?_array (l : List Json) (a : List (Array Json))
 `getArr?` accepts, the nested reader parses to the same array. -/
 theorem mapM_fromJson?_of_mapM_getArr? (l : List Json) (a : List (Array Json))
     (h : l.mapM (fun e => e.getArr?) = .ok a) :
-    (l.mapM (Array.fromJson? (α := Json)) : Except String (List (Array Json))) = .ok a := by
+    (l.mapM (Lean.Array.fromJson? (α := Json)) : Except String (List (Array Json))) = .ok a := by
   induction l generalizing a with
   | nil =>
     simp only [List.mapM_nil] at h
@@ -1475,14 +1475,14 @@ theorem carrier_clause_map (fuel : Nat) (json : Json)
     unfold Json.getObjValAs? at this
     exact eq_arr_of_fromJson?_json (json.getObjValD "pairs") raw this
   obtain ⟨pairsJson, hparse, hread⟩ := mapM_getArr?_collapse fuel raw.toList pairs hmap
-  have hspecParse : (raw.toList.mapM (Array.fromJson? (α := Json)) :
+  have hspecParse : (raw.toList.mapM (Lean.Array.fromJson? (α := Json)) :
       Except String (List (Array Json))) = .ok pairsJson :=
     mapM_fromJson?_of_mapM_getArr? raw.toList pairsJson hparse
   have hspecRead : json.getObjValAs? (Array (Array Json)) "pairs" = .ok pairsJson.toArray := by
     unfold Json.getObjValAs?
     rw [hpayload]
     rw [show (Lean.fromJson? (α := Array (Array Json)) (Json.arr raw) :
-        Except String (Array (Array Json))) = raw.mapM (Array.fromJson? (α := Json)) from
+        Except String (Array (Array Json))) = raw.mapM (Lean.Array.fromJson? (α := Json)) from
       arrayFromJson?_array raw]
     rw [Array.mapM_eq_mapM_toList, hspecParse]
     rfl

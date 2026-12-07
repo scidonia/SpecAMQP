@@ -192,7 +192,7 @@ theorem ref_readFrame_body (bytes : Octets) (rframe : SpecAMQP.Ref.Frame.Frame)
     ∃ x, SpecAMQP.Ref.decode (bytes.extract (SpecAMQP.Spec.Frame.beAt bytes 4 1 * 4) bytes.size)
       = .ok (rb, x) := by
   unfold SpecAMQP.Ref.Frame.readFrame at h
-  simp only [SpecAMQP.Ref.Frame.wordOctets] at h
+  simp only [(show SpecAMQP.Ref.Frame.wordOctets = 4 from rfl)] at h
   repeat' split at h
   all_goals try simp at h
   all_goals (rcases h with ⟨rfl, -⟩; simp_all [beAt_eq])
