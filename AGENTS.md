@@ -180,10 +180,9 @@ shell python3 scripts/gen-oasis-lean.py --check      # generated tables current
 shell python3 scripts/gen-oasis-lean.py              # regenerate after an artifact change (never edit by hand)
 ```
 
-`tests/contracts/s0_spec_manifest.sh` belongs to the retired ownership scheme: it
-remains in the tree until it is re-scoped, and it is not a gate. The LeanIn package,
-when it lands, builds from its own `packages/amqp-leanin/lakefile.lean`; the root
-`lake build` does not include it, so the aggregate gate must name it explicitly.
+The LeanIn package, when it lands, builds from its own
+`packages/amqp-leanin/lakefile.lean`; the root `lake build` does not include it, so the
+aggregate gate must name it explicitly.
 
 `scripts/fetch-oasis.sh --verify` checks the vendored bytes offline;
 `scripts/fetch-oasis.sh` (without `--verify`) is the only step that fetches, and
