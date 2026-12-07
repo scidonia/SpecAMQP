@@ -1,0 +1,302 @@
+import AmqpLeanIn.Channel
+
+/-!
+# Channel contract caller
+
+`F2_CASE` selects one scenario. The driver starts the independent loopback
+peer, waits for its `READY` line, drives the public `AmqpLeanIn.Channel`
+boundary, and asserts the scenario's `Then`. Exit status 0 is the scenario
+holding, 1 is its own `Then` failing, and 2 is a setup failure that never
+reached the assertion.
+
+The peer owns no assertion. It reports the request payload it parsed and the
+response payload it sent; the caller binds those to its own input buffer and
+to the bytes the public read returned.
+-/
+
+open LeanIn
+
+namespace F2Driver
+
+private abbrev Exe := Runtime.Executor 256
+
+private def sayA (line : String) : Task.Async Unit :=
+  Task.Async.ofIO (IO.println line)
+
+/-- The underlying `Except` of a channel computation, so the caller can branch
+on the constructor it observed without inspecting diagnostics. -/
+private def capture {ε α : Type} (a : Task.EAsync ε α) : Task.Async (Except ε α) := a
+
+private def netWord : LeanIn.Net.Error → String
+  | .connect _ => "net.connect"
+  | .dns _ => "net.dns"
+  | .deadline => "net.deadline"
+  | .cancelled => "net.cancelled"
+  | .busy => "net.busy"
+  | .closed => "net.closed"
+  | .io _ => "net.io"
+
+private def tlsWord : LeanIn.Net.Tls.Error → String
+  | .connect _ => "tls.connect"
+  | .timeout => "tls.timeout"
+  | .io _ => "tls.io"
+
+private def errorWord : AmqpLeanIn.Error → String
+  | .net e => netWord e
+  | .tls e => tlsWord e
+
+private def hexDigit (n : Nat) : Char :=
+  Char.ofNat (if n < 10 then 48 + n else 87 + n)
+
+private def hexOf (bytes : ByteArray) : String :=
+  bytes.toList.foldl
+    (fun (s : String) (b : UInt8) =>
+      s.push (hexDigit (b.toNat / 16)) |>.push (hexDigit (b.toNat % 16)))
+    ""
+
+/-- The fixed binary request payload: every byte value spread across the
+length so a slice, a reorder, or a substitution is visible in the peer's
+parsed capture. -/
+private def requestPayload : ByteArray := Id.run do
+  let mut out := ByteArray.empty
+  for i in [0:37] do
+    out := out.push (UInt8.ofNat (((i * 11) + 5) % 256))
+  out
+
+/-- The response payload the peer sends: the same fixed shape, distinct from
+the request so an echo cannot satisfy the response relation. -/
+private def responseLength : Nat := 32
+
+private def lengthPrefix (n : Nat) : ByteArray :=
+  ByteArray.mk #[
+    UInt8.ofNat (n / 16777216 % 256),
+    UInt8.ofNat (n / 65536 % 256),
+    UInt8.ofNat (n / 256 % 256),
+    UInt8.ofNat (n % 256)]
+
+private def frame (payload : ByteArray) : ByteArray :=
+  lengthPrefix payload.size ++ payload
+
+private def closeQuietly (channel : AmqpLeanIn.Channel.Channel) : Task.Async Unit := do
+  let _ ← capture (AmqpLeanIn.Channel.close channel)
+  pure ()
+
+/-- Read peer lines until one starts with `prefix`, keeping what was seen for
+a setup diagnostic. `getLine` returns the empty string at end of stream. -/
+private partial def awaitLine (out : IO.FS.Handle) (tag : String) (fuel : Nat)
+    (seen : Array String) : IO (Option String × Array String) := do
+  if fuel == 0 then
+    return (none, seen)
+  let line := (← out.getLine).trimAscii.toString
+  if line.isEmpty then
+    return (none, seen.push "<eof>")
+  if line.startsWith tag then
+    return (some line, seen.push line)
+  awaitLine out tag (fuel - 1) (seen.push line)
+
+private def lineValue (line : String) : String :=
+  (line.splitOn " ").getD 1 ""
+
+private def parseReady (line : String) : Option UInt16 :=
+  match line.trimAscii.toString.splitOn " " with
+  | "READY" :: port :: _ => port.toNat?.map UInt16.ofNat
+  | _ => none
+
+private def showSeen (seen : Array String) : String :=
+  String.intercalate ";" seen.toList
+
+/-- F21: a trusted verified exchange moves the caller's request to the peer
+unchanged and the peer's response back unchanged. -/
+private def f21Program (peer : IO.FS.Handle) (port : UInt16) : Task.Async UInt32 := do
+  let request := requestPayload
+  let requestFrame := frame request
+  let responseCount := 4 + responseLength
+  match ← capture (AmqpLeanIn.Channel.connect "127.0.0.1" port
+      { caFile := some "fixtures/trusted-ca.pem" }) with
+  | .error err =>
+      sayA s!"F21|assertion-failed|connect=expected-success|observed={errorWord err}"
+      pure 1
+  | .ok channel =>
+      match ← capture (AmqpLeanIn.Channel.write channel requestFrame {}) with
+      | .error err =>
+          closeQuietly channel
+          sayA s!"F21|assertion-failed|connect=ok|write=expected-success|observed={errorWord err}"
+          pure 1
+      | .ok () =>
+          match ← capture (AmqpLeanIn.Channel.readExact channel responseCount {}) with
+          | .error err =>
+              closeQuietly channel
+              sayA s!"F21|assertion-failed|connect=ok|write=ok|readExact=expected-{responseCount}-bytes|observed={errorWord err}"
+              pure 1
+          | .ok response =>
+              closeQuietly channel
+              let (requestLine?, seen1) ← Task.Async.ofIO (awaitLine peer "REQUEST " 10 #[])
+              let (responseLine?, seen2) ← Task.Async.ofIO (awaitLine peer "RESPONSE " 10 seen1)
+              match requestLine?, responseLine? with
+              | some requestLine, some responseLine =>
+                  let peerRequest := lineValue requestLine
+                  let peerResponse := lineValue responseLine
+                  let callerRequest := hexOf request
+                  let callerResponse := hexOf (response.extract 4 responseCount)
+                  if response.size != responseCount then do
+                    sayA s!"F21|assertion-failed|response-size|expected={responseCount}|observed={response.size}"
+                    pure 1
+                  else if response.extract 0 4 != lengthPrefix responseLength then do
+                    sayA s!"F21|assertion-failed|response-length-prefix|expected={hexOf (lengthPrefix responseLength)}|observed={hexOf (response.extract 0 4)}"
+                    pure 1
+                  else if callerResponse != peerResponse then do
+                    sayA s!"F21|assertion-failed|response-mismatch|caller={callerResponse}|peer={peerResponse}"
+                    pure 1
+                  else if peerRequest != callerRequest then do
+                    sayA s!"F21|assertion-failed|request-mismatch|peer={peerRequest}|caller={callerRequest}"
+                    pure 1
+                  else do
+                    sayA s!"F21|ok|request={callerRequest}|response={callerResponse}"
+                    pure 0
+              | _, _ =>
+                  sayA s!"F21|setup-failed|peer-did-not-report-request-and-response|seen={showSeen seen2}"
+                  pure 2
+
+private def isTlsConnect : AmqpLeanIn.Error → Bool
+  | .tls (.connect _) => true
+  | _ => false
+
+private def isDeadline : AmqpLeanIn.Error → Bool
+  | .net .deadline => true
+  | _ => false
+
+private def isCancelled : AmqpLeanIn.Error → Bool
+  | .net .cancelled => true
+  | _ => false
+
+/-- F22/F23: a refused TLS establishment is typed `.tls (.connect _)`. An
+unexpected Channel is closed before the assertion is evaluated. -/
+private def tlsRefusalProgram (id host : String) (port : UInt16)
+    (options : AmqpLeanIn.Channel.ConnectOptions) : Task.Async UInt32 := do
+  match ← capture (AmqpLeanIn.Channel.connect host port options) with
+  | .error err =>
+      if isTlsConnect err then do
+        sayA s!"{id}|ok|observed=error({errorWord err})"
+        pure 0
+      else do
+        sayA s!"{id}|assertion-failed|expected=error(tls.connect)|observed=error({errorWord err})"
+        pure 1
+  | .ok channel =>
+      closeQuietly channel
+      sayA s!"{id}|assertion-failed|expected=error(tls.connect)|observed=ok(channel)"
+      pure 1
+
+/-- F31/F32: connection options are honoured. F31's budget is already expired;
+F32's stop handle is already resolved. -/
+private def optionRefusalProgram (id : String) (port : UInt16)
+    (options : AmqpLeanIn.Channel.ConnectOptions) (expected : AmqpLeanIn.Error → Bool)
+    (expectWord : String) : Task.Async UInt32 := do
+  match ← capture (AmqpLeanIn.Channel.connect "127.0.0.1" port options) with
+  | .error err =>
+      if expected err then do
+        sayA s!"{id}|ok|observed=error({errorWord err})"
+        pure 0
+      else do
+        sayA s!"{id}|assertion-failed|expected=error({expectWord})|observed=error({errorWord err})"
+        pure 1
+  | .ok channel =>
+      closeQuietly channel
+      sayA s!"{id}|assertion-failed|expected=error({expectWord})|observed=ok(channel)"
+      pure 1
+
+private def spawnPeer (args : Array String) : IO (IO.Process.Child
+    { stdin := .piped, stdout := .piped, stderr := .inherit }) :=
+  IO.Process.spawn {
+    cmd := "python3"
+    args := args
+    stdin := .piped
+    stdout := .piped
+    stderr := .inherit : IO.Process.SpawnArgs }
+
+private def runExchange (e : Exe) : IO UInt32 := do
+  let child ← spawnPeer #["peer.py", "tls-exchange",
+    "fixtures/trusted-leaf.pem", "fixtures/trusted-leaf-key.pem"]
+  let ready ← child.stdout.getLine
+  match parseReady ready with
+  | none =>
+      IO.println s!"F21|setup-failed|peer-not-ready|line={ready}"
+      child.kill
+      let _ ← child.wait
+      return 2
+  | some port =>
+      let rc ← Runtime.run e (f21Program child.stdout port)
+      Runtime.Io.stop
+      child.kill
+      let _ ← child.wait
+      return rc
+
+private def runTlsRefusal (e : Exe) (id mode cert key host : String) : IO UInt32 := do
+  let child ← spawnPeer #["peer.py", mode, cert, key]
+  let ready ← child.stdout.getLine
+  match parseReady ready with
+  | none =>
+      IO.println s!"{id}|setup-failed|peer-not-ready|line={ready}"
+      child.kill
+      let _ ← child.wait
+      return 2
+  | some port =>
+      let options : AmqpLeanIn.Channel.ConnectOptions :=
+        { caFile := some "fixtures/trusted-ca.pem" }
+      let rc ← Runtime.run e (tlsRefusalProgram id host port options)
+      Runtime.Io.stop
+      child.kill
+      let _ ← child.wait
+      return rc
+
+private def runPlainOption (e : Exe) (id : String) : IO UInt32 := do
+  let child ← spawnPeer #["peer.py", "plain"]
+  let ready ← child.stdout.getLine
+  match parseReady ready with
+  | none =>
+      IO.println s!"{id}|setup-failed|peer-not-ready|line={ready}"
+      child.kill
+      let _ ← child.wait
+      return 2
+  | some port =>
+      let rc ←
+        if id == "F31" then
+          Runtime.run e (optionRefusalProgram "F31" port
+            { timeout := some (Std.Time.Millisecond.Offset.ofNat 0) } isDeadline "net.deadline")
+        else do
+          let cell ← Task.Join.resolved ()
+          let token ← Task.Cancel.new
+          let stop : Task.Task Unit := ⟨cell, token⟩
+          Runtime.run e (optionRefusalProgram "F32" port { stop := some stop } isCancelled "net.cancelled")
+      Runtime.Io.stop
+      child.kill
+      let _ ← child.wait
+      return rc
+
+private def runCase (case : String) : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let rc ← match case with
+    | "F21" => runExchange e
+    | "F22" => runTlsRefusal e "F22" "tls-handshake" "fixtures/untrusted-leaf.pem" "fixtures/untrusted-leaf-key.pem" "127.0.0.1"
+    | "F23" => runTlsRefusal e "F23" "tls-handshake-localhost" "fixtures/mismatch-leaf.pem" "fixtures/mismatch-leaf-key.pem" "localhost"
+    | "F31" => runPlainOption e "F31"
+    | "F32" => runPlainOption e "F32"
+    | other => do
+        IO.eprintln s!"driver|setup-failed|unknown-case|{other}"
+        pure 2
+  return rc
+
+end F2Driver
+
+open F2Driver
+
+def main : IO UInt32 := do
+  match ← IO.getEnv "F2_CASE" with
+  | none =>
+      IO.eprintln "driver|setup-failed|F2_CASE is not set"
+      return 2
+  | some case =>
+      try
+        runCase case
+      catch err =>
+        IO.eprintln s!"driver|setup-failed|{err}"
+        return 2

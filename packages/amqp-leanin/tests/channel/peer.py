@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Independent loopback peer for the Channel contracts.
+
+The compiled caller owns every assertion; this peer only reports what it
+observed. Each observation is one line on stdout, flushed immediately:
+
+  READY <port> [addresses]
+  CONNECTION accepted | CONNECTION none
+  HANDSHAKE ok | HANDSHAKE fail
+  REQUEST <hex>          the length-prefixed request's payload, as parsed
+  RESPONSE <hex>         the length-prefixed response's payload, as sent
+  EOF
+
+Modes:
+  tls-exchange CERT KEY            verified TLS exchange, one connection
+  tls-handshake CERT KEY           TLS listener reporting handshake completion
+  tls-handshake-localhost CERT KEY TLS listener on every loopback address
+                                   the system resolver returns for localhost
+  plain                            plain TCP listener draining one connection
+
+Only loopback addresses are bound. Socket timeouts bound teardown; no
+assertion depends on elapsed time, and no certificate is generated here.
+"""
+
+import selectors
+import socket
+import ssl
+import sys
+
+# The caller sends a big-endian 32-bit length followed by this many payload
+# bytes; the peer sends the same framing back. Both constants are contract
+# inputs, fixed here and in driver.lean.
+RESPONSE_PAYLOAD = bytes(((i * 7) + 3) & 0xFF for i in range(32))
+
+ACCEPT_TIMEOUT = 15.0
+SOCKET_TIMEOUT = 10.0
+
+
+def note(line):
+    print(line, flush=True)
+
+
+def recv_exact(sock, count):
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            return None
+        data += chunk
+    return data
+
+
+def listen_v4():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    return srv, srv.getsockname()[1]
+
+
+def listen_localhost():
+    """Bind every loopback address localhost resolves to, on one port."""
+    infos = socket.getaddrinfo("localhost", 0, socket.AF_UNSPEC,
+                               socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
+    seen = []
+    for family, socktype, proto, _name, sockaddr in infos:
+        host = sockaddr[0]
+        if (family, host) not in seen:
+            seen.append((family, host))
+    first = None
+    port = None
+    listeners = []
+    hosts = []
+    for family, host in seen:
+        srv = socket.socket(family, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            srv.bind((host, 0 if port is None else port))
+        except OSError:
+            srv.close()
+            continue
+        if port is None:
+            port = srv.getsockname()[1]
+            first = srv
+        srv.listen(8)
+        listeners.append(srv)
+        hosts.append(host)
+    if first is None:
+        raise RuntimeError("no loopback address for localhost")
+    return listeners, port, hosts
+
+
+def accept_any(listeners):
+    sel = selectors.DefaultSelector()
+    for srv in listeners:
+        sel.register(srv, selectors.EVENT_READ)
+    try:
+        events = sel.select(ACCEPT_TIMEOUT)
+        if not events:
+            return None
+        srv = events[0][0].fileobj
+        conn, _ = srv.accept()
+        return conn
+    finally:
+        sel.close()
+
+
+def server_context(cert_file, key_file):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert_file, key_file)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def tls_exchange(cert_file, key_file):
+    srv, port = listen_v4()
+    note(f"READY {port}")
+    srv.settimeout(ACCEPT_TIMEOUT)
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        note("CONNECTION none")
+        return
+    note("CONNECTION accepted")
+    try:
+        stream = server_context(cert_file, key_file).wrap_socket(conn, server_side=True)
+    except Exception:
+        note("HANDSHAKE fail")
+        try:
+            conn.close()
+        except OSError:
+            pass
+        return
+    note("HANDSHAKE ok")
+    stream.settimeout(SOCKET_TIMEOUT)
+    try:
+        head = recv_exact(stream, 4)
+        if head is None:
+            note("REQUEST absent")
+            return
+        size = int.from_bytes(head, "big")
+        payload = recv_exact(stream, size)
+        if payload is None:
+            note("REQUEST absent")
+            return
+        note(f"REQUEST {payload.hex()}")
+        stream.sendall(len(RESPONSE_PAYLOAD).to_bytes(4, "big") + RESPONSE_PAYLOAD)
+        note(f"RESPONSE {RESPONSE_PAYLOAD.hex()}")
+        while True:
+            chunk = stream.recv(4096)
+            if not chunk:
+                break
+        note("EOF")
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def tls_handshake(cert_file, key_file, localhost=False):
+    if localhost:
+        listeners, port, hosts = listen_localhost()
+        note(f"READY {port} {','.join(hosts)}")
+    else:
+        srv, port = listen_v4()
+        listeners = [srv]
+        note(f"READY {port}")
+    conn = accept_any(listeners)
+    for srv in listeners:
+        srv.close()
+    if conn is None:
+        note("CONNECTION none")
+        return
+    note("CONNECTION accepted")
+    conn.settimeout(SOCKET_TIMEOUT)
+    try:
+        stream = server_context(cert_file, key_file).wrap_socket(conn, server_side=True)
+        note("HANDSHAKE ok")
+        stream.settimeout(SOCKET_TIMEOUT)
+        try:
+            while True:
+                chunk = stream.recv(4096)
+                if not chunk:
+                    break
+            note("EOF")
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except OSError:
+            pass
+    except Exception:
+        note("HANDSHAKE fail")
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def plain():
+    srv, port = listen_v4()
+    note(f"READY {port}")
+    srv.settimeout(ACCEPT_TIMEOUT)
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        note("CONNECTION none")
+        return
+    note("CONNECTION accepted")
+    conn.settimeout(SOCKET_TIMEOUT)
+    try:
+        while True:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+        note("EOF")
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def main(argv):
+    if len(argv) < 2:
+        note("PEER error=missing mode")
+        return 2
+    mode = argv[1]
+    if mode == "tls-exchange" and len(argv) == 4:
+        tls_exchange(argv[2], argv[3])
+    elif mode == "tls-handshake" and len(argv) == 4:
+        tls_handshake(argv[2], argv[3])
+    elif mode == "tls-handshake-localhost" and len(argv) == 4:
+        tls_handshake(argv[2], argv[3], localhost=True)
+    elif mode == "plain" and len(argv) == 2:
+        plain()
+    else:
+        note(f"PEER error=bad arguments for {mode}")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
