@@ -113,6 +113,79 @@ a Channel is returned unexpectedly, the caller closes it before evaluating the
 assertion.
 
 
+### F24
+
+**A read that exhausts its budget fails as a net deadline and leaves the
+channel closed.**
+
+**Actor:** a compiled caller of `AmqpLeanIn.Channel`.
+
+**Given:** `peer.py tls-withhold` is ready on `127.0.0.1`, presenting
+`fixtures/trusted-leaf.pem` and `fixtures/trusted-leaf-key.pem` signed by
+`fixtures/trusted-ca.pem`, and the caller trusts that CA file. The peer
+completes the TLS handshake and then sends no application byte until it is
+told to release. The caller supplies a `HarnessClock` through
+`connect("127.0.0.1", port, { caFile := some ..., clock := some ... })` and a
+1000 ms budget through `readExact`'s `OperationOptions.timeout`.
+
+**When:** the caller connects, starts `readExact` for the framed response
+length as a task over the open channel, and waits until that task has yielded
+with the peer still withholding bytes. Then the caller advances the
+`HarnessClock` past the 1000 ms budget, releases the peer's fixed framed
+response, and issues a second public `readExact` for one byte on the same
+handle. A test-owned timer is scheduled on the same clock immediately before
+the advance, so an implementation that ignores the option still has an instant
+to advance to.
+
+**Then:** the first `readExact` returns exactly `.error (.net .deadline)`, and
+the later `readExact` returns exactly `.error (.net .closed)`; both
+constructors are matched structurally and no diagnostic string is inspected. A
+successful read, a short buffer, a closed-but-different constructor, or any
+other error fails the assertion. The peer must report its release and
+teardown; a missing handshake, a missing or rejected release, or a missing
+teardown line is a setup failure that never reached the assertion. The
+scenario asserts the typed timeout and the terminal close; it does not
+establish the internal partial-accumulation branch, because no public reading
+distinguishes bytes the peer has sent from bytes the accumulator has consumed.
+The 1000 ms budget is one budget for the whole `readExact`, not one per
+accumulated chunk. No assertion reads elapsed time; the peer's socket timeout
+only bounds setup and teardown.
+
+
+### F25
+
+**A stop that resolves during a read fails as a net cancellation and leaves
+the channel closed.**
+
+**Actor:** a compiled caller of `AmqpLeanIn.Channel`.
+
+**Given:** `peer.py tls-withhold` is ready on `127.0.0.1`, presenting
+`fixtures/trusted-leaf.pem` and `fixtures/trusted-leaf-key.pem` signed by
+`fixtures/trusted-ca.pem`, and the caller trusts that CA file. The peer
+completes the TLS handshake and then sends no application byte until it is
+told to release. The caller holds an unresolved `Task.Task Unit` and supplies
+it through `readExact`'s `OperationOptions.stop`; no `HarnessClock` is
+supplied and no budget is asserted.
+
+**When:** the caller connects, starts `readExact` for the framed response
+length as a task over the open channel, and waits until that task has yielded
+with the peer still withholding bytes. Then the caller resolves that same stop
+handle, releases the peer's fixed framed response, and issues a second public
+`readExact` for one byte on the same handle.
+
+**Then:** the first `readExact` returns exactly `.error (.net .cancelled)`,
+and the later `readExact` returns exactly `.error (.net .closed)`; both
+constructors are matched structurally and no diagnostic string is inspected. A
+successful read, a short buffer, a closed-but-different constructor, or any
+other error fails the assertion. The peer must report its release and
+teardown; a missing handshake, a missing or rejected release, or a missing
+teardown line is a setup failure that never reached the assertion. The
+scenario asserts the typed cancellation and the terminal close; it does not
+establish the internal partial-accumulation branch, because no public reading
+distinguishes bytes the peer has sent from bytes the accumulator has consumed,
+and it makes no elapsed-time assertion.
+
+
 ### F28
 
 **An incomplete TLS read after an abrupt transport close is a typed TLS I/O error.**

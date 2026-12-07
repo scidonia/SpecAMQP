@@ -1,4 +1,5 @@
 import AmqpLeanIn.Channel
+import LeanIn.Runtime.Net
 
 /-!
 # Channel contract caller
@@ -175,6 +176,49 @@ private def isTlsIo : AmqpLeanIn.Error → Bool
   | .tls (.io _) => true
   | _ => false
 
+private def isClosed : AmqpLeanIn.Error → Bool
+  | .net .closed => true
+  | _ => false
+
+/-- The observed read outcome, carried to the assertion line without
+inspecting any diagnostic text. -/
+private def outcomeWord : Except AmqpLeanIn.Error ByteArray → String
+  | .error err => s!"error({errorWord err})"
+  | .ok bytes => s!"ok({bytes.size})"
+
+/-- The framed response the withholding peer sends once released, so a caller
+that ignores the operation options still reads a complete success. -/
+private def withheldReadCount : Nat := 4 + responseLength
+
+/-- A task handle whose cell nobody has resolved yet. -/
+private def newGate : IO (Task.Task Unit) := do
+  let cell ← Task.Join.new (α := Unit)
+  let token ← Task.Cancel.new
+  return ⟨cell, token⟩
+
+/-- Wait until every step already queued ahead of this one has run. A normal
+priority task is enqueued in the worker's FIFO ring, behind anything an
+interrupted read queued while it suspended; awaiting it therefore drains that
+setup before the caller supplies the interruption. -/
+private def settleReadSetup (e : Exe) : Task.Async Unit := do
+  let turn ← Runtime.spawn e Runtime.Priority.normal (pure ())
+  Task.Async.await turn
+
+/-- Schedule a test-owned trigger on the clock and advance to it. The trigger
+is needed because an implementation that ignores `timeout` arms no deadline of
+its own; the advance still moves the clock past the claimed budget. -/
+private def advancePastDeadline (hc : Runtime.HarnessClock) : Task.Async Unit := do
+  let clock := Runtime.HarnessClock.clock hc
+  let cancel ← Task.Cancel.new
+  clock.schedule (Std.Time.Millisecond.Offset.ofNat 2000) cancel (pure ())
+  let _ ← Runtime.HarnessClock.advance hc
+  pure ()
+
+/-- Resolve the caller's stop handle once the read is known to be suspended. -/
+private def resolveStop (stop : Task.Task Unit) : Task.Async Unit := do
+  let push ← Task.Async.push
+  Task.Join.resolve stop.cell push ()
+
 /-- F22/F23: a refused TLS establishment is typed `.tls (.connect _)`. An
 unexpected Channel is closed before the assertion is evaluated. -/
 private def tlsRefusalProgram (id host : String) (port : UInt16)
@@ -248,6 +292,69 @@ private def f28Program (peer : IO.FS.Handle) (port : UInt16) : Task.Async UInt32
           sayA s!"F28|setup-failed|peer-did-not-report-abrupt-close|seen={showSeen seen}"
           pure 2
 
+
+/-- F24/F25: a read pending on a withholding peer is interrupted through the
+public options, and the same handle refuses a later read.
+
+The caller connects, starts `readExact` in its own task, and waits for that
+task to yield; a gate resolved immediately before the read starts makes the
+parent's continuation older than the read's own setup, and the drain turn then
+waits until that setup (a deadline timer or a stop watcher) has run. Only then
+does the caller advance the clock or resolve the stop. The peer is released
+afterwards so an implementation that ignores the option still completes; its
+fixed framed response is readable as a success, which is what fails this
+scenario's own assertion on such an implementation. -/
+private def interruptedReadProgram (e : Exe) (id : String)
+    (peerIn peerOut : IO.FS.Handle) (port : UInt16)
+    (options : AmqpLeanIn.Channel.OperationOptions)
+    (clock? : Option Runtime.Clock) (interrupt : Task.Async Unit) : Task.Async UInt32 := do
+  let connectOptions : AmqpLeanIn.Channel.ConnectOptions :=
+    { caFile := some "fixtures/trusted-ca.pem", clock := clock? }
+  match ← capture (AmqpLeanIn.Channel.connect "127.0.0.1" port connectOptions) with
+  | .error err =>
+      sayA s!"{id}|setup-failed|connect={errorWord err}"
+      pure 2
+  | .ok channel =>
+      let gate ← newGate
+      let readHandle ← Task.Async.spawn do
+        let push ← Task.Async.push
+        Task.Join.resolve gate.cell push ()
+        capture (AmqpLeanIn.Channel.readExact channel withheldReadCount options)
+      let _ ← Task.Async.await gate
+      settleReadSetup e
+      interrupt
+      Task.Async.ofIO do
+        peerIn.putStrLn "RELEASE"
+        peerIn.flush
+      let first ← Task.Async.await readHandle
+      let (eof?, seen) ← Task.Async.ofIO (awaitLine peerOut "EOF" 10 #[])
+      match eof? with
+      | none =>
+          sayA s!"{id}|setup-failed|peer-did-not-report-release-teardown|first={outcomeWord first}|seen={showSeen seen}"
+          pure 2
+      | some _ =>
+          if seen.contains "RELEASE invalid" then
+            sayA s!"{id}|setup-failed|peer-rejected-release|first={outcomeWord first}|seen={showSeen seen}"
+            pure 2
+          else do
+            let later ← capture (AmqpLeanIn.Channel.readExact channel 1 {})
+            closeQuietly channel
+            let expectedFirst := if id == "F24" then "net.deadline" else "net.cancelled"
+            let firstOk := match first with
+              | .error err => if id == "F24" then isDeadline err else isCancelled err
+              | .ok _ => false
+            let laterOk := match later with
+              | .error err => isClosed err
+              | .ok _ => false
+            if firstOk && laterOk then
+              sayA s!"{id}|ok|first=error({expectedFirst})|later=error(net.closed)"
+              pure 0
+            else do
+              let laterText := match later with
+                | .error err => s!"error({errorWord err})"
+                | .ok bytes => s!"ok({bytes.size})"
+              sayA s!"{id}|assertion-failed|first=expected=error({expectedFirst})|observed={outcomeWord first}|later=expected=error(net.closed)|observed={laterText}"
+              pure 1
 
 private def spawnPeer (args : Array String) : IO (IO.Process.Child
     { stdin := .piped, stdout := .piped, stderr := .inherit }) :=
@@ -335,12 +442,49 @@ private def runPlainOption (e : Exe) (id : String) : IO UInt32 := do
       let _ ← child.wait
       return rc
 
+private def runReadInterruption (e : Exe) (id : String) : IO UInt32 := do
+  let child ← spawnPeer #["peer.py", "tls-withhold",
+    "fixtures/trusted-leaf.pem", "fixtures/trusted-leaf-key.pem"]
+  let ready ← child.stdout.getLine
+  match parseReady ready with
+  | none =>
+      IO.println s!"{id}|setup-failed|peer-not-ready|line={ready}"
+      child.kill
+      let _ ← child.wait
+      return 2
+  | some port =>
+      -- A listener bound before `Runtime.run` keeps that entry on the
+      -- default-context `blockOnIo` driver, which is the shape the TLS pump's
+      -- live stall clock is built for.
+      let _listener ← Runtime.Listener.bind (Runtime.loopback 0)
+      let rc ←
+        if id == "F24" then do
+          let hc ← Runtime.HarnessClock.new
+          let clock := Runtime.HarnessClock.clock hc
+          let options : AmqpLeanIn.Channel.OperationOptions :=
+            { timeout := some (Std.Time.Millisecond.Offset.ofNat 1000) }
+          Runtime.run e (interruptedReadProgram e id child.stdin child.stdout port
+            options (some clock) (advancePastDeadline hc))
+        else do
+          let cell ← Task.Join.new (α := Unit)
+          let token ← Task.Cancel.new
+          let stop : Task.Task Unit := ⟨cell, token⟩
+          let options : AmqpLeanIn.Channel.OperationOptions := { stop := some stop }
+          Runtime.run e (interruptedReadProgram e id child.stdin child.stdout port
+            options none (resolveStop stop))
+      Runtime.Io.stop
+      child.kill
+      let _ ← child.wait
+      return rc
+
 private def runCase (case : String) : IO UInt32 := do
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
   let rc ← match case with
     | "F21" => runExchange e
     | "F22" => runTlsRefusal e "F22" "tls-handshake" "fixtures/untrusted-leaf.pem" "fixtures/untrusted-leaf-key.pem" "127.0.0.1"
     | "F23" => runTlsRefusal e "F23" "tls-handshake-localhost" "fixtures/mismatch-leaf.pem" "fixtures/mismatch-leaf-key.pem" "localhost"
+    | "F24" => runReadInterruption e "F24"
+    | "F25" => runReadInterruption e "F25"
     | "F28" => runTruncate e
     | "F31" => runPlainOption e "F31"
     | "F32" => runPlainOption e "F32"

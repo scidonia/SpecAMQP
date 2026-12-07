@@ -19,6 +19,9 @@ Modes:
   tls-handshake CERT KEY           TLS listener reporting handshake completion
   tls-handshake-localhost CERT KEY TLS listener on every loopback address
                                    the system resolver returns for localhost
+  tls-withhold CERT KEY            verified TLS listener that sends nothing
+                                   until RELEASE arrives on stdin, then sends
+                                   the fixed framed response and closes
   plain                            plain TCP listener draining one connection
 
 Only loopback addresses are bound. Socket timeouts bound teardown; no
@@ -207,6 +210,61 @@ def tls_truncate(cert_file, key_file):
     note(f"ABRUPT {len(TRUNCATION_PREFIX)}")
 
 
+def tls_withhold(cert_file, key_file):
+    """Handshake, withhold application bytes, then answer an explicit RELEASE.
+
+    The caller owns the read and every assertion. Until the RELEASE line
+    arrives this mode sends nothing, so a pending read stays pending; the
+    socket timeout bounds setup and teardown only, and the stdin wait is
+    ended by the caller's line or by the caller killing this process.
+    """
+    srv, port = listen_v4()
+    note(f"READY {port}")
+    srv.settimeout(ACCEPT_TIMEOUT)
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        note("CONNECTION none")
+        srv.close()
+        return
+    note("CONNECTION accepted")
+    conn.settimeout(SOCKET_TIMEOUT)
+    try:
+        stream = server_context(cert_file, key_file).wrap_socket(
+            conn, server_side=True)
+    except Exception:
+        note("HANDSHAKE fail")
+        try:
+            conn.close()
+        except OSError:
+            pass
+        srv.close()
+        return
+    note("HANDSHAKE ok")
+    srv.close()
+    stream.settimeout(SOCKET_TIMEOUT)
+    try:
+        line = sys.stdin.readline()
+        if line.strip() != "RELEASE":
+            note("RELEASE invalid")
+        else:
+            payload = len(RESPONSE_PAYLOAD).to_bytes(4, "big") + RESPONSE_PAYLOAD
+            try:
+                stream.sendall(payload)
+                sent = len(RESPONSE_PAYLOAD)
+            except Exception:
+                sent = 0
+            note(f"RELEASED {sent}")
+    except Exception:
+        note("RELEASE fail")
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+        note("EOF")
+
+
 def tls_handshake(cert_file, key_file, localhost=False):
     if localhost:
         listeners, port, hosts = listen_localhost()
@@ -286,6 +344,8 @@ def main(argv):
         tls_truncate(argv[2], argv[3])
     elif mode == "tls-handshake-localhost" and len(argv) == 4:
         tls_handshake(argv[2], argv[3], localhost=True)
+    elif mode == "tls-withhold" and len(argv) == 4:
+        tls_withhold(argv[2], argv[3])
     elif mode == "plain" and len(argv) == 2:
         plain()
     else:
