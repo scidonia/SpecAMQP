@@ -7,12 +7,11 @@
 # Observable contract:
 #
 #   1. no handwritten or shipped Lean module under `lean/Spec`, `lean/Contracts`,
-#      `lean/Proofs`, `lean/Ref`, `lean/Harness` or `lean/Impl`, nor any module
-#      under `scripts/loopback`, contains `sorry`, `admit`, `native_decide`,
-#      `partial def`, `axiom`, `constant`, `unsafe`, `opaque`, `extern` or
-#      `@[implemented_by]` — and the scanner is not vacuous: a planted file
-#      containing each of those is flagged, with file and line, before the real
-#      tree is scanned;
+#      `lean/Proofs`, `lean/Ref`, `lean/Harness`, `lean/Impl` or `lean/Shell`, nor
+#      any module under `scripts/loopback`, contains a banned construct. The banned
+#      constructs are exactly the scanner's `PATTERNS` table below; read it rather
+#      than this prose. The scanner is not vacuous: a planted file containing each
+#      construct is flagged, with file and line, before the real tree is scanned;
 #   1a. the one permitted `extern` boundary is `lean/Impl/Transport.lean`
 #      (`PLAN.md` §23.1), where externs are counted and not flagged and anywhere
 #      else are flagged. Both directions are planted before the real tree is
@@ -21,13 +20,12 @@
 #      boundary's size a measurement rather than a claim;
 #   2. the accepted public theorem's transitive axiom inventory is printed and
 #      contains no `sorryAx`, and no axiom outside the reviewed list;
-#   3. generated and harness modules are out of scope by construction — the scan
-#      names the directories it covers, so an omission is visible rather than
-#      implied.
-#   **The clauses run in order and the first failure stops the gate, which hides the later ones.**
-#   That is not a hypothetical: clause 2's probe was unresolvable for several commits while clause 1
-#   failed first on two `sorry`s, so a red gate read as "the scan found trust" when the scan was in
-#   fact clean and the probe had not run. A green clause 1 is not evidence about clause 2.
+#   3. generated modules are out of scope by construction — the scan names the
+#      directories it covers, so an omission is visible rather than implied. The
+#      scope does include `lean/Harness`; only `lean/Generated` is excluded.
+#   **Every clause reports on every run: a failure is recorded and the gate continues,
+#   so one red clause does not hide the later ones.** A success line is printed only
+#   when the clauses before it passed, so a green clause 1 is not evidence about clause 2.
 #   4. the whole package builds. Every other gate here — this one included until
 #      now — builds *named* targets, and a text scan cannot see an unclosed goal,
 #      so a proof module that does not compile is invisible to all of them until
@@ -44,9 +42,9 @@ set -euo pipefail
 
 readonly root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # Every handwritten Lean tree, and the list is the whole of the gate's scope: `Shell` was added
-# today, and until it was, the shipped process was unscanned for exactly the constructs this
-# gate exists for — `axiom`, `opaque`, `partial`, `unsafe`, `implemented_by` — each of which
-# compiles clean, so the package-build clause does not cover it either.
+# today, and until it was, the shipped process was unscanned for the trust-bearing constructs
+# the scanner's `PATTERNS` table enumerates — each of which compiles clean, so the package-build
+# clause does not cover it either.
 readonly scanned_dirs=(Spec Contracts Proofs Ref Harness Impl Shell)
 readonly scanned_extra=("$root/scripts/loopback")
 readonly extern_boundary="Impl/Transport.lean"
@@ -244,7 +242,7 @@ python3 "$tmp/scan.py" "$extern_boundary" "${scanned_dirs[@]/#/$root/lean/}" \
   "${scanned_extra[@]}" >"$tmp/scan.log" 2>&1 ||
   { cat "$tmp/scan.log"; problem "the specification contains trust-bearing constructs"; }
 sed 's/^/     /' "$tmp/scan.log"
-note "no sorry, admit, native_decide, partial, axiom, constant, opaque, unsafe or @"'"'"'[implemented_by] beyond the counted boundary"
+note "no construct from the scanner's PATTERNS table beyond the counted boundary"
 
 # The boundary's other half, which the `extern` count does not cover: nothing inside `lean/Impl`
 # may import it. The count pins *where* the unproved declarations are; this pins that the proved
@@ -261,16 +259,16 @@ note "no module under lean/Impl imports the boundary, so the proved part of the 
 # the specification claims is inventoried here, not only the first: a theorem proved from
 # nothing but the library and another proved through an axiom nobody looked at are
 # different claims, and the difference is only visible if each is asked.
-# The modules the probe prints from must be built first: `lake env lean` uses whatever
-# olean exists, so a probe run against a stale build reports an unknown constant and the
-# failure reads like a missing theorem rather than a missing build.
-( cd "$root/lean" && LAKE_NO_CACHE=1 lake build Contracts.Codec Contracts.FrameCodec \
-    Contracts.FrameCodecAcceptance Contracts.TypeSystem Proofs.CodecFrameLaws \
-    Proofs.CodecRoundTrip Proofs.CodecRoundTripCompound Proofs.CodecRoundTripDescribed \
-    Proofs.CodecRoundTripNarrowest Proofs.CodecRoundTripVariable Spec.ReadLaws Spec.Message \
-    Contracts.SaslAcceptance Proofs.SaslDialogue Contracts.FrameConformance \
-    Contracts.ConnectionConformance Proofs.ConnectionConformance ) >"$tmp/axiombuild.log" 2>&1 ||
-  problem "building the modules the axiom probe reads failed: $(tail -3 "$tmp/axiombuild.log")"
+# The whole package is built first: `lake env lean` uses whatever olean exists, so a
+# probe run against a stale build reports an unknown constant and the failure reads like
+# a missing theorem rather than a missing build. `lake build` with no arguments builds
+# every library and executable the lakefile registers — hence every module the probe
+# imports. A named-target list would have to be kept in step with those imports and was
+# not, so the package build is the only one here that covers the module set rather than
+# a list of targets.
+( cd "$root/lean" && LAKE_NO_CACHE=1 lake build ) >"$tmp/packagebuild.log" 2>&1 ||
+  problem "the package does not build: $(grep -m2 -E '^(error|✖|some modules)' "$tmp/packagebuild.log" | tr '\n' ' ')"
+note "the whole package builds, proofs included, not only the targets the probes name"
 
 cat >"$tmp/Axioms.lean" <<'AXIOMS'
 import Contracts.FrameCodec
@@ -504,14 +502,6 @@ WALK
 note "every accepted theorem's axiom inventory contains no sorryAx and no ofReduceBool"
 
 note "every clause above reported: the scan, the probe, the inventory and the package build"
-
-# The package build, which is the only check here that covers the module set rather
-# than a list of targets. `lake build` with no arguments builds every library and
-# executable the lakefile registers, so a module with unsolved goals fails here even
-# when no contract names it yet and no scan can see it.
-( cd "$root/lean" && LAKE_NO_CACHE=1 lake build ) >"$tmp/packagebuild.log" 2>&1 ||
-  problem "the package does not build: $(grep -m2 -E '^(error|✖|some modules)' "$tmp/packagebuild.log" | tr '\n' ' ')"
-note "the whole package builds, proofs included, not only the targets the probes name"
 
 # Every clause has reported by now, so the verdict is this gate's own.
 if [ "$problems" -gt 0 ]; then
