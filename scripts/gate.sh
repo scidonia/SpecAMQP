@@ -44,7 +44,17 @@ for contract in \
   tests/contracts/r2_endpoint_shell.sh \
   tests/contracts/r4_wire_differential.sh
 do
-  run bash "$contract"
+  case "$contract" in
+    tests/contracts/r2_endpoint_shell.sh)
+      # r1's loopback servers outlive the r1 contract and occupy 47300-51300;
+      # scanning a pid-derived base there reports a false port collision.
+      SPECAMQP_ENDPOINT_PORT_BASE=52000 SPECAMQP_ENDPOINT_PORT_ATTEMPTS=80 \
+        run bash "$contract"
+      ;;
+    *)
+      run bash "$contract"
+      ;;
+  esac
 done
 
 if [ -f packages/amqp-leanin/lakefile.lean ]; then
