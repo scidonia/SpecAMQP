@@ -190,11 +190,10 @@ it refuses any hash mismatch.
 
 ## Environment
 
-The current pin is Lean `4.31.0` with mathlib `fabf563…`. The project is moving to Lean
-`4.35.0` and a matching mathlib; the migration rewrites `s0_lean_environment.sh` and
-`toolchain/downstream-pins.toml`. Downstream proof composition with TemperMint is not
-claimed during or after that migration until TemperMint moves or pins an older
-SpecAMQP revision; the pin record states the divergence rather than asserting equality.
+The current pin is Lean `4.35.0` with mathlib `56a005855ea17e0b0958f73ec801ae140b0a1679`.
+TemperMint remains at Lean `4.31.0` and mathlib `fabf563…`, recorded as a downstream
+divergence in `toolchain/downstream-pins.toml`; no downstream proof composition is claimed
+until TemperMint moves or pins an older SpecAMQP revision.
 
 The `spec` shell provisions a writable copy of the pinned mathlib closure into the
 gitignored `lean/.lake` from the prewarmed store path named by

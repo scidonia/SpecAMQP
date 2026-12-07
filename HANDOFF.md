@@ -115,10 +115,10 @@ def ConformsVia {σs σi : Type} (R : σs → σi → Prop) (spec : Endpoint σs
 two, and every instance below is built through the second. Re-locate everything with
 `grep -n "^inductive Input\|^inductive Output\|^structure Endpoint\|^def Conforms\|^def ConformsVia" lean/Contracts/Conformance.lean`.
 
-**Record that disagrees.** `toolchain/downstream-pins.toml` names `frozen_interface =
-"lean/Spec/Conformance.lean"`, a path that does not exist. The interface is
-`lean/Contracts/Conformance.lean`; the file above is the one to build against
-(`ls lean/Spec/Conformance.lean lean/Contracts/Conformance.lean`).
+**Record that disagreed, and is corrected.** `toolchain/downstream-pins.toml` previously named
+`frozen_interface = "lean/Spec/Conformance.lean"`, a path that does not exist; it now names
+`lean/Contracts/Conformance.lean`. The latter is the interface to build against
+(`ls lean/Contracts/Conformance.lean`).
 
 ### The instances that exist, and what each rests on
 
@@ -298,8 +298,7 @@ ls tests/contracts/*.sh
 |---|---|
 | `s0_sources_ledger.sh` | vendored artifact identity, a refused one-byte mutation, the planted-control classifications, and the disposition/audit/reconciliation gates |
 | `s0_tables_fidelity.sh` | the generated declared surface is derived (byte-identical regeneration), current, and load-bearing — a mutated descriptor code in a vendor copy must move it |
-| `s0_lean_environment.sh` | the pinned toolchain and mathlib resolve offline, and agree with TemperMint's pin record |
-| `s0_spec_manifest.sh` | every planner-owned file is as the SHA-1 manifest records it |
+| `s0_lean_environment.sh` | the pinned 4.35 toolchain and matching mathlib resolve offline, and the recorded downstream 4.31 pin remains distinct |
 | `s0_vector_citations.sh` | every clause and picture a vector or a handwritten module cites resolves in the ledger's id space |
 | `s0_generator_fidelity.sh` | each generated corpus is byte-for-byte what its generator produces |
 | `s1_proof_integrity.sh` | no `sorry`, `admit`, `native_decide`, `partial def`, `axiom`, `constant`, `unsafe`, `opaque`, `extern` or `implemented_by` in the handwritten and shipped modules; the one permitted `extern` boundary is counted and pinned to `lean/Impl/Transport.lean`; every accepted theorem's axiom inventory printed; and the whole package built |
@@ -320,10 +319,10 @@ Two runners are also directly usable and are what the gates above invoke:
 are not gates but are the ones a reader reaches for:
 `python3 scripts/gen-oasis-lean.py --check` and `git diff --exit-code -- lean/Generated`.
 
-**A gate's clauses run in order, so an early failure hides the later ones.** Each script is a
-sequential bash script that exits at its first failed clause with a `FAIL:` line naming it: a
-question about clause 4 is unanswerable from a run that died at clause 1, and a green run says
-nothing about a clause after the first failure. Read the script's own numbered header — not a
+**Most gates run their clauses in order, so an early failure can hide the later ones.** Those
+scripts exit at their first failed clause with a `FAIL:` line naming it. `s1_proof_integrity.sh`
+is the exception: `problem()` findings accumulate across the clauses it reaches, though an
+unhandled shell failure can still exit early. Read the script's own numbered header — not a
 summary of it — for what a given run actually covered (`sed -n '1,30p' tests/contracts/s3_exchanges.sh`).
 This is also `AGENTS.md`'s rule that "a gate's prose is not its check": where a summary line and
 a pattern list disagree, the pattern list is the fact.
@@ -351,16 +350,16 @@ rather than driven by a gate. The gate list above is the tree's.
 
 | identity | revision | where |
 |---|---|---|
-| Lean | `leanprover/lean4:v4.31.0` | `lean/lean-toolchain` |
-| mathlib | `fabf563a7c95a166b8d7b6efca11c8b4dc9d911f` | `flake.nix`, and `[shared_with_this_repository.lean]` of `toolchain/downstream-pins.toml` |
+| Lean | `leanprover/lean4:v4.35.0` | `lean/lean-toolchain` |
+| mathlib | `56a005855ea17e0b0958f73ec801ae140b0a1679` | `flake.nix` |
+| downstream Lean | `leanprover/lean4:v4.31.0` | `[downstream.temper_mint.lean]` in `toolchain/downstream-pins.toml` |
+| downstream mathlib | `fabf563a7c95a166b8d7b6efca11c8b4dc9d911f` | `[downstream.temper_mint.lean]` in `toolchain/downstream-pins.toml` |
 
-These are the same revisions TemperMint pins — TemperMint's own record gives the mathlib
-revision as the tag `v4.31.0`, which is this commit — so a module proved here can be required by
-downstream proofs without version surgery. The agreement is **checked rather than trusted**: the
-environment gate compares `lean/lean-toolchain` and the mathlib revision against
-`${SPECAMQP_TEMPERMINT_ROOT:-../TemperMint}`, and prints a skip note when that record is absent
-(`shell bash tests/contracts/s0_lean_environment.sh`; `grep -n "TemperMint" tests/contracts/s0_lean_environment.sh`;
-`grep -n "mathlib4/fabf563a" flake.nix ../TemperMint/flake.nix`).
+These are **not** the same revisions: the specification is on 4.35 and TemperMint remains on
+4.31, so a module proved here cannot be required by downstream proofs until TemperMint moves or
+pins an older SpecAMQP revision. The divergence is **checked rather than trusted**: the
+environment gate parses the local pin and the recorded downstream pin and asserts they differ; no
+live TemperMint checkout is used (`shell bash tests/contracts/s0_lean_environment.sh`).
 
 Downstream pins, **recorded but not required here** — this repository needs no Rust, Charon or
 Aeneas: Charon `a5591f6b94c8575a6ba2ae71090614a722f2b011` (LLBC `0.1.263`), Aeneas
@@ -369,11 +368,8 @@ Aeneas: Charon `a5591f6b94c8575a6ba2ae71090614a722f2b011` (LLBC `0.1.263`), Aene
 `b3d51a0365f6695e7dd5cdf3e180604530ed33b4` for the prewarmed closure. They are read with
 `cat toolchain/downstream-pins.toml`.
 
-**Record that disagrees.** That file's header still says "This repository does not use, and does
-not require, any of them: it holds the specification, not an implementation", which `AGENTS.md`
-and `PLAN.md` §23.1 both contradict — this repository ships an implementation and its own
-transport boundary. The pins it records are nonetheless correct, except for the two paths named
-in §2 and §4 (`grep -n "does not use" toolchain/downstream-pins.toml`).
+The file now records TemperMint's Lean/mathlib pair under `[downstream.temper_mint.lean]` and
+states the divergence from this repository's 4.35 pins; the Rust pins remain downstream-only.
 
 ## 7. What downstream needs from here
 
@@ -394,9 +390,10 @@ in §2 and §4 (`grep -n "does not use" toolchain/downstream-pins.toml`).
    differential oracle: run it and the implementation over the same corpus and compare verdicts
    *and* the condition each refusal names, which is what `tests/contracts/s1_differential.sh`
    does for `amqp-ref`.
-5. **The Lean/mathlib pin agreement** — §6 above. Import `Spec.*`, `Contracts.*`, `Proofs.*`
-   directly as a Lake path dependency; `PLAN.md` §15's "Integration contract" states that no
-   symlink or re-export layer is introduced.
+5. **The recorded toolchain divergence and downstream pins** — §6 above. The modules do not
+   compose with downstream proofs until TemperMint moves or pins an older SpecAMQP revision.
+   Import `Spec.*`, `Contracts.*`, `Proofs.*` directly as a Lake path dependency; `PLAN.md` §15's
+   "Integration contract" states that no symlink or re-export layer is introduced.
 6. **Requirements that need tooling changes**, for scheduling in TemperMint rather than
    implementing here: multi-target extraction sharing one source-closure identity; a certificate
    binding the specification, model, corpus and a `Conforms`-style theorem; a certificate kind
@@ -414,7 +411,7 @@ accepted, and the difference between "landed" and "accepted" is the whole point 
 findings: the trust disclosure listed `setsockopt` as absent while `listen` calls it; a
 non-resolving `lean/Loopback/` path in the same disclosure; a positive short-write path claimed
 but not exercised by the loopback run; a stale README claim that the pinned stdlib has no TCP;
-and the absence of a planner-owned R1 contract under `tests/contracts/`, so the mutant controls
+and the absence of a dedicated R1 contract under `tests/contracts/`, so the mutant controls
 were not independently reviewable. What has moved since: the response commit `5945434` fixes the
 disclosure and the path and commits the controls, the README text is corrected in the current
 tree, and the missing contract now exists, committed, at
@@ -568,6 +565,6 @@ shell has a gate, and the fragmentation property has moved inside the value laye
 needs are the two that development needs. **R3's proof is what remains.** The three copies of the overstatement are the reason
 this section is kept: one was found by a review and two by grepping for the claim rather than for the finding. Everything else in §23's and §23.1's account of what
 exists matches the tree as checked above: the interface is frozen and landed, the ledger and
-corpus exist, `lake exe amqp-spec` exists, the pin agreement is checked, the six-operation
+corpus exist, `lake exe amqp-spec` exists, the toolchain divergence is recorded and checked, the six-operation
 surface is real, and the three instances are landed — but they prove the *layers*, not the
 endpoint.

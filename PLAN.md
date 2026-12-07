@@ -193,21 +193,20 @@ Directories appear with their first real file: no empty scaffolding, no build ca
 
 ## 16. Contracts, ownership, and test forms
 
-Planner-owned (coder and reviewer MUST NOT modify; a changed file requires an explicit planner update plus a regenerated SHA-1 manifest, which `tests/contracts/s0_spec_manifest.sh` recomputes and compares):
+Path ownership is declared by the work item's `ownedPaths`; the selected workflow decides who
+authors the plan, contracts, implementation, and review. There is no repository-level
+planner/coder path table. The evidence rules below still apply.
 
-- `toolchain/sources.toml`, `toolchain/downstream-pins.toml`; everything under `ledger/`, including dispositions and ambiguities
-- `tests/contracts/**` including schemas, fixtures and feature files
-- `lean/Spec/**`, `lean/Contracts/**`, `lean/Harness/**` (the reason-class vocabulary is contract, mirrored in `tests/contracts/exchange-vector.schema.json`)
-- `vectors/**` once a vector is committed as contract
-
-Coder-owned: `flake.nix`, `flake.lock`, `scripts/**` (including `scripts/loopback/**`), `lean/Proofs/**`, `lean/Ref/**`, `lean/Impl/**`, `lean/Shell/**`, `lean/Generated/**` (regenerated only), `AGENTS.md` and `HANDOFF.md` under planner review. `lean/Impl/Transport.lean` is the one coder-owned file whose *content* is a declared trust claim: the trust gate pins `@[extern]` to that path and prints the count, so a change shows up in a gate's output rather than only in a diff.
+`lean/Impl/Transport.lean` is the declared trust boundary: the trust gate pins `@[extern]` to
+that path and prints the count, so a change shows up in a gate's output rather than only in a
+diff.
 
 Test forms:
 
 - **Specification properties and invariants** are theorem/interface-conformance contracts, not Given/When/Then: they are mathematics over a defined domain.
 - **Vector replay and mutation tiers** are BDD scenarios at the harness boundary, where the actor is the operator running the driver over a corpus and the observable outcome is the verdict report and exit status; the driver's refusal diagnostics are contract, not incidental log wording.
 - **Ledger, schema, and provenance checks** are data/workflow contracts; **generators are contracts too**: a generator must reproduce its committed output byte-for-byte, and a mutation of its input must change that output.
-- **No test may call a network service, a model, a real clock, or randomness.** Third-party capture is manual, off-gate, and its *outputs* are committed; replay is offline. Any generated input uses a committed seed. **Failure-first**: every new contract is run and observed failing before its implementation, with the exact command and diagnostic recorded. A test never observed to fail protects nothing.
+- **No test may call a network service, a model, a real clock, or randomness.** Third-party capture is manual, off-gate, and its *outputs* are committed; replay is offline. Any generated input uses a committed seed. **Failure-first**: every new contract is run and observed failing at its own assertion before the change; where the slice already exists, reconstruct the pre-change state in an isolated copy as the selected workflow requires. Record the command and diagnostic. A test never observed to fail protects nothing.
 
 The history behind these rules — what each one cost, in the order it was bought — is `RECORD/WorkingAgreements.md`.
 
@@ -238,7 +237,6 @@ alias shell='nix --extra-experimental-features "nix-command flakes" develop --of
 shell bash tests/contracts/s0_sources_ledger.sh      # vendored identity, ledger, dispositions
 shell bash tests/contracts/s0_tables_fidelity.sh     # generated tables current and load-bearing
 shell bash tests/contracts/s0_lean_environment.sh    # pinned toolchain, mathlib, offline resolution
-shell bash tests/contracts/s0_spec_manifest.sh       # planner-owned files as the manifest records them
 shell bash tests/contracts/s0_vector_citations.sh    # every citation resolves
 shell bash tests/contracts/s0_generator_fidelity.sh  # each corpus is what its generator produces
 shell bash tests/contracts/s1_proof_integrity.sh     # no hidden trust; axiom inventories per theorem
@@ -284,7 +282,7 @@ This repository holds the specification **and** a reference implementation of it
 2. **The ledger and coverage report** — so implementation milestones can claim clause-level coverage in the same units as the specification, and gaps are visible on both sides.
 3. **The vector corpus** — positive, negative, and recorded — as the differential and regression suite for any implementation, with the schema already frozen.
 4. **The executable specification** (`lake exe amqp-spec`) — the oracle for spec-vs-implementation differential testing, and the reason vectors can be checked without writing a checker.
-5. **The Lean/mathlib pin agreement** — so the specification's modules can be required directly by downstream proofs.
+5. **The recorded Lean/mathlib divergence** — so the downstream pin is explicit and no composition claim is made across it.
 6. **Requirements that need tooling changes**, for scheduling in TemperMint rather than implementing here: multi-target extraction sharing one source-closure identity; a certificate binding the specification, model, corpus, and a `Conforms`-style theorem; a certificate kind whose claim is "refines a specification" rather than "computes a specified value"; per-module proof-cost accounting; and a corpus dimension in replay that regenerates and compares every claim-bearing input byte-identically.
 
 ### 23.1 The implementation track

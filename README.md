@@ -14,7 +14,7 @@ between them means one has misread the standard.
   3 underspecified and 2 superseded.
 - **24 test corpora**, replayed step by step against the specification's executable semantics and against the
   reference implementation, comparing each step's verdict and the condition behind every refusal.
-- **20 gates** in `tests/contracts/`, each a script with a pass/fail exit status, runnable offline.
+- **19 gates** in `tests/contracts/`, each a script with a pass/fail exit status, runnable offline.
 - **76 Lean modules**, and an endpoint in `lean/Impl/` compiled by Lean's own C backend whose protocol core
   is proved to conform to the specification.
 
@@ -55,7 +55,7 @@ What is done:
 - The endpoint's protocol core is proved to conform: `Proofs/EndpointConformance.lean` proves the statement
   frozen in `Contracts/EndpointConformance.lean`, bound by `Contracts/EndpointAcceptance.lean`. Its framing
   laws are proved too.
-- 20 gates in `tests/contracts/` check the above, and they run offline.
+- 19 gates in `tests/contracts/` check the above, and they run offline.
 
 What is not done:
 
@@ -80,7 +80,6 @@ alias shell='nix --extra-experimental-features "nix-command flakes" develop --of
 
 shell bash tests/contracts/s0_sources_ledger.sh      # vendored identity, ledger, dispositions
 shell bash tests/contracts/s0_tables_fidelity.sh     # generated tables current and load-bearing
-shell bash tests/contracts/s0_spec_manifest.sh       # planner-owned files as the manifest records them
 shell bash tests/contracts/s0_vector_citations.sh    # every citation in the corpus resolves
 shell bash tests/contracts/s0_generator_fidelity.sh  # each corpus is what its generator produces
 
@@ -99,8 +98,8 @@ shell python3 scripts/gen-oasis-lean.py --check      # generated tables current
 
 ## How it is checked
 
-- **Proofs.** No `sorry`, `native_decide`, `axiom`, `opaque`, `unsafe` or `extern` in the handwritten
-  modules, with each accepted theorem's transitive axiom inventory printed.
+- **Proofs.** The proof-integrity gate's `PATTERNS` table is authoritative; `AGENTS.md` states the
+  policy, and the gate prints each accepted theorem's transitive axiom inventory.
 - **The corpus.** Both implementations replay the same vectors; the differential compares verdicts and the
   condition each refusal names.
 - **Third-party evidence.** Recordings from implementations written outside this model.

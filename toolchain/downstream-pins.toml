@@ -1,5 +1,5 @@
 # Identities the downstream implementation work uses, recorded here so the
-# handoff (PLAN.md §22) names exact revisions. This repository does not use
+# handoff (PLAN.md §23) names exact revisions. This repository does not use
 # them; the Rust implementation and its extraction belong to TemperMint. The
 # values mirror `../TemperMint/toolchain/pins.toml`, which stays the canonical
 # record for the implementation toolchain.
@@ -32,13 +32,13 @@ toolchain = "nightly-2026-09-17"
 toolchain = "leanprover/lean4:v4.31.0"
 mathlib_revision = "fabf563a7c95a166b8d7b6efca11c8b4dc9d911f"
 
-# What the specification provides to an implementation effort, per PLAN.md §22:
+# What the specification provides to an implementation effort, per PLAN.md §23:
 # the frozen interface alphabet and conformance relation, the clause ledger and
 # coverage report in shared coverage units, the vector corpus with its schema,
 # the executable specification as the differential oracle, and this record of
 # the downstream toolchain pins.
 [provides_to_downstream]
-frozen_interface = "lean/Spec/Conformance.lean"
+frozen_interface = "lean/Contracts/Conformance.lean"
 clause_ledger = "ledger/clauses.json"
 coverage_report = "ledger/coverage.json"
 vector_schema = "tests/contracts/vector.schema.json"
