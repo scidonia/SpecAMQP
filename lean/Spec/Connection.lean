@@ -2,6 +2,7 @@ import Generated.Oasis.Choices
 import Generated.Oasis.Constants
 import Generated.Oasis.Fields
 import Generated.Oasis.Types
+import Harness.Octets
 import Spec.Frame
 
 /-!

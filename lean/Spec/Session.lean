@@ -1,3 +1,4 @@
+import Harness.Octets
 import Spec.Connection
 import Spec.Message
 import Spec.Transactions

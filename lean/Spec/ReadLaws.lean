@@ -1,3 +1,4 @@
+import Harness.Octets
 import Spec.Codec
 /-!
 # Laws about the reader, stated beside the reader

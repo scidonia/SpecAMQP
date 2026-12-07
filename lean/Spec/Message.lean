@@ -1,4 +1,6 @@
+import Harness.Runner
 import Spec.Codec
+import Spec.Codec.Json
 import Generated.Oasis.Choices
 import Generated.Oasis.Fields
 import Generated.Oasis.Types

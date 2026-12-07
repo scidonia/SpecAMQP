@@ -1,4 +1,5 @@
 import Generated.Oasis.Types
+import Harness.Octets
 import Spec.Codec
 
 /-!

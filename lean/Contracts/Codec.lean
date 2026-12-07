@@ -1,4 +1,5 @@
 import Generated.Oasis.Encodings
+import Harness.Octets
 import Spec.Codec
 import Spec.Value
 
