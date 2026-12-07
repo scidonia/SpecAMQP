@@ -1,0 +1,581 @@
+# Roadmap: LeanIn client and Service Bus profile
+
+This roadmap adds a LeanIn-backed AMQP client to the existing specification and
+reference endpoint. The client is unproved runtime code: its evidence is behavior
+contracts at the loopback boundary, and its core is stated and proved separately in
+the formalization track. The existing endpoint, its corpus, and its proofs remain;
+the client is additive.
+
+The pure engine lives under `lean/Client/` and imports `Spec`, not the proof tree.
+The LeanIn adapter lives in a separate Lake package, `packages/amqp-leanin/`, and
+owns the socket, TLS, runtime, mailboxes, and service host. RabbitMQ is a local,
+off-gate smoke; the external namespace is a later, off-gate smoke. Neither is part
+of the gate.
+
+The toolchain move to Lean 4.35 is the first item. The current downstream pin is
+recorded as a divergence rather than an equality claim.
+
+The aggregate gate is `scripts/gate.sh`. It runs the root contract suite, the
+package build once the package exists, and the proof-integrity gate. It does not run
+a live broker.
+
+No live target identifiers or credentials are committed. Live configuration is read
+from the untracked environment; captured exchanges are sanitised before they become
+vectors.
+
+```json
+{
+  "version": 2,
+  "collector": "dag/amqp-servicebus",
+  "base": "origin/main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop -c bash scripts/gate.sh",
+  "interfaces": [
+    {
+      "id": "CLIENT-STATE",
+      "name": "client state, events, and effects",
+      "owner": "E0",
+      "surface": ["lean/Client/State.lean"]
+    },
+    {
+      "id": "BROKER-PROFILE",
+      "name": "broker profile: address rendering, auth selection, annotations, outcomes",
+      "owner": "E0",
+      "surface": ["lean/Client/BrokerProfile.lean"]
+    },
+    {
+      "id": "MESSAGE",
+      "name": "freeform AMQP message value",
+      "owner": "E1",
+      "surface": ["lean/Client/Message.lean"]
+    },
+    {
+      "id": "CHANNEL",
+      "name": "LeanIn byte channel over TCP and verified TLS",
+      "owner": "F2",
+      "surface": ["packages/amqp-leanin/AmqpLeanIn/Channel.lean"]
+    },
+    {
+      "id": "ENGINE-CONN",
+      "name": "connection and SASL emitters",
+      "owner": "E2",
+      "surface": ["lean/Client/Connection.lean", "lean/Client/Sasl.lean"]
+    },
+    {
+      "id": "ENGINE-SESSION",
+      "name": "session and link emitters",
+      "owner": "E3",
+      "surface": ["lean/Client/Session.lean", "lean/Client/Link.lean"]
+    },
+    {
+      "id": "ENGINE-TRANSFER",
+      "name": "transfer and disposition emitters",
+      "owner": "E4",
+      "surface": ["lean/Client/Transfer.lean", "lean/Client/Disposition.lean"]
+    },
+    {
+      "id": "SETTLEMENT",
+      "name": "settlement policy and delivery outcomes",
+      "owner": "E5",
+      "surface": ["lean/Client/Settlement.lean"]
+    },
+    {
+      "id": "RABBITMQ-PROFILE",
+      "name": "RabbitMQ address, auth, and outcome profile",
+      "owner": "R1",
+      "surface": ["lean/Client/Profile/RabbitMQ.lean"]
+    },
+    {
+      "id": "SERVICEBUS-PROFILE",
+      "name": "Service Bus entity, annotation, and auth profile",
+      "owner": "A3",
+      "surface": ["lean/Client/Profile/ServiceBus.lean"]
+    },
+    {
+      "id": "CLIENT",
+      "name": "LeanIn client driver",
+      "owner": "A1",
+      "surface": ["packages/amqp-leanin/AmqpLeanIn/Client.lean", "packages/amqp-leanin/AmqpLeanIn/Driver.lean"]
+    },
+    {
+      "id": "SERVICE",
+      "name": "service host over a set of sources",
+      "owner": "S1",
+      "surface": ["packages/amqp-leanin/AmqpLeanIn/Service.lean", "packages/amqp-leanin/AmqpLeanIn/Host.lean"]
+    },
+    {
+      "id": "TRANSACTION",
+      "name": "transaction engine",
+      "owner": "X0",
+      "surface": ["lean/Client/Transaction.lean"]
+    },
+    {
+      "id": "CLIENT-CORE-SPEC",
+      "name": "engine interface statement",
+      "owner": "C0",
+      "surface": ["lean/Contracts/ClientCore.lean"]
+    },
+    {
+      "id": "CLIENT-SETTLEMENT-SPEC",
+      "name": "settlement law statement",
+      "owner": "C2",
+      "surface": ["lean/Contracts/ClientSettlement.lean"]
+    }
+  ],
+  "settlements": [],
+  "items": [
+    {
+      "id": "T1",
+      "title": "Lean 4.35 and a matching mathlib",
+      "outcome": "The specification builds and every existing gate passes on Lean 4.35 with a matching mathlib, and the downstream pin is recorded as a divergence rather than an equality claim.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "lean/lean-toolchain",
+        "flake.nix",
+        "flake.lock",
+        "lean/lake-manifest.json",
+        "toolchain/downstream-pins.toml",
+        "tests/contracts/s0_lean_environment.sh",
+        "PLAN.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "s0_lean_environment.sh passes on 4.35 and records the downstream divergence",
+        "the root contract suite, including s1_proof_integrity.sh, passes on the new toolchain",
+        "the committed spec-manifest and generated tables are consistent with the new build"
+      ],
+      "commit": "toolchain: move to Lean 4.35"
+    },
+    {
+      "id": "P0",
+      "title": "Retire the ownership scheme and record the aggregate gate",
+      "outcome": "The repository no longer enforces the retired ownership table; scripts/gate.sh is the aggregate gate; the manifest gate is retired or re-scoped, and the proof-integrity prose matches its pattern list.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "AGENTS.md",
+        "scripts/gate.sh",
+        "tests/contracts/s0_spec_manifest.sh",
+        "tests/contracts/s1_proof_integrity.sh"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "AGENTS.md describes path ownership through the roadmap and the selected workflow",
+        "scripts/gate.sh runs the root suite and the package build when present",
+        "s0_spec_manifest.sh is retired or re-scoped to immutable and generated artifacts",
+        "s1_proof_integrity.sh and AGENTS.md name the same banned constructs"
+      ],
+      "commit": "repo: retire the ownership scheme and add the aggregate gate"
+    },
+    {
+      "id": "F1",
+      "title": "LeanIn client package skeleton",
+      "outcome": "packages/amqp-leanin resolves LeanIn at a pinned revision, builds offline on 4.35, and runs a loopback TCP echo; the root libraries import no LeanIn.",
+      "dependsOn": ["T1", "P0"],
+      "ownedPaths": [
+        "packages/amqp-leanin/lakefile.lean",
+        "packages/amqp-leanin/lake-manifest.json",
+        "packages/amqp-leanin/lean-toolchain",
+        "packages/amqp-leanin/AmqpLeanIn.lean",
+        "packages/amqp-leanin/README.md",
+        "flake.nix",
+        "flake.lock"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "lake build in packages/amqp-leanin resolves the pinned LeanIn offline",
+        "a loopback TCP echo runs through the package",
+        "rg shows no LeanIn import in lean/Spec, lean/Contracts, or lean/Proofs"
+      ],
+      "commit": "leanin: add the client package skeleton"
+    },
+    {
+      "id": "E0",
+      "title": "Client state, effects, and broker-profile vocabulary",
+      "outcome": "The pure client state, event/effect vocabulary, and broker-profile interface are fixed and compile, with no LeanIn or IO import.",
+      "dependsOn": ["T1", "P0"],
+      "ownedPaths": [
+        "lean/Client/State.lean",
+        "lean/Client/BrokerProfile.lean",
+        "lean/Client/Test/Interface.lean",
+        "lean/lakefile.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "the Client library compiles in the root package",
+        "an interface contract pins the state, effect, and profile vocabulary",
+        "the module imports neither LeanIn nor an IO module"
+      ],
+      "commit": "client: fix the state and broker-profile vocabulary"
+    },
+    {
+      "id": "E1",
+      "title": "Freeform message model",
+      "outcome": "A message value covers all AMQP sections, properties, annotations, body variants, and unknown described types, and round-trips through the codec.",
+      "dependsOn": ["T1", "P0"],
+      "ownedPaths": [
+        "lean/Client/Message.lean",
+        "lean/Client/Test/Message.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "round-trip contracts for data, amqp-value, and amqp-sequence bodies",
+        "property, application-property, annotation, and footer round-trips",
+        "unknown described types and arbitrary annotation keys pass through unchanged"
+      ],
+      "commit": "client: add the freeform message model"
+    },
+    {
+      "id": "F2",
+      "title": "LeanIn TCP and verified TLS channel",
+      "outcome": "One channel connects by host and port, verifies TLS, reads and writes whole buffers, reports typed failures, and honours deadlines and cancellation.",
+      "dependsOn": ["F1"],
+      "ownedPaths": [
+        "packages/amqp-leanin/AmqpLeanIn/Channel.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Error.lean",
+        "packages/amqp-leanin/tests/channel/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback TLS peer completes a verified exchange",
+        "an untrusted CA and a hostname mismatch are refused with typed errors",
+        "deadline, cancellation, close, and truncation contracts pass"
+      ],
+      "commit": "leanin: add the TCP and TLS channel"
+    },
+    {
+      "id": "E2",
+      "title": "Connection and SASL emitters",
+      "outcome": "The engine emits open, close, and SASL frames, validates them against the specification, and selects PLAIN or ANONYMOUS.",
+      "dependsOn": ["E0"],
+      "consumes": ["CLIENT-STATE"],
+      "ownedPaths": [
+        "lean/Client/Connection.lean",
+        "lean/Client/Sasl.lean",
+        "lean/Client/Test/Connection.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "loopback connection and SASL peers accept the emitted frames",
+        "illegal-state and unoffered-mechanism refusals are surfaced",
+        "the emitted octets agree with Spec.Frame.writeFrame"
+      ],
+      "commit": "client: emit the connection and SASL layer"
+    },
+    {
+      "id": "E3",
+      "title": "Session and link emitters",
+      "outcome": "The engine emits begin, attach, detach, and end, allocates handles, and refuses illegal session or link transitions.",
+      "dependsOn": ["E0"],
+      "consumes": ["CLIENT-STATE"],
+      "ownedPaths": [
+        "lean/Client/Session.lean",
+        "lean/Client/Link.lean",
+        "lean/Client/Test/Session.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "loopback peers accept begin, attach, detach, and end",
+        "handle reuse and unattached-handle refusals are surfaced",
+        "the emitted octets agree with Spec.Frame.writeFrame"
+      ],
+      "commit": "client: emit sessions and links"
+    },
+    {
+      "id": "E4",
+      "title": "Transfer and disposition emitters",
+      "outcome": "The engine emits transfers, continuations, aborted deliveries, and dispositions, and rejects illegal transfer or disposition input.",
+      "dependsOn": ["E1", "E3"],
+      "consumes": ["MESSAGE", "ENGINE-SESSION"],
+      "ownedPaths": [
+        "lean/Client/Transfer.lean",
+        "lean/Client/Disposition.lean",
+        "lean/Client/Test/Transfer.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "transfer and continuation bytes agree with Spec.Frame.writeFrame",
+        "aborted deliveries are discarded",
+        "illegal delivery-tag, delivery-id, and settlement cases are refused"
+      ],
+      "commit": "client: emit transfers and dispositions"
+    },
+    {
+      "id": "E5",
+      "title": "Settlement policy",
+      "outcome": "The settlement policy maps accept, release, reject, and modify, carries delivery count and lock metadata, and states at-least-once without claiming exactly-once.",
+      "dependsOn": ["E4"],
+      "consumes": ["ENGINE-TRANSFER"],
+      "ownedPaths": [
+        "lean/Client/Settlement.lean",
+        "lean/Client/Test/Settlement.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "the settlement table is pinned by contracts for every outcome",
+        "delivery count, lock token, and settle modes are observable",
+        "the at-least-once statement is recorded and no exactly-once claim is made"
+      ],
+      "commit": "client: add the settlement policy"
+    },
+    {
+      "id": "R1",
+      "title": "RabbitMQ profile",
+      "outcome": "The RabbitMQ profile renders v2 targets and sources, selects SASL PLAIN, and maps outcomes and annotations.",
+      "dependsOn": ["E0", "E1"],
+      "consumes": ["CLIENT-STATE", "BROKER-PROFILE", "MESSAGE"],
+      "ownedPaths": [
+        "lean/Client/Profile/RabbitMQ.lean",
+        "lean/Client/Test/RabbitMQ.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "target and source address contracts cover /queues/:queue and /exchanges/:exchange/:routing-key",
+        "percent-encoding and outcome mapping are pinned",
+        "no broker is required for the profile contracts"
+      ],
+      "commit": "client: add the RabbitMQ profile"
+    },
+    {
+      "id": "A3",
+      "title": "Service Bus profile",
+      "outcome": "The Service Bus profile renders entity addresses, x-opt annotations, and the PLAIN or CBS auth selection.",
+      "dependsOn": ["E0", "E1"],
+      "consumes": ["CLIENT-STATE", "BROKER-PROFILE", "MESSAGE"],
+      "ownedPaths": [
+        "lean/Client/Profile/ServiceBus.lean",
+        "lean/Client/Test/ServiceBus.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "queue and topic/subscription source and target addresses are pinned",
+        "scheduled-enqueue, partition-key, lock-token, delivery-count, and enqueued-time annotations round-trip",
+        "PLAIN and CBS selection is explicit; CBS is not exercised in v1"
+      ],
+      "commit": "client: add the Service Bus profile"
+    },
+    {
+      "id": "A1",
+      "title": "LeanIn client driver",
+      "outcome": "One driver owns a connection with a reader task, one writer gate, and mailboxes, and exposes send and receive over the pure engine.",
+      "dependsOn": ["F2", "E2", "E3", "E4", "E5"],
+      "consumes": ["CHANNEL", "ENGINE-CONN", "ENGINE-SESSION", "ENGINE-TRANSFER", "SETTLEMENT", "CLIENT-STATE"],
+      "ownedPaths": [
+        "packages/amqp-leanin/AmqpLeanIn/Client.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Driver.lean",
+        "packages/amqp-leanin/tests/client/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback end-to-end send and receive completes",
+        "concurrent callers are serialized by one writer gate",
+        "close and drain leave no unsettled work unaccounted"
+      ],
+      "commit": "leanin: add the client driver"
+    },
+    {
+      "id": "A2",
+      "title": "SASL PLAIN credential handling",
+      "outcome": "The client reads a policy name and key from the untracked environment, uses them only over verified TLS, and reports typed authentication failures without leaking the key.",
+      "dependsOn": ["A1", "E2"],
+      "consumes": ["CLIENT", "ENGINE-CONN"],
+      "ownedPaths": [
+        "packages/amqp-leanin/AmqpLeanIn/Auth.lean",
+        "packages/amqp-leanin/tests/auth/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "credential loading and PLAIN construction are pinned by contracts",
+        "a rejected credential is a typed failure, not a silent reconnect",
+        "redaction is tested with an affirmative control and no key appears in logs"
+      ],
+      "commit": "leanin: add SASL PLAIN credentials"
+    },
+    {
+      "id": "S2",
+      "title": "Connection supervisor",
+      "outcome": "The client reconnects with bounded backoff, re-attaches its links, and keeps the connection alive without dropping settled work.",
+      "dependsOn": ["A1", "A2"],
+      "consumes": ["CLIENT", "SETTLEMENT"],
+      "ownedPaths": [
+        "packages/amqp-leanin/AmqpLeanIn/Supervisor.lean",
+        "packages/amqp-leanin/tests/supervisor/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "a dropped loopback connection is re-established within the stated bound",
+        "links are re-attached and no settled delivery is replayed",
+        "keepalive and bounded recovery run on an injected harness clock"
+      ],
+      "commit": "leanin: add the connection supervisor"
+    },
+    {
+      "id": "S1",
+      "title": "Service host over a set of sources",
+      "outcome": "The host serves a configured set of sources with bounded credit and concurrency, settles only after a handler returns, and drains cleanly.",
+      "dependsOn": ["S2", "E5"],
+      "consumes": ["CLIENT", "SETTLEMENT", "BROKER-PROFILE"],
+      "ownedPaths": [
+        "packages/amqp-leanin/AmqpLeanIn/Service.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Host.lean",
+        "packages/amqp-leanin/tests/service/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "a multi-source loopback peers every source with bounded concurrency",
+        "a handler failure releases or rejects according to policy and never accepts",
+        "drain stops credit, waits for in-flight handlers, and settles them within the bound"
+      ],
+      "commit": "leanin: add the service host"
+    },
+    {
+      "id": "X0",
+      "title": "Transaction engine",
+      "outcome": "The engine declares and discharges transactions, carries a txn-id, and emits transactional state on transfers and dispositions.",
+      "dependsOn": ["E4", "E5"],
+      "consumes": ["ENGINE-TRANSFER", "SETTLEMENT"],
+      "ownedPaths": [
+        "lean/Client/Transaction.lean",
+        "lean/Client/Test/Transaction.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "declare and discharge agree with Spec.Transactions",
+        "transactional state is carried on transfers and dispositions",
+        "unknown, repeated, and detached transaction ids are refused"
+      ],
+      "commit": "client: add the transaction layer"
+    },
+    {
+      "id": "X1",
+      "title": "Transactional service handling",
+      "outcome": "The service host groups sends, acknowledgements, and settlement into a transaction and commits or rolls back on handler outcome.",
+      "dependsOn": ["S1", "X0"],
+      "consumes": ["SERVICE", "TRANSACTION", "SETTLEMENT"],
+      "ownedPaths": [
+        "packages/amqp-leanin/AmqpLeanIn/Transaction.lean",
+        "packages/amqp-leanin/tests/transactions/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "a handler's sends and settlement commit together",
+        "a handler failure rolls the transaction back without partial settlement",
+        "a lost coordinator connection is a typed failure, not a partial commit"
+      ],
+      "commit": "leanin: add transactional service handling"
+    },
+    {
+      "id": "C0",
+      "title": "Engine interface statement",
+      "outcome": "The engine interface states that every emitted frame is admitted by the specification's outbound step, a refused step emits nothing, effects preserve order, and the state corresponds to the specification.",
+      "dependsOn": ["E0"],
+      "consumes": ["CLIENT-STATE"],
+      "ownedPaths": [
+        "lean/Contracts/ClientCore.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "the formalization contract records Kind, Statement, Why, Witness, axioms, Module, Imports, and Depends on",
+        "the interface Prop elaborates in its named module",
+        "the realizability item is named and its witness is C1"
+      ],
+      "commit": "proof: state the client core interface"
+    },
+    {
+      "id": "C1",
+      "title": "Engine realizability",
+      "outcome": "The concrete engine satisfies the C0 interface, with a kernel-checked proof, a clean axiom report, and a non-vacuous witness.",
+      "dependsOn": ["C0", "E2", "E3", "E4", "E5"],
+      "consumes": ["CLIENT-CORE-SPEC", "ENGINE-CONN", "ENGINE-SESSION", "ENGINE-TRANSFER", "SETTLEMENT"],
+      "ownedPaths": [
+        "lean/Proofs/ClientCoreRealizability.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "the kernel accepts the delivered module and its imports",
+        "the axiom report stays within the repository's allowed set",
+        "the witness instantiates the interface hypotheses"
+      ],
+      "commit": "proof: realize the client core interface"
+    },
+    {
+      "id": "C2",
+      "title": "Settlement laws",
+      "outcome": "The settlement policy's laws are stated and proved: terminal outcomes absorb, the outcome mapping is fixed, and no exactly-once claim is made.",
+      "dependsOn": ["E1", "E5"],
+      "consumes": ["MESSAGE", "SETTLEMENT"],
+      "ownedPaths": [
+        "lean/Contracts/ClientSettlement.lean",
+        "lean/Proofs/ClientSettlement.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "lean-proof",
+      "evidence": [
+        "the formalization contract is approved before proof effort",
+        "the kernel accepts the delivered module and its imports",
+        "the axiom report and witness are inspected"
+      ],
+      "commit": "proof: state and prove the client settlement laws"
+    },
+    {
+      "id": "V1",
+      "title": "Local RabbitMQ smoke",
+      "outcome": "A Lean client sends a message to a local RabbitMQ broker and a Lean receiver settles it, with an independent observation and a sanitised transcript.",
+      "dependsOn": ["A1", "R1"],
+      "consumes": ["CLIENT", "RABBITMQ-PROFILE"],
+      "ownedPaths": [
+        "packages/amqp-leanin/scripts/rabbitmq-smoke.sh",
+        "packages/amqp-leanin/tests/rabbitmq/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a recorded off-gate run starts a local RabbitMQ container, declares the queue, sends, receives, and settles",
+        "an independent client observes the message body and properties",
+        "the transcript is sanitised and contains no credentials or target identifiers"
+      ],
+      "commit": "leanin: add the local RabbitMQ smoke"
+    },
+    {
+      "id": "V2",
+      "title": "External namespace smoke",
+      "outcome": "A Lean client sends, receives, serves a set of sources, and commits a transaction against the external namespace, with an independent observation and a sanitised transcript.",
+      "dependsOn": ["S1", "A2", "A3", "X1"],
+      "consumes": ["SERVICE", "SERVICEBUS-PROFILE", "TRANSACTION"],
+      "ownedPaths": [
+        "packages/amqp-leanin/scripts/servicebus-smoke.sh",
+        "packages/amqp-leanin/tests/live/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "a recorded off-gate run reads the endpoint and credentials from the untracked environment",
+        "send, receive, service over a set of sources, and a transaction are observed independently",
+        "the transcript is sanitised and contains no credentials or target identifiers"
+      ],
+      "commit": "leanin: add the live service smoke"
+    }
+  ]
+}
+```
