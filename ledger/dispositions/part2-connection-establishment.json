@@ -17,7 +17,7 @@
    "clause_text": "This is an unsigned 32-bit integer that MUST contain the total frame size of the frame header, extended header, and frame body.",
    "disposition": "formalized:SpecAMQP.Spec.Frame.declaredSize; formalized:SpecAMQP.Spec.Frame.frameExtent",
    "kind": "MUST",
-   "note": "The SIZE field is read at its declared width — `sizeOctets` is four (lean/Spec/Frame.lean:102) — by `declaredSize` (lean/Spec/Frame.lean:263), and the extent arithmetic is `frameExtent` (lean/Spec/Frame.lean:292-296): where the declaration is self-consistent a frame occupies exactly the SIZE it declares, counted from the frame's first octet, which is this sentence's 'the frame header, extended header, and frame body' as arithmetic. `declarationConsistent_eq_true_iff` proves the three consistency checks rather than asserting them.",
+   "note": "The SIZE field is read at its declared width — `sizeOctets` is four (lean/Spec/Frame.lean:102) — by `declaredSize` (lean/Spec/Frame.lean:264), and the extent arithmetic is `frameExtent` (lean/Spec/Frame.lean:292-296): where the declaration is self-consistent a frame occupies exactly the SIZE it declares, counted from the frame's first octet, which is this sentence's 'the frame header, extended header, and frame body' as arithmetic. `declarationConsistent_eq_true_iff` proves the three consistency checks rather than asserting them.",
    "text_sha256": "5e6cff1dc670ff02cd898dcdd2af444574fe3661a50c6b487a83fcdaf80e1e08"
   },
   "amqp-core-transport-v1.0-os.xml#amqp:transport/section:framing.2": {
@@ -31,7 +31,7 @@
    "clause_text": "The performative MUST be one of those defined in «performatives» and is encoded as a described type in the AMQP type system.",
    "disposition": "formalized:SpecAMQP.Spec.Frame.carriesPerformative; formalized:SpecAMQP.Spec.Frame.readFrame",
    "kind": "MUST",
-   "note": "`carriesPerformative` (lean/Spec/Frame.lean:176-179) requires the body's descriptor to name a declared type whose declared roles include the frame type's, and `readFrame` (lean/Spec/Frame.lean:346) is where a frame that fails it is refused — the check `Proofs/FrameConformance.lean` states as a law. The payload after the performative is `Frame.payload`, which 'the semantics of the given performative' gives meaning to and the frame layer does not read.",
+   "note": "`carriesPerformative` (lean/Spec/Frame.lean:176-179) requires the body's descriptor to name a declared type whose declared roles include the frame type's, and `readFrame` (lean/Spec/Frame.lean:347) is where a frame that fails it is refused — the check `Proofs/FrameConformance.lean` states as a law. The payload after the performative is `Frame.payload`, which 'the semantics of the given performative' gives meaning to and the frame layer does not read.",
    "text_sha256": "a6edb0f229b13fc32915655bfcfb72805e7dc6e181133649114849a9fbec90e2"
   },
   "amqp-core-transport-v1.0-os.xml#amqp:transport/section:framing.4": {
