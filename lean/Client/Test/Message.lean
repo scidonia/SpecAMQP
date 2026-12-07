@@ -1,5 +1,6 @@
 import Client.Message
 import Generated.Oasis.Types
+import Spec.Codec.Json
 
 /-!
 # The freeform message model's round-trip evidence
