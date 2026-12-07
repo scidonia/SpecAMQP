@@ -63,6 +63,16 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# Build the two executables before the readiness FIFO. The first `lake exe` otherwise emits build
+# warnings as the server's first line, which the readiness check correctly refuses and reports as a
+# false port collision.
+printf '\n== building endpoint executables\n'
+if ! LAKE_NO_CACHE=1 lake build amqp-endpoint amqp-endpoint-probe >"$work/build.log" 2>&1; then
+  echo "endpoint-shell: the endpoint executables did not build" >&2
+  tail -20 "$work/build.log" >&2
+  exit 1
+fi
+
 port_base="${SPECAMQP_ENDPOINT_PORT_BASE:-$((48100 + ($$ % 300)))}"
 port_attempts="${SPECAMQP_ENDPOINT_PORT_ATTEMPTS:-40}"
 
