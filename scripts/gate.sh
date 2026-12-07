@@ -21,7 +21,7 @@ run() {
   "$@"
 }
 
-run lake build
+( cd lean && run lake build )
 
 for contract in \
   tests/contracts/s0_sources_ledger.sh \
