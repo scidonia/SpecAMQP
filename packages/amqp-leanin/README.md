@@ -48,3 +48,14 @@ The package imports LeanIn narrowly: `LeanIn.Net.Tcp` for the client half and
 import the `LeanIn` umbrella or the HTTP library; verified TLS uses `LeanIn.Net.Tls`. The package's
 default target is its Lean library; the native-link executable is a separate
 target.
+
+## TLS teardown
+
+LeanIn bounds TLS teardown. If a stream cannot become quiet within that bound,
+it reports an I/O close error and may retain the TLS session rather than free it
+while work might still be active. The opaque TLS stream owns the client and
+exposes no client handle for retry; the Channel retains and reports the close
+failure but does not promise resource reclamation on this path. Recovering a
+retained session would require a client handle that the Stream API does not
+expose.
+
