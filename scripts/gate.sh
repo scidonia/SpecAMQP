@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# The aggregate gate for the specification and the LeanIn client.
+#
+#   nix develop -c bash scripts/gate.sh
+#
+# Runs the root contract suite, the endpoint evidence, the proof-integrity
+# gate, and the LeanIn package build when the package exists. Live brokers are
+# not part of this gate; their runs are recorded off-gate.
+set -euo pipefail
+
+readonly root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+
+export LAKE_NO_CACHE=1
+
+printf 'gate: revision %s\n' "$(git rev-parse HEAD 2>/dev/null || printf 'working tree')"
+printf 'gate: changed paths %s\n' "$(git status --porcelain 2>/dev/null | wc -l)"
+
+run() {
+  printf '\n== %s\n' "$*"
+  "$@"
+}
+
+run lake build
+
+for contract in \
+  tests/contracts/s0_sources_ledger.sh \
+  tests/contracts/s0_tables_fidelity.sh \
+  tests/contracts/s0_lean_environment.sh \
+  tests/contracts/s0_vector_citations.sh \
+  tests/contracts/s0_generator_fidelity.sh \
+  tests/contracts/s1_proof_integrity.sh \
+  tests/contracts/s1_ref_vectors.sh \
+  tests/contracts/s1_differential.sh \
+  tests/contracts/value_boundaries.sh \
+  tests/contracts/value_class_agreement.sh \
+  tests/contracts/s2_frame_vectors.sh \
+  tests/contracts/s3_exchanges.sh \
+  tests/contracts/s4_flow.sh \
+  tests/contracts/s5_messages.sh \
+  tests/contracts/s6_transactions.sh \
+  tests/contracts/s7_sasl.sh \
+  tests/contracts/r1_transport_shell.sh \
+  tests/contracts/r2_endpoint_shell.sh \
+  tests/contracts/r4_wire_differential.sh
+do
+  run bash "$contract"
+done
+
+if [ -f packages/amqp-leanin/lakefile.lean ]; then
+  (
+    cd packages/amqp-leanin
+    run lake build
+    if [ -f scripts/gate.sh ]; then
+      run bash scripts/gate.sh
+    fi
+  )
+else
+  printf '\n== packages/amqp-leanin: not present yet; skipped\n'
+fi
+
+printf '\ngate: PASS\n'
