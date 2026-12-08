@@ -1296,13 +1296,13 @@ def outOfRangeRangeCase : Except String (List Finding) := do
       offerDisposition session engine (.disposition .sender (2 ^ 32) (2 ^ 32) true
         (some state)))
 
-/-! ## An E5-shaped caller composes the public transfer and disposition inputs
+/-! ## A caller composes the public transfer and disposition inputs
 
-The E5 modules do not exist yet, so this section stands in for the downstream settlement
-policy: it names a settlement decision and an outbound message in its own vocabulary,
-builds the public requests from them, and emits through the public API. The transfer's
-message-format is not part of the caller's record — it is the fixed AMQP 1.0 format 0 that
-`Client.Message` models — and the check binds the emitted field to that constant. -/
+This section exercises the transfer and disposition layers from a downstream caller's own
+vocabulary: it names a settlement decision and an outbound message, builds the public
+requests from them, and emits through the public API. `Client.Settlement` now exists as
+the settlement policy boundary. The transfer's message-format is the fixed AMQP 1.0
+format 0 that `Client.Message` models, and the check binds the emitted field to it. -/
 
 /-- A settlement policy's decision, in the shape E5 will hand downstream: the role whose
 deliveries it is about, the range, the settlement, and the delivery state it chose. -/
