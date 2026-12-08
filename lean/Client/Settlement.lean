@@ -21,10 +21,11 @@ values, and a refusal is the function's `Except` error because no frame is writt
 ## What the caller supplies, and what this layer does not decide
 
 The delivery is the caller's: the role of the link endpoint whose deliveries the
-disposition settles, the delivery number it names, and the delivery count that delivery
-carries. The policy receives no received-message identity: `Delivery` carries only that
-endpoint role, the caller-supplied delivery number, and the caller-supplied delivery
-count. The decision is the caller's too.
+disposition settles, the delivery number it names, the delivery count that delivery
+carries, and the lock token the caller holds for it, if it holds one. The policy receives
+no received-message identity of its own: `Delivery` carries only that endpoint role, the
+caller-supplied delivery number, the caller-supplied delivery count, and the
+caller-supplied lock token. The decision is the caller's too.
 
 The outcome state and the settled flag are this policy's: the accept decision maps to the
 `accepted` delivery state in the generated table, the release decision to the generated
@@ -69,6 +70,25 @@ request records nothing, because nothing was settled. The count is reported exac
 supplied: no outcome changes it, and this layer implements none of the delivery-count
 rules that the flow layer, the receive layer, and the delivery-state machine apply.
 
+## Lock token
+
+The lock token is the caller's metadata as well, and it has the same problem: the
+disposition table declares no field that could carry it. It is a profile-specific
+identifier the receiving profile supplies alongside the delivery — opaque octets whose
+meaning belongs to that profile. It is not the AMQP transfer's `delivery-id` or
+`delivery-tag`, which name the delivery on the link and are different values, and it is
+not the disposition's `delivery-number`. This layer neither receives transfers nor
+interprets the token; the caller supplies it with the delivery, and the policy records it
+so it is not dropped at the boundary.
+
+The policy keeps the token with the delivery it most recently settled, exactly as it keeps
+the count, and `Settlement.lockToken` answers for that delivery by the role and delivery
+number the caller named. A settlement naming a different delivery replaces the record, and
+a refused request records nothing. The token is reported exactly as supplied: no outcome
+changes it, and this policy acquires, renews, and matches no lock. A caller that supplies
+no token, and a caller that asks about a delivery the policy did not just settle, are both
+answered with no token.
+
 ## At-least-once
 
 The policy is written for at-least-once delivery. An accepted delivery is declared settled
@@ -81,10 +101,10 @@ its outcome reports that the message was modified but not processed, with the op
 the frame carries the default modified state. The rejected state is the caller's
 decision: this layer supplies no rejection error. The modify decision is likewise the
 caller's: this layer supplies no `delivery-failed`, `undeliverable-here`, or
-`message-annotations` value, and the policy carries no lock metadata for it. The delivery
-count the caller supplied with the delivery is recorded for observation, as it is for every
-decision; no outcome field is derived from it. Neither decision changes the settlement mode
-the policy was built with. This policy
+`message-annotations` value, and it derives no lock metadata for that outcome. The
+delivery count and the lock token the caller supplied with the delivery are recorded for
+observation, as they are for every decision; no outcome field is derived from either.
+Neither decision changes the settlement mode the policy was built with. This policy
 does not decide whether the message is delivered again: the receive engine, the flow
 layer, and the peer own redelivery eligibility and any later delivery, and their behavior
 is what lets the same message reach the application more than once. Settlement is not a
@@ -102,8 +122,9 @@ empty field list. The modified state's empty field list therefore omits all thre
 fields the table declares for that outcome. The frame's `doff`, type, channel, extended
 header, and empty payload are the disposition layer's, as are the octets
 `Spec.Frame.writeFrame` produces. The `batchable` hint is omitted, which is its declared
-default. The frame carries no delivery count: the table declares no such disposition field,
-and the caller's count is observable through the policy rather than through the octets.
+default. The frame carries neither the delivery count nor the lock token: the table
+declares no such disposition field, and both are observable through the policy rather than
+through the octets.
 The emitted notification is the disposition layer's report that the delivery range was
 disposed.
 -/
@@ -111,6 +132,7 @@ disposed.
 namespace SpecAMQP.Client.Settlement
 
 open SpecAMQP.Client.State (Effect Event)
+open SpecAMQP.Harness (Octets)
 open SpecAMQP.Spec.Codec (Value)
 open SpecAMQP.Spec.Connection (choiceValue?)
 
@@ -120,15 +142,18 @@ a link endpoint. -/
 abbrev Role := SpecAMQP.Client.Link.Role
 
 /-- The delivery a settlement decision is about: the link endpoint's role, the delivery
-number the disposition names, and the delivery count the delivery carries.
+number the disposition names, the delivery count the delivery carries, and the lock token
+the caller holds for it.
 
-The delivery number is the `delivery-number` the transfer carried, which names that one
-delivery. `Client.Disposition` carries it as the disposition's `first` and `last` bound; a
-single delivery's range begins and ends at the same number.
+The delivery number is the `delivery-number` of the delivery the transfer carried. The
+transfer names that delivery with `delivery-id`, and `Client.Disposition` carries the
+number as the disposition's `first` and `last` bound; a single delivery's range begins and
+ends at the same number.
 
-The delivery count is the caller's metadata about that delivery, and it is supplied here
-because the disposition frame declares no field for it. A caller that names no count
-carries the count's declared default of zero. -/
+The delivery count and the lock token are the caller's metadata about that delivery, and
+they are supplied here because the disposition frame declares no field for either. A
+caller that names no count carries the count's declared default of zero, and a caller that
+holds no lock token supplies none. -/
 structure Delivery where
   /-- The role of the link endpoint whose deliveries the disposition settles. -/
   role : Role
@@ -139,6 +164,14 @@ structure Delivery where
   `delivery-count` field, which this layer neither reads nor writes; the field's declared
   default is zero, and so is the value here when the caller supplies none. -/
   deliveryCount : Nat := 0
+  /-- The profile-specific lock identifier the caller holds for the delivery, when it
+  holds one, as opaque octets whose meaning belongs to the receiving profile. It is not
+  the AMQP transfer's `delivery-id` or `delivery-tag`, which name the delivery on the
+  link, and it is not the disposition's `delivery-number`; the disposition table declares
+  no field that could carry it, so the caller supplies it here and the policy records it
+  rather than dropping it at the boundary. It is not a lock the policy acquires, renews,
+  or matches. -/
+  lockToken : Option Octets := none
 deriving Repr, BEq, DecidableEq
 
 /-- The decisions the settlement policy accepts from the application. -/
@@ -184,10 +217,10 @@ settled, and there is no other state to forge. -/
 private structure SettlementImpl where
   /-- The disposition engine every settlement this policy writes goes through. -/
   disposition : SpecAMQP.Client.Disposition.Disposition
-  /-- The delivery the policy most recently settled, with the count the caller supplied
-  for it. Keeping the most recent delivery is what makes that count observable after the
-  step that settled it; keeping every settled delivery would grow without bound in a
-  client that settles for the life of a session. -/
+  /-- The delivery the policy most recently settled, with the count and lock token the
+  caller supplied for it. Keeping the most recent delivery is what makes that metadata
+  observable after the step that settled it; keeping every settled delivery would grow
+  without bound in a client that settles for the life of a session. -/
   settled : Option Delivery
 
 /-- A settlement policy on one session's channel.
@@ -253,7 +286,7 @@ private def modifiedState : Except Refusal Value :=
 
 /-- A settlement policy on the given session's channel. The policy's disposition engine is
 built on that session, so every frame it writes carries the session's channel. It has
-settled no delivery yet, so its delivery-count observation answers nothing. -/
+settled no delivery yet, so its delivery observations answer nothing. -/
 def new (session : SpecAMQP.Client.Session.Session) : Settlement :=
   wrap { disposition := SpecAMQP.Client.Disposition.Disposition.new session,
          settled := none }
@@ -274,6 +307,26 @@ def deliveryCount (settlement : Settlement) (role : Role) (deliveryNumber : Nat)
   | some settled =>
       if settled.role == role && settled.deliveryNumber == deliveryNumber then
         some settled.deliveryCount
+      else none
+  | none => none
+
+/-- The lock token the caller supplied for the delivery the policy most recently settled,
+named by that delivery's role and delivery number. It is `none` before any settlement has
+been taken, `none` for a delivery the policy did not just settle, and `none` when the
+caller supplied no token for the settled delivery: the policy keeps the most recent
+settlement only, and the token is answered for exactly the delivery it belongs to.
+
+This is where the supplied token is observable at this boundary. The disposition frame
+declares no lock-token field, so the token cannot ride the octets; it stays here, bound to
+the role and delivery number the caller supplied, and it is reported as supplied rather
+than acquired, renewed, or matched. No refusal message carries it, so this observation is
+the only place the policy reports it. -/
+def lockToken (settlement : Settlement) (role : Role) (deliveryNumber : Nat) :
+    Option Octets :=
+  match (unwrap settlement).settled with
+  | some settled =>
+      if settled.role == role && settled.deliveryNumber == deliveryNumber then
+        settled.lockToken
       else none
   | none => none
 
@@ -318,7 +371,8 @@ that, because the policy holds that layer's engine. A request is translated into
 disposition it settles; every other event is forwarded unchanged. A refusal therefore
 returns before an effect exists, and a taken request's effects are the disposition layer's
 ordered octets and notification. A taken request also records the delivery it settled, so
-the caller's delivery count stays observable; a refused one records nothing. -/
+the caller's delivery count and lock token stay observable; a refused one records
+nothing. -/
 def step (session : SpecAMQP.Client.Session.Session) (settlement : Settlement)
     (event : Event Request) :
     Except Refusal (Settlement × List (Effect Notification)) := do

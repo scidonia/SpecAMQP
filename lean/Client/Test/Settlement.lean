@@ -17,10 +17,12 @@ delivery)` for receiver delivery number 29, `.request (.release delivery)` for r
 delivery number 31, `.request (.reject delivery)` for receiver delivery number 37, and
 `.request (.modify delivery)` for receiver delivery number 43. A fifth step, with a
 receiver delivery number 47 carrying delivery count 7, is accepted for the count it
-carries. Everything asserted afterwards belongs to the caller: the one channel buffer the
-step emitted, parsed with `Spec.Frame.readFrame`, the ordered effects the step returned,
-and, for the delivery-count step, `Settlement.deliveryCount` on the policy the step
-returned.
+carries, and a sixth, with a receiver delivery number 53 carrying the synthetic placeholder
+lock token `#[0xa1, 0xb2, 0xc3]`, is accepted for the token it carries. Everything asserted
+afterwards belongs to the caller: the one channel buffer the step emitted, parsed with
+`Spec.Frame.readFrame`, the ordered effects the step returned, and, for the delivery-count
+and lock-token steps, `Settlement.deliveryCount` and `Settlement.lockToken` on the policy
+the step returned.
 
 Each parsed field is bound to the request value it represents: the performative is a
 `disposition` on channel 17, the role bit is the generated `role` choice for the supplied
@@ -37,9 +39,13 @@ The release decision reports that this delivery was not and will not be acted up
 reject decision reports that the receiver rejected the message, and the modify decision
 reports that the message was modified but not processed; all are settled under the current
 default-first API. Nothing here asserts that the message becomes eligible for redelivery
-or is delivered again, and nothing asserts a delivery count on the frame or in a message
-Header, lock metadata, a settlement mode, or exactly-once delivery: the receive engine,
-the flow layer, and the peer own redelivery.
+or is delivered again; the receive engine, the flow layer, and the peer own redelivery.
+The delivery count and the lock token are the caller's metadata, and the accessors above
+report them for the delivery the policy just settled. No check asserts a delivery count on
+the frame or in a message Header, and no check asserts a lock token on the disposition
+frame or in a refusal: this test claims no acquisition, renewal, or matching of a lock
+token, no reading of it as a Service Bus token or an AMQP `delivery-tag`, no settlement
+mode, and no exactly-once delivery.
 
 Nothing here reads a socket, a clock, a random source, or a file; the session and the
 frame parser run in memory.
@@ -559,9 +565,86 @@ def deliveryCountSteps : Except String (List Finding) := do
              .error s!"the settlement reports count {count} for the sender role at \
                delivery {countDeliveryNumber}, and none was expected") ]
 
+/-- The delivery number the caller settles when it observes the lock token it supplied. It
+differs from every earlier scenario's delivery number, so the token it observes cannot
+belong to another scenario's delivery. -/
+def lockDeliveryNumber : Nat := 53
+
+/-- The delivery number the caller did not settle: the settled number's successor. -/
+def unsettledLockDeliveryNumber : Nat := 54
+
+/-- The lock token the caller supplies with that delivery. It is a placeholder whose bytes
+are distinctive, not a value the policy derives, so a policy that dropped it or reported
+another token could not answer with it. -/
+def suppliedLockToken : Octets := #[0xa1, 0xb2, 0xc3]
+
+/-- The checks a settlement caller's lock-token observation produces: the exact ordered
+effects of the accept step, the caller's supplied token reported by `Settlement.lockToken`
+on the returned policy for the delivery that step settled, and the same accessor reporting
+no token for a delivery number and a role the caller did not settle. The positive check is
+the affirmative control for the two absence checks.
+
+Only the policy's answer is checked: the disposition table declares no lock-token field, so
+nothing here asserts the token on the frame or in a refusal, and nothing here claims that
+the policy acquired, renewed, or matched a lock, or that the token is a Service Bus token
+or an AMQP `delivery-tag`. -/
+def lockTokenSteps : Except String (List Finding) := do
+  let session ← begunSession settlementChannel
+  let settlement := SpecAMQP.Client.Settlement.Settlement.new session
+  let delivery : Delivery :=
+    { role := settlementRole, deliveryNumber := lockDeliveryNumber,
+      lockToken := some suppliedLockToken }
+  let (returned, effects) ←
+    match SpecAMQP.Client.Settlement.Settlement.step session settlement
+        (Event.request (.accept delivery)) with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the accept request was refused: {refusal.condition} {refusal.message}"
+  .ok
+    [ checked "the settlement emits the disposition frame and the disposed notification \
+        in order"
+        (match effects with
+         | [.octets _, .notification (.disposed first last)] =>
+             if first == lockDeliveryNumber && last == lockDeliveryNumber then
+               .ok s!"disposed {first} {last} after its octets"
+             else
+               .error s!"the disposition reports deliveries {first} to {last}, and \
+                 {lockDeliveryNumber} to {lockDeliveryNumber} were expected"
+         | other =>
+             .error s!"the effects are {repr other}, and one disposition frame followed \
+               by .disposed {lockDeliveryNumber} {lockDeliveryNumber} was expected"),
+      checked "the policy returns the supplied lock token for the settled delivery"
+        (match SpecAMQP.Client.Settlement.Settlement.lockToken returned
+            settlementRole lockDeliveryNumber with
+         | some token =>
+             if token == suppliedLockToken then
+               .ok s!"the supplied lock token {repr suppliedLockToken}"
+             else
+               .error s!"the lock token is {repr token}, and the supplied \
+                 {repr suppliedLockToken} was expected"
+         | none =>
+             .error s!"the policy reports no lock token for delivery \
+               {lockDeliveryNumber}, and the supplied {repr suppliedLockToken} was \
+               expected"),
+      checked "the policy reports no lock token for a delivery number it did not settle"
+        (match SpecAMQP.Client.Settlement.Settlement.lockToken returned
+            settlementRole unsettledLockDeliveryNumber with
+         | none => .ok s!"no lock token for delivery {unsettledLockDeliveryNumber}"
+         | some token =>
+             .error s!"the policy reports the lock token {repr token} for delivery \
+               {unsettledLockDeliveryNumber}, and none was expected"),
+      checked "the policy reports no lock token for a role it did not settle"
+        (match SpecAMQP.Client.Settlement.Settlement.lockToken returned
+            .sender lockDeliveryNumber with
+         | none =>
+             .ok s!"no lock token for the sender role at delivery {lockDeliveryNumber}"
+         | some token =>
+             .error s!"the policy reports the lock token {repr token} for the sender role \
+               at delivery {lockDeliveryNumber}, and none was expected") ]
+
 /-- Every check the module makes, in the order the report names them: the accept
 scenario's checks, then the release scenario's, then the reject scenario's, then the
-modify scenario's, then the delivery-count scenario's. -/
+modify scenario's, then the delivery-count scenario's, then the lock-token scenario's. -/
 def allFindings : List Finding :=
   (match acceptSteps with
    | .ok findings => findings
@@ -587,6 +670,12 @@ def allFindings : List Finding :=
    | .ok findings => findings
    | .error message =>
        [failed "the settlement returns the supplied count for the settled delivery"
+         message])
+  ++
+  (match lockTokenSteps with
+   | .ok findings => findings
+   | .error message =>
+       [failed "the policy returns the supplied lock token for the settled delivery"
          message])
 
 /-- Report every check, then the count, and fail the run if any check did not pass. -/
