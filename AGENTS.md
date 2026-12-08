@@ -189,6 +189,7 @@ shell bash -c 'cd lean && lake env lean --run Client/Test/RabbitMQ.lean'
 shell bash -c 'cd lean && lake env lean --run Client/Test/ServiceBus.lean'
 shell bash -c 'cd lean && lake env lean --run Client/Test/Transfer.lean'
 shell bash -c 'cd lean && lake env lean --run Client/Test/Session.lean'
+shell bash -c 'cd lean && lake env lean --run Client/Test/Settlement.lean'
 
 shell python3 scripts/clause-ledger.py check         # ledger + audit + reconciliation
 shell python3 scripts/gen-oasis-lean.py --check      # generated tables current

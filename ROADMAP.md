@@ -1,10 +1,11 @@
 # Roadmap: LeanIn client and Service Bus profile
 
 This roadmap adds a LeanIn-backed AMQP client to the existing specification and
-reference endpoint. The client is unproved runtime code: its evidence is behavior
-contracts at the loopback boundary, and its core is stated and proved separately in
-the formalization track. The existing endpoint, its corpus, and its proofs remain;
-the client is additive.
+reference endpoint. The client is unproved runtime code: its engine layers are
+evidenced by behavior contracts against the specification's in-memory peer, and
+its runtime items at the loopback boundary; its core is stated and proved
+separately in the formalization track. The existing endpoint, its corpus, and its
+proofs remain; the client is additive.
 
 The pure engine lives under `lean/Client/` and imports `Spec`, not the proof tree.
 The LeanIn adapter lives in a separate Lake package, `packages/amqp-leanin/`, and
