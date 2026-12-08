@@ -1,0 +1,580 @@
+import Client.Session
+import Generated.Oasis.Types
+import Spec.Codec
+import Spec.Connection
+import Spec.Frame
+
+/-!
+# The client link emitter: attach and detach
+
+A link is one directional flow of messages over a session. This module is the client side
+of its first and last moves: the attach that creates it, with the handle the session uses
+to name it, and the detach that releases it. It also answers the peer's attach and detach
+frames, which arrive as octets on the session's channel, so that the handle table it
+allocates is the one both ends agree on.
+
+The input and output vocabulary is `Client.State`'s, as in `Client.Session`: a request
+arrives as `Event.request`, what the engine emits is an ordered list of `Effect` values,
+and a refusal is the function's `Except` error because no frame is written for it. A
+request the link's state does not permit, or a peer frame that reuses a handle already
+bound to a link, is refused rather than emitted.
+
+The link engine is created from a session and keeps only that session's channel. Attach
+and detach frames are written on it; the session's own begin and end are the session
+layer's business, and its state is not re-modeled here, but every step is given the
+session the caller currently holds: a session on another channel is refused, and a local
+attach or detach is answered only while that session is begun. What this module owns is
+the handle table: the handles this endpoint allocates for its own links, and the handles
+the peer allocated for the links it attached.
+
+## Handles
+
+A handle is "used by the peer as a shorthand to refer to the link in all frames that
+reference the link", and `attach/field:handle.1` states that "the handle MUST NOT be used
+for other open links". The two directions have separate numbers: this endpoint allocates
+the output handle its own attach carries, and the input handle a received frame names is
+the one the peer allocated.
+
+The allocation is the smallest natural number not currently bound to one of this
+endpoint's links, so a handle a detach released is the one the next attach reuses. Its
+bound is the `handle-max` this endpoint's begin announces. The begin this client writes
+carries no `handle-max` field, so the generated field table's declared default is the
+bound; reading it from the table rather than typing it keeps the allocation consistent
+with what the begin announces. Handles are never exposed by the public API: a caller
+names one of its links by the name it attached it under, and the numeric handle stays a
+wire detail.
+
+A peer attach that names a handle already bound to another link is answered with the
+`handle-in-use` session error and the connection's close, per `attach/field:handle.2`.
+`Refusal.closesChannel` reports that consequence; the refusal is returned instead of a
+new state, so the link that already held the handle stays in place rather than being
+silently replaced.
+
+## Frames
+
+One operation builds one `Spec.Frame.Frame` and returns the octets
+`Spec.Frame.writeFrame` produces for it: `doff` is two (no extended header), the type is
+`.amqp`, the channel is the one the session was constructed on, the extended header and
+the payload are empty, and the body is a described performative. The performative's
+descriptor is read from `Generated.Oasis.Types` by the declared type's name, and its
+fields are read and written by name through the generated field table, so a regenerated
+table moves this module with it.
+
+The attach carries its three mandatory fields in their declared order — `name`, `handle`,
+and `role` — and, when this endpoint is the link's sender, its mandatory
+`initial-delivery-count` at the position the table declares. A receiver's attach stops
+after the role, which leaves the optional fields that follow it null. The detach carries
+its one mandatory field, `handle`; `closed` and `error` are omitted, so a detach this
+layer writes never claims the link was closed with an error. The role's boolean is the
+generated `role` choice the declared name names, not a typed truth value.
+
+## Why this module does not import the session machine
+
+`Spec.Session` answers a whole session, including its link rules, but it imports
+`Spec.Message`, which imports `Harness.Runner`. A production client emitter stays inside
+the IO-free closure `Client.State` already inhabits, so this module reads the frame
+writer, the generated tables, and the low-level field helpers directly and does not take
+the peer's state machine with it.
+
+What this module deliberately does not do: it does not send a begin or an end, run a
+flow or a transfer, track delivery counts or credit, answer a peer's begin, or touch a
+socket, clock, or random source. Those belong to the session layer, later link layers,
+the connection layer, and the runtime, in that order. An inbound performative this module
+does not own, a transport closing, and a tick leave the link table unchanged and emit
+nothing.
+-/
+
+namespace SpecAMQP.Client.Link
+
+open SpecAMQP.Client.State
+open SpecAMQP.Generated.Oasis (types)
+open SpecAMQP.Harness (Octets)
+open SpecAMQP.Spec.Codec (Value)
+open SpecAMQP.Spec.Connection (choiceValue? fieldDefault fieldValue valueNat)
+open SpecAMQP.Spec.Frame (Frame)
+
+/-- A refusal of a link request: the AMQP error condition that classifies it, the reason
+class the corpus vocabulary reads, the message a caller sees, and whether the condition's
+consequence is the connection's close.
+
+The conditions are symbols resolved from the generated choice tables rather than typed
+here, so a table that renames one changes what a caller observes. `closesChannel` is
+`attach/field:handle.2`'s consequence — "MUST be responded to with an immediate «close»"
+— and is the link layer's report of it: the close itself is the connection layer's frame
+to write. -/
+structure Refusal where
+  /-- The AMQP error condition the refusal is classified by. -/
+  condition : String
+  /-- The reason class, in the corpus vocabulary's spelling. -/
+  reasonClass : String
+  /-- The class-led message a caller sees. -/
+  message : String
+  /-- Whether the connection must be closed with this condition. -/
+  closesChannel : Bool
+deriving Repr, BEq, DecidableEq
+
+/-- The `session-error` choice the artifact names `handle-in-use`: the condition an attach
+that reuses a handle already bound to a link is answered with. -/
+def handleInUseCondition : String :=
+  (choiceValue? "session-error" "handle-in-use").getD
+    "the session-error choice declares no handle-in-use"
+
+/-- The `session-error` choice the artifact names `unattached-handle`: the condition a
+frame names when it refers to a link this endpoint does not have. -/
+def unattachedHandleCondition : String :=
+  (choiceValue? "session-error" "unattached-handle").getD
+    "the session-error choice declares no unattached-handle"
+
+/-- The `amqp-error` choice the artifact names `illegal-state`: the condition a link
+request that the session's state does not permit is refused under. The symbol is the
+session layer's, so both layers report the same generated condition. -/
+private def illegalStateCondition : String :=
+  SpecAMQP.Client.Session.illegalStateCondition
+
+/-- The `connection-error` choice the artifact names `framing-error`: the condition an
+octet buffer whose frame cannot be read is refused under. -/
+private def framingErrorCondition : String :=
+  (choiceValue? "connection-error" "framing-error").getD
+    "the connection-error choice declares no framing-error"
+
+/-- The `amqp-error` choice the artifact names `internal-error`: the condition a frame
+this module could not write or an exhausted allocation is reported under. -/
+private def internalErrorCondition : String :=
+  (choiceValue? "amqp-error" "internal-error").getD
+    "the amqp-error choice declares no internal-error"
+
+/-- A refusal of a given class, with the class-led message the session layer's refusals
+carry, which leaves the connection open. -/
+private def refusal (condition reasonClass prose : String) : Refusal :=
+  { condition, reasonClass, message := s!"{reasonClass}: {prose}", closesChannel := false }
+
+/-- A refusal whose consequence is the connection's close. -/
+private def closingRefusal (condition reasonClass prose : String) : Refusal :=
+  { condition, reasonClass, message := s!"{reasonClass}: {prose}", closesChannel := true }
+
+/-- The role a link endpoint attaches as: the end that sends transfers, or the end that
+receives them. It is the link's directionality, not a settlement policy. -/
+inductive Role where
+  | sender
+  | receiver
+deriving Repr, BEq, DecidableEq
+
+/-- The boolean the generated `role` choice gives a role. The field is a restricted
+boolean whose two choices the artifact names `sender` and `receiver`; reading the choice
+rather than typing the bit keeps a regenerated table in charge of the encoding. -/
+private def roleValue (role : Role) : Bool :=
+  match role with
+  | .sender => (choiceValue? "role" "sender").getD "false" == "true"
+  | .receiver => (choiceValue? "role" "receiver").getD "true" == "true"
+
+/-- The role a received attach's `role` field names. A boolean that the generated choices
+do not distinguish names no role at all, and is `none` rather than a guess. -/
+private def roleOfValue (value : Value) : Option Role :=
+  match value with
+  | .boolean bit =>
+    let sender := (choiceValue? "role" "sender").getD "false" == "true"
+    let receiver := (choiceValue? "role" "receiver").getD "true" == "true"
+    if bit == sender && bit != receiver then some .sender
+    else if bit == receiver && bit != sender then some .receiver
+    else none
+  | _ => none
+
+/-- The requests the link layer accepts from the application.
+
+The attach carries the link's name and role, plus the initial delivery-count a sender's
+attach must declare. A receiver's attach does not carry that field, so the value is
+unused when the role is receiver. -/
+inductive Request where
+  /-- Attach a locally initiated link under this name and role. -/
+  | attach (name : String) (role : Role) (initialDeliveryCount : Nat)
+  /-- Detach the locally attached link with this name. -/
+  | detach (name : String)
+deriving Repr, BEq, DecidableEq
+
+/-- The notifications the link layer emits to its application: the progress of a request
+that was taken. A refusal is not a notification; it is the step's `Except` error, and a
+peer's frame is not a request. -/
+inductive Notification where
+  /-- The attach was written and the link is bound to an allocated handle. -/
+  | attached (name : String)
+  /-- The detach was written and the link's handle was released. -/
+  | detached (name : String)
+deriving Repr, BEq, DecidableEq
+
+/-- A link this endpoint attached: the name the caller gave it, the output handle it was
+allocated, and the role it attached as. Private, because the handle is a wire detail the
+public API does not expose. -/
+private structure LocalLink where
+  name : String
+  handle : Nat
+  role : Role
+
+/-- A link the peer attached: the name the peer gave it, the input handle it allocated,
+and the role it attached as. -/
+private structure PeerLink where
+  name : String
+  handle : Nat
+  role : Role
+
+/-- The link engine's representation. Private to this module: a caller reads the attached
+names through `Link.localNames` and `Link.peerNames` and cannot construct a table that
+binds one handle to two links or skips the allocation. -/
+private structure LinkImpl where
+  /-- The session channel every frame this table writes carries. -/
+  channelNumber : Nat
+  /-- The links this endpoint attached, newest first. -/
+  localLinks : List LocalLink
+  /-- The links the peer attached, newest first. -/
+  peerLinks : List PeerLink
+
+/-- A link table on one session's channel. The representation is hidden, so a caller
+cannot forge a handle binding or a state that skips an attach. -/
+def Link : Type := LinkImpl
+
+namespace Link
+
+/-- The greatest value a four-octet `uint` field carries: the width of a `handle` and of
+a sender attach's `initial-delivery-count`. -/
+private def uintMax : Nat := 2 ^ 32 - 1
+
+/-- The greatest handle this endpoint's begin announced. The begin this client writes
+omits `handle-max`, so this is the generated field table's declared default; allocation
+is bounded by it rather than by a number typed here. -/
+private def handleMax : Nat := (fieldDefault "begin" "handle-max").getD 0
+
+/-- An empty link table on a session's channel. The channel is fixed at construction:
+every link in the table belongs to that session, and no later call can move it. -/
+def new (session : SpecAMQP.Client.Session.Session) : Link :=
+  { channelNumber := SpecAMQP.Client.Session.Session.channel session,
+    localLinks := [], peerLinks := [] }
+
+/-- The names of the links this endpoint attached, newest first. A caller names its link
+by this name when it detaches it; the handle stays inside the table. -/
+def localNames (link : Link) : List String :=
+  link.localLinks.map (fun entry => entry.name)
+
+/-- The names of the links the peer attached, newest first. -/
+def peerNames (link : Link) : List String :=
+  link.peerLinks.map (fun entry => entry.name)
+
+/-- The value a performative's descriptor takes: the declared type's domain and code
+combined as `Spec.Frame.typeOfDescriptor` reads them, looked up by the type's declared
+name so no code here names a descriptor literal. -/
+private def descriptorOf (typeName : String) : Except Refusal Value :=
+  match types.find? (fun entry => entry.name == typeName) with
+  | none =>
+      .error (refusal internalErrorCondition "unsupported"
+        s!"the declared surface has no type named {typeName}")
+  | some entry =>
+      match entry.descriptor with
+      | none =>
+          .error (refusal internalErrorCondition "unsupported"
+            s!"the declared surface gives {typeName} no descriptor")
+      | some descriptor =>
+          .ok (.ulong (descriptor.domain * 2 ^ 32 + descriptor.code))
+
+/-- One frame on this table's channel: no extended header, an AMQP type, and the
+performative this operation wrote as the body. -/
+private def frameOf (link : Link) (body : Value) : Frame :=
+  { doff := 2
+    frameType := .amqp
+    channel := link.channelNumber
+    extended := #[]
+    body := some body
+    payload := #[] }
+
+/-- The octets `Spec.Frame.writeFrame` produces for a frame. The inputs this module
+builds have already been checked, so a writer refusal is reported as an internal error
+with the writer's own class rather than discarded. -/
+private def octetsOf (frame : Frame) : Except Refusal Octets :=
+  match SpecAMQP.Spec.Frame.writeFrame frame with
+  | .ok octets => .ok octets
+  | .error failure =>
+      .error { condition := internalErrorCondition, reasonClass := failure.reasonClass,
+               message := failure.message, closesChannel := false }
+
+/-- The attach body: `name`, `handle`, and `role` in their declared order, and a sender's
+mandatory `initial-delivery-count` at the position the generated field table declares.
+A receiver's attach stops after the role, leaving the optional fields that follow it
+null. -/
+private def attachBody (name : String) (handle : Nat) (role : Role)
+    (initialDeliveryCount : Nat) : Except Refusal Value := do
+  let descriptor ← descriptorOf "attach"
+  let items :=
+    match role with
+    | .sender =>
+        [.string name, .uint handle, .boolean (roleValue .sender),
+         .null, .null, .null, .null, .null, .null,
+         .uint initialDeliveryCount]
+    | .receiver =>
+        [.string name, .uint handle, .boolean (roleValue .receiver)]
+  return .described descriptor (.list items)
+
+/-- The detach body: its one mandatory field, `handle`. The optional `closed` and `error`
+fields are omitted, so the detach does not claim the link was closed with an error. -/
+private def detachBody (handle : Nat) : Except Refusal Value := do
+  let descriptor ← descriptorOf "detach"
+  return .described descriptor (.list [.uint handle])
+
+/-- The smallest natural number not among `used`, scanning at most one candidate past the
+number of used handles: with `n` handles in use, one of `0 … n` is free. -/
+private def firstFree (used : List Nat) : Nat → Nat → Option Nat
+  | _, 0 => none
+  | candidate, fuel + 1 =>
+      if used.contains candidate then firstFree used (candidate + 1) fuel
+      else some candidate
+
+/-- The output handle for a new local link: the smallest one not bound to another link,
+within the range this endpoint's begin announced. A handle a detach released is free
+again, so a later attach reuses it. -/
+private def allocateHandle (link : Link) : Except Refusal Nat :=
+  let used := link.localLinks.map (fun entry => entry.handle)
+  match firstFree used 0 (used.length + 1) with
+  | some handle =>
+      if handle ≤ handleMax then .ok handle
+      else
+        .error (refusal internalErrorCondition "limit"
+          s!"the session announced handle-max {handleMax}, and no free handle is inside \
+            that range")
+  | none =>
+      .error (refusal internalErrorCondition "limit"
+        "no free handle could be allocated inside the announced range")
+
+/-- The link table without the first entry whose handle is `handle`, or unchanged when no
+entry names it. A received detach naming a handle this endpoint does not have is
+admitted and releases nothing. -/
+private def withoutFirstHandle (handle : Nat) : List PeerLink → List PeerLink
+  | [] => []
+  | entry :: rest =>
+      if entry.handle == handle then rest else entry :: withoutFirstHandle handle rest
+
+/-- The link table without the first local entry with `name`, or unchanged when none
+does. Allocation guarantees the handle is bound to one entry, and the caller names the
+entry it just detached. -/
+private def withoutFirstName (name : String) : List LocalLink → List LocalLink
+  | [] => []
+  | entry :: rest =>
+      if entry.name == name then rest else entry :: withoutFirstName name rest
+
+/-- Refuse a field value the four-octet `uint` form cannot carry. -/
+private def checkUint (field : String) (value : Nat) : Except Refusal Unit :=
+  if value ≤ uintMax then .ok ()
+  else
+    .error (refusal SpecAMQP.Client.Session.invalidFieldCondition "malformed"
+      s!"{field} {value} does not fit the uint field: the greatest value is {uintMax}")
+
+/-- The attach operation: allocate a handle, write the attach, and bind the link to the
+handle under the caller's name.
+
+The name identifies the link to the caller from here on, and the role decides whether
+the sender's `initial-delivery-count` field is written. -/
+private def attach (link : Link) (name : String) (role : Role)
+    (initialDeliveryCount : Nat) :
+    Except Refusal (Link × List (Effect Notification)) := do
+  if link.localLinks.any (fun entry => entry.name == name && entry.role == role) then
+    .error (refusal illegalStateCondition "illegalState"
+      s!"a link named {name} is already attached with this role in this session: one \
+        active link is identified by its name and its local role")
+  let _ ←
+    if role == .sender then checkUint "initial-delivery-count" initialDeliveryCount
+    else pure ()
+  let handle ← allocateHandle link
+  let body ← attachBody name handle role initialDeliveryCount
+  let octets ← octetsOf (frameOf link body)
+  return ({ link with localLinks := { name, handle, role } :: link.localLinks },
+    [Effect.octets octets, Effect.notification (.attached name)])
+
+/-- The detach operation: release the local link with this name and write its detach.
+
+A name that is not currently attached has no handle to name, so the request is refused
+with the artifact's `unattached-handle` session error and no frame is written. The
+emitted detach carries the handle the link's attach allocated, and the handle becomes
+free for the next attach. -/
+private def detach (link : Link) (name : String) :
+    Except Refusal (Link × List (Effect Notification)) := do
+  let entry ←
+    match link.localLinks.find? (fun entry => entry.name == name) with
+    | some entry => pure entry
+    | none =>
+        .error (refusal unattachedHandleCondition "illegalState"
+          s!"the link {name} is not attached in this session, so there is no handle to \
+            detach")
+  let body ← detachBody entry.handle
+  let octets ← octetsOf (frameOf link body)
+  return ({ link with localLinks := withoutFirstName name link.localLinks },
+    [Effect.octets octets, Effect.notification (.detached name)])
+
+/-- The performative name a body carries, when its descriptor names a declared type. -/
+private def performativeOf (body : Value) : Option String :=
+  match body with
+  | .described descriptor _ =>
+      (SpecAMQP.Spec.Frame.typeOfDescriptor descriptor).map
+        (fun declaration => declaration.name)
+  | _ => none
+
+/-- Read one complete frame from an octet buffer. The emitted buffers this layer's peer
+exchanges carry one frame, so a reader that stops short of the buffer leaves trailing
+octets the session would never see, and the buffer is refused at the frame boundary
+rather than accepted on its valid prefix. -/
+private def frameOfOctets (octets : Octets) : Except Refusal Frame := do
+  let (frame, consumed) ←
+    match SpecAMQP.Spec.Frame.readFrame octets with
+    | .ok result => pure result
+    | .error failure =>
+        .error { condition := framingErrorCondition,
+                 reasonClass := failure.reasonClass, message := failure.message,
+                 closesChannel := true }
+  if consumed ≠ octets.size then
+    .error (refusal framingErrorCondition "malformed"
+      s!"the frame reader consumed {consumed} of the {octets.size} octets, leaving \
+        {octets.size - consumed} unconsumed; one complete frame was expected")
+  return frame
+
+/-- A received attach binds the peer's handle to a new entry, unless that handle is
+already associated with a link. The reuse is `attach/field:handle.2`'s rule: an attach
+using a handle already associated with a link is answered with the connection's close
+carrying `handle-in-use`, and the link that held the handle stays in place because the
+refusal returns no new table. -/
+private def receiveAttach (link : Link) (body : Value) : Except Refusal Link := do
+  let name ←
+    match fieldValue "attach" "name" body with
+    | some (.string name) => pure name
+    | some _ =>
+        .error (refusal SpecAMQP.Client.Session.invalidFieldCondition "malformed"
+          "the attach's name field is not a string")
+    | none =>
+        .error (refusal SpecAMQP.Client.Session.invalidFieldCondition "malformed"
+          "the attach carries no name")
+  let handle ←
+    match (fieldValue "attach" "handle" body).bind valueNat with
+    | some handle => pure handle
+    | none =>
+        .error (refusal SpecAMQP.Client.Session.invalidFieldCondition "malformed"
+          "the attach's handle field is not an integer")
+  let role ←
+    match (fieldValue "attach" "role" body).bind roleOfValue with
+    | some role => pure role
+    | none =>
+        .error (refusal SpecAMQP.Client.Session.invalidFieldCondition "malformed"
+          "the attach's role field is not one of the values the declared role type names")
+  if handle > handleMax then
+    .error (closingRefusal framingErrorCondition "limit"
+      s!"handle {handle} is outside the range {handleMax} this endpoint's begin declared \
+        it would accept")
+  if link.peerLinks.any (fun entry => entry.handle == handle) then
+    .error (closingRefusal handleInUseCondition "illegalState"
+      s!"handle {handle} is already associated with a link, and a handle MUST NOT be \
+        used for other open links")
+  return { link with peerLinks := { name, handle, role } :: link.peerLinks }
+
+/-- A received detach releases the link whose input handle it names. A detach naming a
+handle this endpoint does not have is admitted and releases nothing: the links section
+excepts the detach from its rule that input for a detached link endpoint is refused, and
+the specification's own session machine admits it for the same reason. -/
+private def receiveDetach (link : Link) (body : Value) : Except Refusal Link := do
+  let handle ←
+    match (fieldValue "detach" "handle" body).bind valueNat with
+    | some handle => pure handle
+    | none =>
+        .error (refusal SpecAMQP.Client.Session.invalidFieldCondition "malformed"
+          "the detach's handle field is not an integer")
+  return { link with peerLinks := withoutFirstHandle handle link.peerLinks }
+
+/-- Refuse an inbound link performative whose frame is not on this table's channel. The
+session gate treats the channel mapping as a prerequisite for the link rules, so a frame
+for another session is refused at the link boundary rather than silently ignored or
+applied to this table. The refusal is the non-closing framing error. -/
+private def checkFrameChannel (link : Link) (frame : Frame) : Except Refusal Unit :=
+  if frame.channel == link.channelNumber then .ok ()
+  else
+    .error (refusal framingErrorCondition "illegalState"
+      s!"an inbound link frame carries channel {frame.channel}, and this link belongs to \
+        channel {link.channelNumber}")
+
+/-- Consume one inbound octet buffer: read its frame and answer an attach or a detach.
+A performative this layer does not own leaves the table unchanged — the session and
+connection layers answer their own frames — and neither case emits an effect, because a
+peer's frame is not this endpoint's application request. -/
+private def receive (link : Link) (octets : Octets) :
+    Except Refusal (Link × List (Effect Notification)) := do
+  let frame ← frameOfOctets octets
+  let body ←
+    match frame.body with
+    | some body => pure body
+    | none =>
+        .error (refusal framingErrorCondition "malformed"
+          "the frame carries no performative body")
+  match performativeOf body with
+  | some "attach" =>
+      checkFrameChannel link frame
+      return (← receiveAttach link body, [])
+  | some "detach" =>
+      checkFrameChannel link frame
+      return (← receiveDetach link body, [])
+  | _ => return (link, [])
+
+/-- Dispatch one request of this layer's alphabet. -/
+private def handle (link : Link) (request : Request) :
+    Except Refusal (Link × List (Effect Notification)) :=
+  match request with
+  | .attach name role initialDeliveryCount =>
+      attach link name role initialDeliveryCount
+  | .detach name => detach link name
+
+/-- Refuse a step offered a session other than the one the link belongs to. The channel
+is what binds the two: the link was created on that session's channel, and an operation
+answered on another session's behalf would cross sessions. -/
+private def checkSession (session : SpecAMQP.Client.Session.Session) (link : Link) :
+    Except Refusal Unit :=
+  if SpecAMQP.Client.Session.Session.channel session == link.channelNumber then .ok ()
+  else
+    .error (refusal illegalStateCondition "illegalState"
+      s!"the link belongs to channel {link.channelNumber}, and the supplied session is on \
+        channel {SpecAMQP.Client.Session.Session.channel session}")
+
+/-- Refuse a local attach or detach unless the supplied session is in `beginSent`. A
+link exists only inside a begun session, so a request in any other state is the typed
+illegal-state refusal rather than a frame, and nothing is allocated or emitted. -/
+private def checkActive (session : SpecAMQP.Client.Session.Session) : Except Refusal Unit :=
+  match SpecAMQP.Client.Session.Session.status session with
+  | .beginSent => .ok ()
+  | .unmapped =>
+      .error (refusal illegalStateCondition "illegalState"
+        "a local attach or detach requires a begun session, and this session has not \
+          begun")
+  | .mapped =>
+      .error (refusal illegalStateCondition "illegalState"
+        "a local attach or detach cannot be answered by a session whose begin has \
+          already been answered")
+  | .endSent =>
+      .error (refusal illegalStateCondition "illegalState"
+        "a local attach or detach cannot be answered by a session that has ended")
+  | .endRcvd =>
+      .error (refusal illegalStateCondition "illegalState"
+        "a local attach or detach cannot be answered by a session that has received its \
+          peer's end")
+
+/-- Consume one engine event on behalf of the session the caller currently holds.
+
+The supplied session must be the one the link belongs to, so a session on another
+channel is refused before any event is answered. A local attach or detach is then
+answered only while that session is `beginSent`; before the begin and after the end it
+is the same typed refusal, with no allocation, state change, or frame. An inbound octet
+buffer is this layer's to answer when it carries a peer attach or detach on this table's
+channel; a transport close and a tick are not, so those events leave the state unchanged
+and emit nothing. The function is total over the event alphabet because the engine's
+input type is. -/
+def step (session : SpecAMQP.Client.Session.Session) (link : Link)
+    (event : Event Request) :
+    Except Refusal (Link × List (Effect Notification)) := do
+  checkSession session link
+  match event with
+  | Event.request request =>
+      checkActive session
+      handle link request
+  | Event.octets data => receive link data
+  | Event.channelClosed | Event.tick _ => .ok (link, [])
+
+end Link
+
+end SpecAMQP.Client.Link
