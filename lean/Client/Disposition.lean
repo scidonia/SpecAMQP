@@ -305,9 +305,10 @@ private def checkActive (session : SpecAMQP.Client.Session.Session) : Except Ref
 
 /-- Consume one engine event on behalf of the supplied session.
 
-The session must be the one the engine was constructed on. A request is then answered
-while that session may send; before the begin and after the end it is the typed refusal,
-with no frame. A peer's octets, a transport close, and a tick are not this layer's input,
+Callers must use the engine's session. This step checks that the supplied session's
+channel matches the engine's and, for request events, that the session is active.
+It does not check session identity. An inactive request gets a typed refusal without
+a frame. A peer's octets, a transport close, and a tick are not this layer's input,
 so they leave the state unchanged and emit nothing. -/
 def step (session : SpecAMQP.Client.Session.Session) (disposition : Disposition)
     (event : Event Request) :
