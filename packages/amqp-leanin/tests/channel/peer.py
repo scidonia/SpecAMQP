@@ -450,3 +450,106 @@ def main(argv):
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv))
+def recv_peek_waited(conn, count):
+    """Wait for `count` bytes without consuming them from the socket.
+
+    `MSG_PEEK` leaves the prefix in the receive queue, so a short peek must
+    never be extended by appending a later peek: that repeats the same leading
+    bytes and can reach `count` without the full record having arrived. Only a
+    single peek that already returns `count` bytes satisfies the wait.
+    """
+    while True:
+        chunk = conn.recv(count, socket.MSG_PEEK | socket.MSG_WAITALL)
+        if not chunk:
+            return None
+        if len(chunk) >= count:
+            return chunk[:count]
+
+
+def tls_hello_gate(cert_file, key_file):
+    """Report the ClientHello, withhold the server flight, then handshake.
+
+    The caller's TLS stack sends its ClientHello and waits. This peer peeks the
+    complete first handshake record without consuming it, reports
+    `CLIENT_HELLO`, and sends no server byte until `RELEASE` arrives on
+    standard input. It then wraps the same socket for the server side of the
+    handshake and reports how the caller's connection terminates.
+    """
+    srv, port = listen_v4()
+    note(f"READY {port}")
+    srv.settimeout(ACCEPT_TIMEOUT)
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        note("CONNECTION none")
+        srv.close()
+        return
+    note("CONNECTION accepted")
+    conn.settimeout(SOCKET_TIMEOUT)
+    try:
+        header = recv_peek_waited(conn, 5)
+    except OSError as exc:
+        note(f"CLIENT_HELLO fail:{type(exc).__name__}")
+        conn.close()
+        srv.close()
+        return
+    if header is None or header[0] != 0x16:
+        note("CLIENT_HELLO absent")
+        conn.close()
+        srv.close()
+        return
+    record_len = int.from_bytes(header[3:5], "big")
+    try:
+        hello = recv_peek_waited(conn, 5 + record_len)
+    except OSError as exc:
+        note(f"CLIENT_HELLO fail:{type(exc).__name__}")
+        conn.close()
+        srv.close()
+        return
+    if hello is None:
+        note("CLIENT_HELLO absent")
+        conn.close()
+        srv.close()
+        return
+    note("CLIENT_HELLO")
+    line = sys.stdin.readline()
+    if line.strip() != "RELEASE":
+        note("RELEASE invalid")
+        conn.close()
+        srv.close()
+        return
+    try:
+        stream = server_context(cert_file, key_file).wrap_socket(
+            conn, server_side=True, suppress_ragged_eofs=False)
+    except Exception:
+        note("HANDSHAKE fail")
+        try:
+            conn.close()
+        except OSError:
+            pass
+        srv.close()
+        return
+    note("HANDSHAKE ok")
+    srv.close()
+    stream.settimeout(SOCKET_TIMEOUT)
+    extra = 0
+    try:
+        while True:
+            chunk = stream.recv(4096)
+            if chunk == b"":
+                note(f"CLOSE clean extra={extra}")
+                break
+            extra += len(chunk)
+    except ssl.SSLEOFError:
+        note(f"CLOSE abrupt extra={extra}")
+    except OSError as exc:
+        note(f"CLOSE error:{type(exc).__name__} extra={extra}")
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+    elif mode == "tls-hello-gate" and len(argv) == 4:
+        tls_hello_gate(argv[2], argv[3])

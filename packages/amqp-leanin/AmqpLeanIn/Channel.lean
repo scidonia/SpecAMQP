@@ -19,6 +19,16 @@ establishment failure as `.tls`; once connected, the channel's writes, reads,
 and close use the TLS stream, whose I/O failures are also reported as `.tls`.
 Failures are reported on the typed `AmqpLeanIn.Error` channel.
 
+A connection carries a caller budget and a caller stop through
+`ConnectOptions`. A budget bounds the whole connection — name resolution, TCP
+connect, and TLS establishment — and an expired budget reports `.net`
+`deadline`. A resolved stop means no Channel is handed out: a stop already
+resolved returns `.net` `cancelled` before any connection work, and one
+resolved during native TCP or TLS work lets that work finish — a late client or
+established stream is closed — and then reports `.net` `cancelled`. A native
+phase failure the stop observes keeps its own carrier, and a failed cleanup
+close is reported as `.net` `io` naming both failures.
+
 A read or a write may carry a caller budget and a caller stop through
 `OperationOptions`. A read's budget bounds the whole `readExact` call rather
 than each accumulated chunk: it is measured once when the read starts, and each
@@ -107,16 +117,25 @@ structure ConnectOptions where
   than replacing it. When they cannot be loaded, this file is the sole trust
   anchor: `none` then leaves no anchor, and the handshake fails. -/
   caFile : Option System.FilePath := none
-  /-- Relative budget for establishing the connection; `none` means no caller deadline.
+  /-- A whole-connection budget, or `none` for the library's per-phase bounds.
 
-  This option is currently ignored by `Channel.connect`: `LeanIn.Net.Tcp.connectHost`
-  and `LeanIn.Net.Tls.start` each use their own default bound of 10,000 ms rather
-  than this budget. -/
+  With `some budget`, the total time for name resolution, TCP connect, and TLS
+  establishment is measured from `connect` entry with the live monotonic clock,
+  and each phase runs with only the milliseconds still owed; an expired budget
+  reports `.net` `deadline`. With `none`, each LeanIn phase keeps its own
+  10,000 ms bound, and a TLS handshake that reaches that bound stays `.tls`
+  `timeout`. `ConnectOptions.clock` is not this clock. -/
   timeout : Option Std.Time.Millisecond.Offset := none
   /-- Resolving this task cancels the connection attempt.
 
-  This option is currently ignored by `Channel.connect`, which runs neither the
-  TCP connect nor the TLS handshake under a caller cancellation. -/
+  No Channel is handed out. A stop already resolved at entry returns `.net`
+  `cancelled` before any connection work. A stop resolved during native TCP or
+  TLS work does not cancel or race that work: `connect` observes it to its own
+  phase bound or the remaining budget, closes a late TCP client or established
+  TLS stream, and then reports `.net` `cancelled`. A native phase failure the
+  stop observes keeps its own carrier, and a failed cleanup close reports `.net`
+  `io` naming both the cancellation and the close failure; a TLS establishment
+  failure keeps `.tls` with its embedded cleanup message. -/
   stop : Option (LeanIn.Task.Task Unit) := none
   /-- Clock used for the channel's read and write deadline races; `none`
   selects the live clock.
@@ -336,32 +355,209 @@ private def interruptWrite {α : Type} (channel : Channel)
   awaitSend sent
   throw (terminalError primary interruption cleanup)
 
+/-- Which side ended the wait for one native connection phase. -/
+private inductive PhaseWake where
+  | done
+  | stopped
+
+/-- Run one native connection phase and, when a stop is supplied, run it as its
+own child task and wait for either that child or the stop.
+
+Without a stop the phase runs directly: there is nothing to race. With a stop,
+the native child is never cancelled or raced: `select` leaves its loser
+untouched, both wait arms are auxiliary spawned waits that a winner retires, and
+the child itself is always awaited afterwards, so a stop that wins is observed
+only once the native operation has reached its own phase bound or the remaining
+caller budget. The result says whether the stop won and carries the child's own
+outcome. -/
+private def awaitConnectPhase {ε α : Type}
+    (work : LeanIn.Task.Async (Except ε α)) (stop : Option (LeanIn.Task.Task Unit)) :
+    LeanIn.Task.EAsync AmqpLeanIn.Error (Bool × Except ε α) := do
+  match stop with
+  | none => do
+      let result ← LeanIn.Task.EAsync.ofAsync work
+      return (false, result)
+  | some stop => do
+      let native ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn work)
+      let nativeWake ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (do
+        let _ ← LeanIn.Task.Async.await native
+        return PhaseWake.done))
+      let stopWake ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (do
+        let _ ← LeanIn.Task.Async.await stop
+        return PhaseWake.stopped))
+      let (winner, _) ←
+        LeanIn.Task.EAsync.ofAsync (LeanIn.Task.select nativeWake [stopWake])
+      -- Both wait arms are auxiliary: retiring them never touches the native
+      -- child, which is awaited below and never cancelled.
+      let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+      liftIO (LeanIn.Task.Task.cancel nativeWake push .done)
+      liftIO (LeanIn.Task.Task.cancel stopWake push .stopped)
+      let result ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await native)
+      return (winner != 0, result)
+
+/-- The milliseconds still owed on the caller's whole-connection budget, or
+`none` when the caller supplied none. -/
+private def connectRemaining (clock : LeanIn.Runtime.Clock) (started? : Option Nat)
+    (budget? : Option Std.Time.Millisecond.Offset) :
+    LeanIn.Task.EAsync AmqpLeanIn.Error (Option Std.Time.Millisecond.Offset) := do
+  match budget?, started? with
+  | some budget, some started => do
+      let now ← liftIO clock.now
+      pure (some (remainingOffset now started budget))
+  | _, _ => pure none
+
+/-- Whether a remaining budget has run out; no caller budget never expires. -/
+private def budgetExpired (budget? : Option Std.Time.Millisecond.Offset) : Bool :=
+  match budget? with
+  | some left => decide (left.toInt ≤ 0)
+  | none => false
+
+/-- Close a TCP client that a stop or an expired budget left behind, keeping the
+close's own failure as text so it can be named beside the connection trigger. -/
+private def closeLateClient (client : LeanIn.Net.Tcp.Client) :
+    LeanIn.Task.EAsync AmqpLeanIn.Error (Option String) := do
+  match ← capture (LeanIn.Net.Tcp.close client) with
+  | .ok () => pure none
+  | .error error => pure (some (toString error))
+
+/-- The result of a connection stopped or expired after its TCP client was
+established: the trigger, or the `.net` `io` failure naming both the trigger and
+the explicit close that failed. -/
+private def lateClientError (cleanup : Option String) (primary : String)
+    (trigger : LeanIn.Net.Error) : AmqpLeanIn.Error :=
+  match cleanup with
+  | none => .net trigger
+  | some message =>
+      .net (.io s!"{primary}; closing the TCP client also failed: {message}")
+
+/-- Close a TLS stream established after a stop or an expired budget, keeping
+the stream's own failure for the trigger/cleanup aggregate. -/
+private def closeLateStream (stream : LeanIn.Net.Tls.Stream) :
+    LeanIn.Task.EAsync AmqpLeanIn.Error (Option LeanIn.Net.Error) := do
+  match ← capture (LeanIn.Net.Tls.close stream) with
+  | .ok () => pure none
+  | .error error => pure (some error)
+
+/-- The public result of a TLS establishment outcome. `.timeout` is the caller's
+whole-connection budget only when one was supplied; without one it is the
+library handshake's own `.tls` `timeout`. Every other TLS failure keeps the
+`.tls` carrier and its embedded cleanup message. -/
+private def tlsConnectError (budget? : Option Std.Time.Millisecond.Offset) :
+    LeanIn.Net.Tls.Error → AmqpLeanIn.Error
+  | .timeout =>
+      match budget? with
+      | some _ => .net .deadline
+      | none => .tls .timeout
+  | error => .tls error
+
 /-- Connect to `host` on `port` and verify the peer's certificate against the
 trust anchors described by `ConnectOptions.caFile`. The requested `host` is the
 identity the certificate must name, so an IP literal is verified as an address
 and a host name as a host name (and sent as SNI).
 
-The TCP connect and the TLS handshake each run under their own default bound of
-10,000 ms; `options.timeout` does not shorten or extend either, and
-`options.stop` does not cancel the attempt. `options.clock`, when supplied, is
-carried into the returned channel and used for its read and write deadline
-races. -/
+`options.timeout` is one live-monotonic budget for the whole connection: name
+resolution, TCP connect, and TLS establishment each run with only the
+milliseconds still owed, and an expired budget reports `.net` `deadline`.
+Without a caller budget, each LeanIn phase keeps its own 10,000 ms bound.
+
+`options.stop` means no Channel is handed out. A stop already resolved at entry
+returns `.net` `cancelled` before connection work. A stop resolved during
+native TCP or TLS work does not cancel or race that work: `connect` observes it
+to its own phase bound or the remaining budget, closes a late TCP client or
+established TLS stream, and then reports `.net` `cancelled`. A native phase
+failure the stop observes keeps its own carrier, and a failed cleanup close
+reports `.net` `io` naming both the cancellation and the close failure; a TLS
+establishment failure keeps `.tls` with its embedded cleanup message.
+`options.clock`, when supplied, is carried into the returned channel and used
+for its read and write deadline races; it is not the connection clock.
+-/
 def connect (host : String) (port : UInt16)
     (options : ConnectOptions := {}) : LeanIn.Task.EAsync AmqpLeanIn.Error Channel := do
-  let client ← mapNetError (LeanIn.Net.Tcp.connectHost host port)
-  match ← capture (LeanIn.Net.Tls.start client host { caFile := options.caFile }) with
-  | .ok stream => do
-      let hooks ← liftIO LeanIn.Runtime.Hooks.new
-      let lifecycle : Std.Mutex Lifecycle ← liftIO (Std.Mutex.new .open)
-      return ⟨stream, options.clock, hooks, lifecycle⟩
-  | .error error =>
-      -- `Tls.start` takes ownership of `client`: every failure path it reports
-      -- closes the socket itself, appending a cleanup failure to the returned
-      -- establishment failure rather than discarding it. The client here comes
-      -- straight from `connectHost` and has no aliases and no prior I/O, so it
-      -- is fresh and its handoff claim cannot be refused. Nothing is left for
-      -- the caller to close, and the establishment failure is reported as-is.
-      throw (.tls error)
+  -- One live-monotonic budget for the whole connection; `options.clock` is
+  -- reserved for the returned channel's read and write races.
+  let hooks ← liftIO LeanIn.Runtime.Hooks.new
+  let clock := LeanIn.Runtime.Clock.live hooks
+  let started? ←
+    match options.timeout with
+    | some _ => do
+        let now ← liftIO clock.now
+        pure (some now)
+    | none => pure none
+  match options.stop with
+  | some stop =>
+      if ← liftIO (stopResolved stop) then throw (.net .cancelled) else pure ()
+  | none => pure ()
+  -- An already-expired budget starts no connection work at all.
+  let tcpBudget? ← connectRemaining clock started? options.timeout
+  match tcpBudget? with
+  | some left =>
+      if left.toInt ≤ 0 then throw (.net .deadline) else pure ()
+  | none => pure ()
+  let tcpWork :=
+    match tcpBudget? with
+    | some left => LeanIn.Net.Tcp.connectHost host port left
+    | none => LeanIn.Net.Tcp.connectHost host port
+  let (tcpStopped, tcpResult) ← awaitConnectPhase (mapNetError tcpWork) options.stop
+  let client ←
+    match tcpResult with
+    | .ok client => pure client
+    | .error error => throw error
+  if tcpStopped then do
+    let cleanup ← closeLateClient client
+    throw (lateClientError cleanup "the connection was cancelled" .cancelled)
+  else do
+    -- A stop resolved after the TCP phase but before the TLS work leaves a
+    -- connected client to close instead of starting an unwanted handshake.
+    let stopped ←
+      match options.stop with
+      | some stop => liftIO (stopResolved stop)
+      | none => pure false
+    if stopped then do
+      let cleanup ← closeLateClient client
+      throw (lateClientError cleanup "the connection was cancelled" .cancelled)
+    else do
+      let tlsBudget? ← connectRemaining clock started? options.timeout
+      if budgetExpired tlsBudget? then do
+        let cleanup ← closeLateClient client
+        throw (lateClientError cleanup "the connection deadline expired" .deadline)
+      else do
+        let config : LeanIn.Net.Tls.Config := { caFile := options.caFile }
+        let tlsWork :=
+          match tlsBudget? with
+          | some left => LeanIn.Net.Tls.start client host config left
+          | none => LeanIn.Net.Tls.start client host config
+        let (tlsStopped, tlsResult) ← awaitConnectPhase tlsWork options.stop
+        match tlsResult with
+        | .error error =>
+            -- `Tls.start` takes ownership of `client` on every outcome: each
+            -- failure path closes the socket and appends that cleanup failure
+            -- to the establishment error, so there is nothing left to close
+            -- here and the failure is reported without parsing its text.
+            throw (tlsConnectError options.timeout error)
+        | .ok stream =>
+            if tlsStopped then do
+              let cleanup ← closeLateStream stream
+              throw (terminalError "the connection was cancelled" .cancelled cleanup)
+            else do
+              -- A handshake may report success in the instant its budget ends;
+              -- such a stream is closed instead of being handed out.
+              let left? ← connectRemaining clock started? options.timeout
+              if budgetExpired left? then do
+                let cleanup ← closeLateStream stream
+                throw (terminalError "the connection deadline expired" .deadline cleanup)
+              else do
+                -- A stop resolved after the phase wait but before the hand-off
+                -- still wins: close the stream instead of returning a Channel.
+                let stopped ←
+                  match options.stop with
+                  | some stop => liftIO (stopResolved stop)
+                  | none => pure false
+                if stopped then do
+                  let cleanup ← closeLateStream stream
+                  throw (terminalError "the connection was cancelled" .cancelled cleanup)
+                else do
+                  let lifecycle : Std.Mutex Lifecycle ← liftIO (Std.Mutex.new .open)
+                  return ⟨stream, options.clock, hooks, lifecycle⟩
 
 /-- What ended a write's wait for its send: the send itself or the caller's stop
 handle. The caller's deadline is not a `WriteWake`: `Runtime.withTimeout`

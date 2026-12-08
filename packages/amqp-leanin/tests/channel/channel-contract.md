@@ -341,3 +341,48 @@ assertion.
 Channel is returned unexpectedly, the caller closes it before evaluating the
 assertion.
 
+
+### F33
+
+**A stop resolved during an in-flight TLS handshake cancels the attempt and
+closes the late stream.**
+
+**Actor:** a compiled caller of `AmqpLeanIn.Channel`.
+
+**Given:** `peer.py tls-hello-gate` is ready on `127.0.0.1`, presenting
+`fixtures/trusted-leaf.pem` and `fixtures/trusted-leaf-key.pem` signed by
+`fixtures/trusted-ca.pem`, and the caller trusts that CA file. The peer accepts
+the TCP connection and reports `CLIENT_HELLO` once it has observed the client's
+complete TLS ClientHello record; it sends no server handshake bytes until it
+receives `RELEASE` on its standard input. The caller holds an unresolved
+`Task.Task Unit` and supplies it through
+`connect("127.0.0.1", port, { caFile := some "fixtures/trusted-ca.pem",
+stop := some task })`; no caller timeout is supplied.
+
+**When:** the caller starts the public `connect` as its own task and waits for
+the peer's `CLIENT_HELLO`. Only then does it resolve that same stop handle,
+record whether the public connect task's `Join` cell has already resolved, and
+send `RELEASE` regardless; the peer completes the TLS handshake on that same
+connection. The caller awaits the public connect result and the peer's terminal
+report.
+
+**Then:** the public result is exactly `.error (.net .cancelled)`, checked
+structurally without inspecting any diagnostic, and the peer reports
+`CLOSE clean extra=0` only after its TLS `recv()` returns `b''`. Successful
+late TLS establishment must be closed before `connect` returns cancellation. If
+`connect` returns a Channel instead of a typed error, the caller uses public
+`Channel.close` before evaluating the typed result, so no stream is left open;
+the typed-result mismatch remains the scenario's own assertion failure. A
+different typed result, including a Channel, fails the assertion. A connect
+task that resolves before `RELEASE`, or a handshake aborted after the stop,
+also fails the assertion: the peer is released and its terminal report is
+collected regardless, so that failure is observed rather than mistaken for
+setup. A peer report of abrupt EOF or a socket error fails the assertion; a
+missing peer terminal report with an otherwise matching result is a setup
+failure because the peer outcome could not be observed. A missing peer
+readiness or `CLIENT_HELLO` before the stop is a setup failure that never
+reached the assertion, and a rejected `RELEASE` is a setup failure because the
+release never reached the peer. The scenario does not force the cleanup-failure
+branch, does not supply a simultaneous deadline, and makes no elapsed-time
+assertion; the peer's socket timeout only bounds teardown.
+

@@ -715,3 +715,108 @@ def main : IO UInt32 := do
       catch err =>
         IO.eprintln s!"driver|setup-failed|{err}"
         return 2
+/-- F33: read a peer line without blocking the carrier. The spawned public
+`connect` task keeps the carrier while the caller waits for the handshake
+gate, so the blocking read runs on a stock thread and its completion resumes
+the computation through the leaf seam. -/
+private def f33AwaitPeerLine (hooks : Runtime.Hooks) (out : IO.FS.Handle)
+    (tag : String) (fuel : Nat) (seen : Array String) :
+    Task.Async (Option String × Array String) := do
+  let t ← IO.asTask (awaitLine out tag fuel seen) _root_.Task.Priority.dedicated
+  Runtime.awaitTask hooks t
+
+/-- F33: resolve the caller's stop handle after the peer has observed the
+ClientHello. -/
+private def f33ResolveStop (stop : Task.Task Unit) : Task.Async Unit := do
+  let push ← Task.Async.push
+  Task.Join.resolve stop.cell push ()
+
+/-- F33: a stop resolved while the TLS handshake is still in flight cancels
+the connection attempt. The peer withholds its handshake flight, so the
+public `connect` task must stay pending until `RELEASE`; the caller records
+whether it did, releases the handshake regardless, and asserts the typed
+cancellation and the peer's clean TLS EOF on the same connection. A public
+result before `RELEASE` or a handshake aborted after the stop fails the
+assertion, and the release/teardown path still runs so that failure is
+observed rather than mistaken for setup. An unexpected Channel is closed
+through the public boundary before the typed result is asserted. -/
+private def f33Program (hooks : Runtime.Hooks)
+    (peerIn peerOut : IO.FS.Handle) (port : UInt16) : Task.Async UInt32 := do
+  let cell ← Task.Join.new (α := Unit)
+  let token ← Task.Cancel.new
+  let stop : Task.Task Unit := ⟨cell, token⟩
+  let connectHandle ← Task.Async.spawn
+    (capture (AmqpLeanIn.Channel.connect "127.0.0.1" port
+      { caFile := some "fixtures/trusted-ca.pem", stop := some stop }))
+  let (hello?, seen1) ← f33AwaitPeerLine hooks peerOut "CLIENT_HELLO" 10 #[]
+  match hello? with
+  | none =>
+      sayA s!"F33|setup-failed|peer-did-not-observe-client-hello|seen={showSeen seen1}"
+      pure 2
+  | some helloLine =>
+      if helloLine != "CLIENT_HELLO" then do
+        sayA s!"F33|setup-failed|peer-client-hello-report-invalid|line={helloLine}|seen={showSeen seen1}"
+        pure 2
+      else do
+        f33ResolveStop stop
+        let early? ← Task.Async.ofIO connectHandle.cell.value?
+        -- Release the withheld flight even when the task has already
+        -- resolved, so the peer reaches its terminal report.
+        Task.Async.ofIO do
+          peerIn.putStrLn "RELEASE"
+          peerIn.flush
+        let result ← Task.Async.await connectHandle
+        let _ ← match result with
+          | .ok channel => closeQuietly channel
+          | .error _ => pure ()
+        let (closeLine?, seen2) ← f33AwaitPeerLine hooks peerOut "CLOSE " 10 seen1
+        let resultText : String := match result with
+          | .error err => s!"error({errorWord err})"
+          | .ok _ => "ok(channel)"
+        let typedOk : Bool := match result with
+          | .error err => isCancelled err
+          | .ok _ => false
+        let early := early?.isSome
+        let peerAborted := seen2.contains "HANDSHAKE fail"
+        let closeBad := match closeLine? with
+          | some closeLine => closeLine != "CLOSE clean extra=0"
+          | none => false
+        if seen2.contains "RELEASE invalid" then do
+          sayA s!"F33|setup-failed|peer-rejected-release|result={resultText}|seen={showSeen seen2}"
+          pure 2
+        else if early || !typedOk || peerAborted || closeBad then do
+          let pendingText := if early then "resolved-before-release" else "pending"
+          sayA s!"F33|assertion-failed|result=expected=error(net.cancelled)|observed={resultText}|pending=expected-pending|observed={pendingText}|peer={closeLine?.getD "<missing>"}|seen={showSeen seen2}"
+          pure 1
+        else
+          match closeLine? with
+          | none =>
+              sayA s!"F33|setup-failed|peer-did-not-report-terminal-close|result={resultText}|seen={showSeen seen2}"
+              pure 2
+          | some closeLine =>
+              sayA s!"F33|ok|result=error(net.cancelled)|peer={closeLine}"
+              pure 0
+
+private def runConnectStop (e : Exe) : IO UInt32 := do
+  let child ← spawnPeer #["peer.py", "tls-hello-gate",
+    "fixtures/trusted-leaf.pem", "fixtures/trusted-leaf-key.pem"]
+  let ready ← child.stdout.getLine
+  match parseReady ready with
+  | none =>
+      IO.println s!"F33|setup-failed|peer-not-ready|line={ready}"
+      child.kill
+      let _ ← child.wait
+      return 2
+  | some port =>
+      let hooks ← Runtime.Hooks.new
+      -- A listener bound before `Runtime.run` keeps that entry on the
+      -- default-context `blockOnIo` driver, the shape the pending TLS
+      -- handshake needs while the caller waits for the peer's gate.
+      let _listener ← Runtime.Listener.bind (Runtime.loopback 0)
+      let rc ← Runtime.run e (f33Program hooks child.stdin child.stdout port)
+      Runtime.Io.stop
+      child.kill
+      let _ ← child.wait
+      return rc
+
+    | "F33" => runConnectStop e
