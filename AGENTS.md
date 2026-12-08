@@ -123,6 +123,9 @@ double-quoted message can undergo shell substitution.
   `opaque`, `unsafe`, `extern`, and `implemented_by`; the only permitted `extern`
   boundary is the six declarations in `lean/Impl/Transport.lean`, counted and not
   flagged. Read the script rather than this prose.
+- **Allowed axioms**: an accepted theorem may depend only on the standard Lean
+  axioms `propext`, `Classical.choice`, and `Quot.sound`; any other axiom is a
+  finding, and the per-theorem inventory prints its set.
 - **Experiments belong outside the library trees.** A scratch module dropped into
   `lean/Proofs/` or any other library directory sits inside that library's glob: it is
   compiled by `lake build`, scanned by the trust gate, and, if committed, shipped as
