@@ -1,4 +1,5 @@
 import Client.Connection
+import Client.Sasl
 import Client.State
 import Spec.Connection
 import Spec.Frame
@@ -63,8 +64,23 @@ refusal that carries octets to write: `Except.error` has no effect list, so the 
 output octets, and a request the layer refuses writes none. The refusal's prose is
 incidental and is not asserted.
 
-With no selector, `main` runs every check pinned here. A selector (`C1`, `C2` or `C5`)
-runs only the check of that name.
+The fourth check pins the SASL layer's own protocol header:
+
+    C6 Then: a repeated SASL protocol header from HDR_SENT is refused without writes
+
+Its given starts from `Sasl.Engine.initial` with the peer at `Endpoint.initialFor .sasl`:
+the first public `sendHeader` must yield exactly one octets effect and leave the client in
+`HDR_SENT`, and the peer must accept exactly those octets and reach `HDR_RCVD`. The check
+then asks the same public engine for `sendHeader` once more, and holds only when the answer
+is a refusal whose condition is the artifact's `amqp:illegal-state`, whose reason class is
+`illegalState`, and whose `wrote` list is empty: `HDR_SENT`'s send column is `OPEN`, so a
+second header is not a send the table admits, and a request the layer refuses writes no
+octets. Any success fails it, and so does a refusal that carries octets to write. The
+profile the engine takes is complete but selects no authentication, because the header
+path does not consult it.
+
+With no selector, `main` runs every check pinned here. A selector (`C1`, `C2`, `C5` or
+`C6`) runs only the check of that name.
 -/
 
 namespace SpecAMQP.Client.Test.Connection
@@ -415,9 +431,107 @@ def c5Findings : Except String (List Finding) :=
     (SpecAMQP.Client.Connection.step SpecAMQP.Client.Connection.Engine.initial
       (.request (.open c5ContainerId)))]
 
+/-- The name of the repeated-header check. -/
+def c6Then : String :=
+  "C6 Then: a repeated SASL protocol header from HDR_SENT is refused without writes"
+
+/-- A complete profile for the repeated-header check.
+
+`Sasl.step` requires a profile and its instance even for the header, but the header
+branch selects no mechanism and reads no profile field. A complete instance that selects
+no authentication keeps the check about the header alone, without a selection policy the
+scenario would otherwise pin. -/
+structure C6Profile where
+  label : String
+
+/-- The profile value the repeated-header check hands the SASL engine. -/
+def c6Profile : C6Profile := { label := "c6" }
+
+instance : SpecAMQP.Client.BrokerProfile.BrokerProfile C6Profile where
+  name profile := profile.label
+  renderAddress _ address _ := Except.ok (String.intercalate "/" address.segments)
+  selectAuthentication _ _ := SpecAMQP.Client.BrokerProfile.Authentication.none
+  annotate _ annotations := annotations
+  mapOutcome _ outcome := outcome
+  capabilities _ := SpecAMQP.Client.BrokerProfile.Capabilities.empty
+
+/-- Write the SASL protocol header through the public request and let the local peer
+receive exactly the octets the send emitted.
+
+A refusal, an effect list that is not one octets effect, a client state other than
+`HDR_SENT`, or a peer that refuses the header or lands anywhere other than `HDR_RCVD`
+leaves the exchange outside the state the repeated-header check starts from, so it is
+reported as setup rather than as the check about the repeated header. -/
+def c6Setup : Except String SpecAMQP.Client.Sasl.Engine := do
+  let client := SpecAMQP.Client.Sasl.Engine.initial
+  let peer := Endpoint.initialFor .sasl
+  match SpecAMQP.Client.Sasl.step c6Profile client (.request .sendHeader) with
+  | .error refusal =>
+    .error s!"C6 setup: the sendHeader request was refused with {refusal.condition}: \
+      {refusal.detail}"
+  | .ok (client, effects) =>
+    match octetsEffect effects with
+    | none =>
+      .error s!"C6 setup: the sendHeader request produced {effects.length} effect(s), and \
+        the SASL header is one octets effect"
+    | some header =>
+      if client.endpoint.state != .hdrSent then
+        .error s!"C6 setup: the client is in {client.endpoint.state.name} after its SASL \
+          protocol header, not HDR_SENT"
+      else
+        match SpecAMQP.Spec.Connection.step peer false (.arriving header) with
+        | .error refusal =>
+          .error s!"C6 setup: the peer refused the SASL protocol header with \
+            {refusal.condition}: {refusal.detail}"
+        | .ok accepted =>
+          if accepted.endpoint.state != .hdrRcvd then
+            .error s!"C6 setup: the peer is in {accepted.endpoint.state.name} after the \
+              SASL protocol header, not HDR_RCVD"
+          else .ok client
+
+/-- The repeated-header check: a second SASL protocol header from `HDR_SENT` is the
+layer's illegal-state refusal and writes no octets.
+
+`HDR_SENT`'s send column is `OPEN`, so a second header is refused at the moment rather
+than the octets. The check holds only when the refusal carries exactly the artifact's
+condition and class and writes nothing; any success fails it, including the no-op success
+that returns the engine unchanged, and a refusal with the expected condition and class but
+a non-empty `wrote` fails at the empty-writes condition. `Except.error` carries no effect
+list, so `wrote` is the only channel through which a refused request could still return
+output octets. The refusal's prose is incidental and is not asserted. -/
+def repeatedHeaderFinding
+    (result : Except Refusal
+      (SpecAMQP.Client.Sasl.Engine × List (Effect Empty))) : Finding :=
+  let label := c6Then
+  match result with
+  | .ok (_, effects) =>
+    { label, passed := false,
+      detail := s!"the repeated sendHeader succeeded with {effects.length} effect(s), and \
+        HDR_SENT's send column does not admit a second protocol header" }
+  | .error refusal =>
+    if refusal.condition != "amqp:illegal-state" then
+      { label, passed := false,
+        detail := s!"the repeated sendHeader was refused with the condition \
+          {refusal.condition}, not amqp:illegal-state" }
+    else if refusal.reasonClass != "illegalState" then
+      { label, passed := false,
+        detail := s!"the repeated sendHeader refusal's reason class is \
+          {refusal.reasonClass}, not illegalState" }
+    else if !refusal.wrote.isEmpty then
+      { label, passed := false,
+        detail := s!"the repeated sendHeader refusal carries {refusal.wrote.length} \
+          written octet buffer(s), and a refusal the table raises writes no octets" }
+    else { label, passed := true, detail := "" }
+
+/-- The repeated-header check, with the first exchange performed first. -/
+def c6Findings : Except String (List Finding) := do
+  let client ← c6Setup
+  return [repeatedHeaderFinding
+    (SpecAMQP.Client.Sasl.step c6Profile client (.request .sendHeader))]
+
 /-- Every check pinned in this module, by selector. -/
 def pinned : List (String × Except String (List Finding)) :=
-  [("C1", c1Findings), ("C2", c2Findings), ("C5", c5Findings)]
+  [("C1", c1Findings), ("C2", c2Findings), ("C5", c5Findings), ("C6", c6Findings)]
 
 /-- The checks one invocation runs: every pinned check when no selector is given, and the
 one named check otherwise. -/
