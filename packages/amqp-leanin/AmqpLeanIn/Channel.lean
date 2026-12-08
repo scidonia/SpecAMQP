@@ -2,6 +2,7 @@ import AmqpLeanIn.Error
 import LeanIn.Net.Tcp
 import LeanIn.Net.Tls
 import LeanIn.Runtime.Clock
+import LeanIn.Runtime.Time
 
 /-!
 # A connected host-and-port channel
@@ -18,22 +19,34 @@ establishment failure as `.tls`; once connected, the channel's writes, reads,
 and close use the TLS stream, whose I/O failures are also reported as `.tls`.
 Failures are reported on the typed `AmqpLeanIn.Error` channel.
 
-A read may carry a caller budget and a caller stop through `OperationOptions`.
-The budget bounds the whole `readExact` call rather than each accumulated chunk:
-it is measured once when the read starts, and each chunk waits only for the
-milliseconds still owed. A budget or stop that interrupts a read is terminal
-for the channel: the TLS stream is closed and the interruption is reported as
-`.net` `deadline` or `cancelled`, while every later read or write on the same
-handle reports `.net` `closed`.
+A read or a write may carry a caller budget and a caller stop through
+`OperationOptions`. A read's budget bounds the whole `readExact` call rather
+than each accumulated chunk: it is measured once when the read starts, and each
+chunk waits only for the milliseconds still owed. A write's budget is one whole
+budget for the caller's wait for its send, enforced by `Runtime.withTimeout`
+over a wait-only race with a separately spawned send task, and a stop interrupts
+that same wait. The write's TLS send runs as the channel's own child task: the
+budget and stop never cancel that child, and after either fires the channel is
+torn down — beginning with its `open` → `closing` transition, before any other
+cleanup — and the child is still awaited, so an interrupted send is never
+orphaned and may already have put bytes on the wire. A budget or stop that
+interrupts a read or write takes the channel out of service, and the triggering
+operation — a read or a write — reports the interruption as `.net` `deadline`
+or `cancelled` when the channel's close succeeds, or, when the close itself
+fails, as `.net` `io` naming both the trigger and the close failure. Closing is
+bounded as the package README describes: a stream that cannot become quiet
+within the bound reports an I/O close error and may be retained rather than
+reclaimed, so the channel does not promise resource reclamation on that path.
+Every later read or write on the same handle reports `.net` `closed`.
 
 The channel is closed at most once. The first operation to take the channel out
 of service starts the channel's own teardown task, and the close's shared
 completion is installed before that task can run; an explicit `close` or a read
-interruption that arrives while it runs waits for the completion and shares its
-outcome: a successful close keeps the interruption that triggered it as the
-read's result, and a failed close is retained, so a later `close` reports that
-failure instead of a success the teardown never reached. A caller cancelled
-while it waits abandons only its own wait, never the teardown.
+or write interruption that arrives while it runs waits for the completion and
+shares its outcome: a successful close keeps the interruption that triggered it
+as that operation's result, and a failed close is retained, so a later `close`
+reports that failure instead of a success the teardown never reached. A caller
+cancelled while it waits abandons only its own wait, never the teardown.
 -/
 
 namespace AmqpLeanIn.Channel
@@ -53,8 +66,8 @@ structure Channel where
   private mk ::
   /-- The verified TLS stream, which owns the TCP client and the session. -/
   private stream : LeanIn.Net.Tls.Stream
-  /-- The clock supplied at connect, used for read deadline races; `none`
-  selects the live clock. -/
+  /-- The clock supplied at connect, used for read and write deadline races;
+  `none` selects the live clock. -/
   private raceClock : Option LeanIn.Runtime.Clock
   /-- The runtime registrations the read races use. -/
   private hooks : LeanIn.Runtime.Hooks
@@ -68,14 +81,21 @@ structure OperationOptions where
 
   `Channel.readExact` measures this budget once, when the read starts, and each
   accumulated chunk waits only for the milliseconds still owed, so a peer that
-  delivers one chunk in many pieces cannot extend the read past it. This
-  option is currently ignored by `Channel.write` and `Channel.close`. -/
+  delivers one chunk in many pieces cannot extend the read past it.
+  `Channel.write` measures it once, when the write starts, as one budget for the
+  caller's wait for the write's send; the deadline is armed with
+  `Runtime.withTimeout` over a wait-only wrapper of that send, so it does not
+  bound or cancel the send itself. This option is currently ignored by
+  `Channel.close`. -/
   timeout : Option Std.Time.Millisecond.Offset := none
   /-- Resolving this task cancels the operation.
 
-  For `Channel.readExact` a stop is terminal: the TLS stream is closed and the
-  read reports `.net` `cancelled`. This option is currently ignored by
-  `Channel.write` and `Channel.close`. -/
+  For `Channel.readExact` a stop is terminal: the channel is taken out of
+  service and the read reports `.net` `cancelled` when the close succeeds,
+  `.net` `io` naming the close's failure when it does not. For `Channel.write`
+  it interrupts only the caller's wait for the send: the send child is not
+  cancelled, and the write reports that interruption, or that close failure,
+  by the same rule. This option is currently ignored by `Channel.close`. -/
   stop : Option (LeanIn.Task.Task Unit) := none
 
 /-- Options for `connect`. -/
@@ -98,8 +118,8 @@ structure ConnectOptions where
   This option is currently ignored by `Channel.connect`, which runs neither the
   TCP connect nor the TLS handshake under a caller cancellation. -/
   stop : Option (LeanIn.Task.Task Unit) := none
-  /-- Clock used for the channel's read deadline races; `none` selects the live
-  clock.
+  /-- Clock used for the channel's read and write deadline races; `none`
+  selects the live clock.
 
   The clock is carried into the `Channel` that `connect` returns and is not
   used while connecting. -/
@@ -217,6 +237,26 @@ private def teardownWorker (channel : Channel)
   liftIO (LeanIn.Task.Join.resolve result push failure)
   return failure
 
+/-- Make the channel's `open` → `closing` transition and, when this caller owns
+the close, spawn the channel's single teardown task before returning, so the
+close is under way before the caller does any other cleanup. -/
+private def beginRunTeardown (channel : Channel) :
+    LeanIn.Task.EAsync AmqpLeanIn.Error CloseClaim := do
+  match ← liftIO (beginTeardown channel) with
+  | .finished failure => return .finished failure
+  | .waiting result => return .waiting result
+  | .owner result => do
+      let _ ← LeanIn.Task.MonadAsync.spawn (teardownWorker channel result)
+      return .owner result
+
+/-- Await the completion of a close that `beginRunTeardown` began, or reuse a
+finished close's retained outcome. -/
+private def awaitClaim (claim : CloseClaim) :
+    LeanIn.Task.EAsync AmqpLeanIn.Error (Option LeanIn.Net.Error) :=
+  match claim with
+  | .finished failure => pure failure
+  | .waiting result | .owner result => awaitResult result
+
 /-- Report the close's outcome to a caller: a finished close is reused, an
 in-flight one is awaited, and a channel still `open` gets the channel's single
 teardown task. The shared completion is installed by the claim's atomic
@@ -224,12 +264,7 @@ transition, which precedes the worker, so cancelling a caller can abandon only
 that caller's wait and never the close itself. -/
 private def runTeardown (channel : Channel) :
     LeanIn.Task.EAsync AmqpLeanIn.Error (Option LeanIn.Net.Error) := do
-  match ← liftIO (beginTeardown channel) with
-  | .finished failure => return failure
-  | .waiting result => awaitResult result
-  | .owner result => do
-      let _ ← LeanIn.Task.MonadAsync.spawn (teardownWorker channel result)
-      awaitResult result
+  awaitClaim (← beginRunTeardown channel)
 
 /-- The milliseconds still owed to a read whose budget began at `startNs`,
 rounded up so a wait does not end before the deadline it stands for. An expired
@@ -255,18 +290,51 @@ private def netText : LeanIn.Net.Error → String
   | .closed => "closed"
   | .io message => s!"io: {message}"
 
+/-- The error that ends an interrupted operation. The trigger is always
+reported: a close that succeeds leaves the interruption as the result, and a
+close that fails reports both failures — the interruption it was cleaning up
+after and the close's own error — on the `.net` `io` carrier, so neither is
+discarded. The interruption is never replaced by `.net` `closed`. -/
+private def terminalError (primary : String) (interruption : LeanIn.Net.Error)
+    (cleanup : Option LeanIn.Net.Error) : AmqpLeanIn.Error :=
+  match cleanup with
+  | none => .net interruption
+  | some failure =>
+      .net (.io s!"{primary}; closing the TLS stream also failed: {netText failure}")
+
 /-- End a read that a caller budget or stop interrupted. The close runs once,
-whether this read starts it or waits for one already in progress. The trigger
-is always reported: a close that succeeds leaves the interruption as the
-result, and a close that fails reports both failures — the interruption it was
-cleaning up after and the close's own error — on the `.net` `io` carrier, so
-neither is discarded. The interruption is never replaced by `.net` `closed`. -/
+whether this read starts it or waits for one already in progress. -/
 private def interrupt {α : Type} (channel : Channel) (primary : String)
     (interruption : LeanIn.Net.Error) : LeanIn.Task.EAsync AmqpLeanIn.Error α := do
-  match ← runTeardown channel with
-  | none => throw (.net interruption)
-  | some cleanup =>
-      throw (.net (.io s!"{primary}; closing the TLS stream also failed: {netText cleanup}"))
+  let cleanup ← runTeardown channel
+  throw (terminalError primary interruption cleanup)
+
+/-- Await the independent send child of a write. A write that a caller budget or
+stop interrupted still awaits it after the channel's teardown, so closing the
+stream can unblock the send and no child is orphaned. The child's own outcome is
+not reported: the caller's trigger is the write's result. -/
+private def awaitSend (sent : LeanIn.Task.Task (Except AmqpLeanIn.Error Unit)) :
+    LeanIn.Task.EAsync AmqpLeanIn.Error Unit := do
+  let _ ← LeanIn.Task.MonadAwait.await sent
+  return ()
+
+/-- End a write that a caller budget or stop interrupted. The channel's
+teardown begins first — the `open` → `closing` transition and, when this caller
+owns it, the teardown task — so the close is under way before anything else and
+can unblock the send. The losing wait arms are retired only after that
+transition, and the send child is always awaited so it is never orphaned. The
+trigger is the write's result unless the close itself failed, in which case both
+failures are reported. -/
+private def interruptWrite {α : Type} (channel : Channel)
+    (sent : LeanIn.Task.Task (Except AmqpLeanIn.Error Unit))
+    (retire : LeanIn.Task.EAsync AmqpLeanIn.Error Unit)
+    (primary : String) (interruption : LeanIn.Net.Error) :
+    LeanIn.Task.EAsync AmqpLeanIn.Error α := do
+  let claim ← beginRunTeardown channel
+  let _ ← retire
+  let cleanup ← awaitClaim claim
+  awaitSend sent
+  throw (terminalError primary interruption cleanup)
 
 /-- Connect to `host` on `port` and verify the peer's certificate against the
 trust anchors described by `ConnectOptions.caFile`. The requested `host` is the
@@ -276,7 +344,8 @@ and a host name as a host name (and sent as SNI).
 The TCP connect and the TLS handshake each run under their own default bound of
 10,000 ms; `options.timeout` does not shorten or extend either, and
 `options.stop` does not cancel the attempt. `options.clock`, when supplied, is
-carried into the returned channel and used for its read deadline races. -/
+carried into the returned channel and used for its read and write deadline
+races. -/
 def connect (host : String) (port : UInt16)
     (options : ConnectOptions := {}) : LeanIn.Task.EAsync AmqpLeanIn.Error Channel := do
   let client ← mapNetError (LeanIn.Net.Tcp.connectHost host port)
@@ -294,16 +363,134 @@ def connect (host : String) (port : UInt16)
       -- the caller to close, and the establishment failure is reported as-is.
       throw (.tls error)
 
+/-- What ended a write's wait for its send: the send itself or the caller's stop
+handle. The caller's deadline is not a `WriteWake`: `Runtime.withTimeout`
+reports it by returning `none` from the wait it wraps. -/
+private inductive WriteWake where
+  | sent (result : Except AmqpLeanIn.Error Unit)
+  | cancelled
+
+/-- Retire the auxiliary wait arms a write no longer needs: the wait-only send
+wrapper and the stop watcher. Neither is the send child, so cancelling them
+never cancels the send itself. Cancelling an arm sets its token, so a stop
+watcher's later resolution is skipped and a send wrapper's completion is
+ignored instead of resolving after the write has returned. The deadline timer
+needs no arm here: `Runtime.withTimeout` arms it with its own cancellation token
+and sets that token when either arm wins. -/
+private def retireWriteWaiters (hSent : LeanIn.Task.Task WriteWake)
+    (stopArm : Option (LeanIn.Task.Task WriteWake)) :
+    LeanIn.Task.EAsync AmqpLeanIn.Error Unit := do
+  let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+  liftIO (LeanIn.Task.Task.cancel hSent push .cancelled)
+  match stopArm with
+  | some handle => liftIO (LeanIn.Task.Task.cancel handle push .cancelled)
+  | none => pure ()
+
 /-- Write the complete `bytes` buffer.
 
 A channel that has been taken out of service — closing or closed — refuses the
-write with `.net` `closed`; `options.timeout` and `options.stop` do not bound a
-write. -/
+write with `.net` `closed`.
+
+The TLS send runs as the channel's own child task. `options.timeout` is one
+whole budget for the caller's wait for that send, measured once when the write
+starts and enforced by `Runtime.withTimeout` over a wait-only wrapper of the
+send child — never over the send itself — while `options.stop` interrupts that
+same wait; neither cancels the send child. When either fires, the channel's
+teardown begins at once, so the `.closing` transition happens before any other
+cleanup, the losing wait arms are retired, and the send child is still awaited,
+so it is never orphaned. The trigger is terminal for the channel: the write
+reports `.net` `deadline` or `.net` `cancelled` when the close succeeds, or
+`.net` `io` naming both the trigger and the close's failure when it does not,
+and every later read or write reports `.net` `closed`. An interrupted send may
+already have put bytes on the wire; the trigger is not a claim that nothing was
+sent and not a `close_notify`. -/
 def write (channel : Channel) (bytes : ByteArray)
     (options : OperationOptions := {}) : LeanIn.Task.EAsync AmqpLeanIn.Error Unit := do
   if ← liftIO (isTerminalIO channel) then
     throw (.net .closed)
-  mapStreamError (LeanIn.Net.Tls.sendAll channel.stream #[bytes])
+  else do
+    -- The caller's budget starts with the write, before the send child runs, so
+    -- it covers the whole wait rather than only the time after the timer arms.
+    let clockStart ←
+      match options.timeout with
+      | some _ =>
+          let clock := channel.raceClock.getD (LeanIn.Runtime.Clock.live channel.hooks)
+          let started ← liftIO clock.now
+          pure (some (clock, started))
+      | none => pure none
+    let sent ← LeanIn.Task.MonadAsync.spawn
+      (mapStreamError (LeanIn.Net.Tls.sendAll channel.stream #[bytes]))
+    let deadline? ←
+      match options.timeout, clockStart with
+      | some budget, some (clock, started) =>
+          pure (some (clock, remainingOffset (← liftIO clock.now) started budget))
+      | _, _ => pure none
+    match options.timeout, options.stop with
+    | none, none =>
+        -- Nothing bounds the caller's wait: only the send's own outcome can end
+        -- it, and it is still awaited on its own (never the caller's) token.
+        -- The send's handle carries its `Except` as the value, so the wait is
+        -- the join-aware await and the stream error is rethrown unchanged.
+        match ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await sent) with
+        | .ok () => pure ()
+        | .error error => throw error
+    | _, _ => do
+        let expired :=
+          match deadline? with
+          | some (_, left) => decide (left.toInt ≤ 0)
+          | none => false
+        if expired then
+          interruptWrite channel sent (pure ())
+            "the write deadline expired" .deadline
+        else do
+          -- The racing arm is a wait-only wrapper over the send's join cell,
+          -- never the send child itself: `Runtime.withTimeout` cancels the
+          -- computation it is given, so the send must not be that computation.
+          let hSent : LeanIn.Task.Task WriteWake ←
+            LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (do
+              let result ← LeanIn.Task.Async.await sent
+              return WriteWake.sent result))
+          let stopArm ←
+            match options.stop with
+            | some stop => do
+                let arm : LeanIn.Task.Async WriteWake := do
+                  let _ ← LeanIn.Task.Async.await stop
+                  return .cancelled
+                let handle ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn arm)
+                pure (some handle)
+            | none => pure none
+          -- The caller's wait is a selection over the send wrapper and the stop
+          -- watcher; the deadline, when there is one, is `Runtime.withTimeout`
+          -- over that selection, so it is armed on the clock as a timer that
+          -- cancels only the selection and never the send child. Both wait arms
+          -- are auxiliary, so a loser is cancelled after a winner.
+          let waitWake : LeanIn.Task.Async WriteWake :=
+            match stopArm with
+            | some stopHandle => do
+                let (_, wake) ← LeanIn.Task.select hSent [stopHandle]
+                return wake
+            | none => LeanIn.Task.Async.await hSent
+          let retire := retireWriteWaiters hSent stopArm
+          let wake ←
+            match deadline? with
+            | some (clock, left) => do
+                let outcome ← LeanIn.Task.EAsync.ofAsync
+                  (LeanIn.Runtime.withTimeout clock left waitWake)
+                match outcome with
+                | some wake => pure wake
+                | none =>
+                    interruptWrite channel sent retire
+                      "the write deadline expired" .deadline
+            | none => LeanIn.Task.EAsync.ofAsync waitWake
+          match wake with
+          | .sent result =>
+              let _ ← retire
+              match result with
+              | .ok () => pure ()
+              | .error error => throw error
+          | .cancelled =>
+              interruptWrite channel sent retire
+                "the write was cancelled" .cancelled
 
 /-- Accumulate successive stream reads into a buffer reserved for the requested
 byte count until `remaining` bytes have arrived. Each chunk waits only for the
@@ -368,8 +555,10 @@ reserved for `count` bytes.
 
 `options.timeout` is one budget for the whole call: each chunk waits only for
 the remaining part of it. `options.stop` cancels the call. Either ending is
-terminal — the channel is closed, the read reports `.net` `deadline` or `.net`
-`cancelled`, and every later read or write reports `.net` `closed`. -/
+terminal — the channel is taken out of service, the read reports `.net`
+`deadline` or `.net` `cancelled` when the close succeeds or `.net` `io` naming
+both the trigger and the close failure when it does not, and every later read
+or write reports `.net` `closed`. -/
 def readExact (channel : Channel) (count : Nat)
     (options : OperationOptions := {}) : LeanIn.Task.EAsync AmqpLeanIn.Error ByteArray := do
   if ← liftIO (isTerminalIO channel) then
