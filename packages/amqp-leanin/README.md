@@ -10,7 +10,7 @@ under `lean/Client/`; this package is the runtime boundary beneath it.
 | component | pin |
 |---|---|
 | Lean | `leanprover/lean4:v4.35.0` (`lean-toolchain`) |
-| LeanIn | `scidonia/leanin` `v0.9.1`, commit `b365502b68e58eeb3ca80ed039572a5102a390e1` |
+| LeanIn | `scidonia/leanin` `v0.9.2`, commit `10f532be87525381cd681fff1012ebaab7b8757b` |
 | sc_tls | `scidonia/sc-tls-lean` `v0.6.0`, commit `de0adf131e4ee262e2ec9777b2f5fe9084857970` |
 
 The root `flake.lock` records the upstream LeanIn and sc_tls revisions and their

@@ -88,17 +88,17 @@
     "leanin": {
       "flake": false,
       "locked": {
-        "lastModified": 1796725546,
-        "narHash": "sha256-sHHzkvrVO7NYXZuvkClZe4UyyIlXH5/hzGyOGSe7Pag=",
+        "lastModified": 1796756989,
+        "narHash": "sha256-8eZh9EBwkqN6Ya24DyonrQLHjJYSM0IcQc3ZmPT1cZs=",
         "owner": "scidonia",
         "repo": "leanin",
-        "rev": "b365502b68e58eeb3ca80ed039572a5102a390e1",
+        "rev": "10f532be87525381cd681fff1012ebaab7b8757b",
         "type": "github"
       },
       "original": {
         "owner": "scidonia",
         "repo": "leanin",
-        "rev": "b365502b68e58eeb3ca80ed039572a5102a390e1",
+        "rev": "10f532be87525381cd681fff1012ebaab7b8757b",
         "type": "github"
       }
     },

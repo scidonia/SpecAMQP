@@ -18,6 +18,24 @@ A `Loop.run` guard checks the loop's owner tid before `runOn`: the runtime
 refuses a foreign driver only lazily, so the guard is a convention that must
 wrap every entry.
 
+## Handler work on the loop
+
+A handler that runs on a carrier loop may itself call `runOn` on that same loop
+for nested LeanIn work - for example an outbound HTTP request through a
+LeanIn-capable client, or an AMQP sub-operation - and the work runs on the same
+owner thread under the same executor. That is the required service shape: the
+handler's loop-local state stays owner-only across the nested call, and no new
+thread or lock is introduced. The supported nested entry is `runOn`; `Runtime.run`
+is the blocking top-level driver and must not be nested inside a step.
+
+The upstream 0.9.2 hotfix has landed and is pinned (leanin `10f532be...`):
+`scidonia/leanin#71` retires a cancelled live timer so a later harness-clock arm
+on the same `withCarrierLoop` loop works (the connected-then-harness path),
+`scidonia/leanin#74` maps a write/close on a released loop to the typed `.closed`
+cause that reads already report, and `scidonia/leanin#76` gives an explicit
+fresh-loop entry instead of the pre-bound-listener default. Revalidate the client
+contracts against it, including the F2 C6/C7 close contracts.
+
 ## The items
 
 - **A1 (client driver).** Connect/attach run in the thread's
@@ -46,8 +64,8 @@ outbound AMQP.
   AMQP-layer state this design owns.
 - One worker and one loop per thread; `Runtime.spawn` is owner-only and does not
   wake, so foreign delivery must use the shared inject.
-- `Runtime.run` nested inside a step silently changes the loop; ban it in loop
-  programs.
+- `Runtime.run` (the blocking top-level driver) must not be nested inside a step;
+  a handler's same-loop work uses `runOn`, which is the supported nested entry.
 - One time base per loop; harness-clock contracts need one clock per loop and an
   external advance thread.
 - The pin bump itself is pin-only for the existing demo; the F2 package and its
