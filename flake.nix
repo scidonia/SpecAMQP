@@ -56,11 +56,11 @@
     # These are the upstream release commits; `flake.lock` records them, and
     # the spec shell materialises the trees so the package builds offline.
     leanin = {
-      url = "github:scidonia/leanin/a4a58bfea00fe28e54c572797389cbf5e54dfc12";
+      url = "github:scidonia/leanin/e2f7ebc88e60072351a942b24e624e0b77a41e2a";
       flake = false;
     };
     sc_tls = {
-      url = "github:scidonia/sc-tls-lean/1dfd5e1bdf635544ff67ba07e0c9390b4b594681";
+      url = "github:scidonia/sc-tls-lean/341d1edb3a5883d578e8b9a12e32e687738705c0";
       flake = false;
     };
   };

@@ -10,8 +10,8 @@ under `lean/Client/`; this package is the runtime boundary beneath it.
 | component | pin |
 |---|---|
 | Lean | `leanprover/lean4:v4.35.0` (`lean-toolchain`) |
-| LeanIn | `scidonia/leanin` `v0.7.0`, commit `a4a58bfea00fe28e54c572797389cbf5e54dfc12` |
-| sc_tls | `scidonia/sc-tls-lean` `v0.2.0`, commit `1dfd5e1bdf635544ff67ba07e0c9390b4b594681` |
+| LeanIn | `scidonia/leanin` `v0.8.1`, commit `e2f7ebc88e60072351a942b24e624e0b77a41e2a` |
+| sc_tls | `scidonia/sc-tls-lean` `v0.3.0`, commit `341d1edb3a5883d578e8b9a12e32e687738705c0` |
 
 The root `flake.lock` records the upstream LeanIn and sc_tls revisions and their
 content hashes, and the root flake materialises those sources. The `spec` and
