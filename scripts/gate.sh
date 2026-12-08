@@ -64,7 +64,7 @@ done
   cd lean
   for test in Client/Test/Message.lean Client/Test/Connection.lean \
               Client/Test/RabbitMQ.lean Client/Test/ServiceBus.lean \
-              Client/Test/Session.lean; do
+              Client/Test/Transfer.lean Client/Test/Session.lean; do
     if [ -f "$test" ]; then
       run lake env lean --run "$test"
     fi
