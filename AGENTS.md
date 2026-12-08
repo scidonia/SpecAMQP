@@ -182,6 +182,13 @@ shell bash tests/contracts/r1_transport_shell.sh     # R1's evidence, and each c
 shell bash tests/contracts/r2_endpoint_shell.sh      # the shipped shell's forced obligations: short reads, iterated writes, orderly close
 shell bash tests/contracts/r4_wire_differential.sh   # the corpus replayed against the endpoint over a socket, per vector
 
+# the client behaviour contracts (in-memory specification peer; no socket)
+shell bash -c 'cd lean && lake env lean --run Client/Test/Message.lean'
+shell bash -c 'cd lean && lake env lean --run Client/Test/Connection.lean'
+shell bash -c 'cd lean && lake env lean --run Client/Test/RabbitMQ.lean'
+shell bash -c 'cd lean && lake env lean --run Client/Test/ServiceBus.lean'
+shell bash -c 'cd lean && lake env lean --run Client/Test/Session.lean'
+
 shell python3 scripts/clause-ledger.py check         # ledger + audit + reconciliation
 shell python3 scripts/gen-oasis-lean.py --check      # generated tables current
 shell python3 scripts/gen-oasis-lean.py              # regenerate after an artifact change (never edit by hand)

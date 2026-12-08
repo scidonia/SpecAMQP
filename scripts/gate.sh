@@ -57,6 +57,20 @@ do
   esac
 done
 
+# The client applications are root build outputs, not gate scripts; run their
+# entry points so the documented client evidence is reproducible. The peer is
+# the specification's own machine - no socket, no live broker.
+(
+  cd lean
+  for test in Client/Test/Message.lean Client/Test/Connection.lean \
+              Client/Test/RabbitMQ.lean Client/Test/ServiceBus.lean \
+              Client/Test/Session.lean; do
+    if [ -f "$test" ]; then
+      run lake env lean --run "$test"
+    fi
+  done
+)
+
 if [ -f packages/amqp-leanin/lakefile.lean ]; then
   (
     cd packages/amqp-leanin

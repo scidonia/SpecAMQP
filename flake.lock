@@ -88,17 +88,17 @@
     "leanin": {
       "flake": false,
       "locked": {
-        "lastModified": 1796723506,
-        "narHash": "sha256-EmibD9q1QVJr3WN3tixJPbEMhMPVDIjdVMxzdEYlcbc=",
+        "lastModified": 1796725546,
+        "narHash": "sha256-sHHzkvrVO7NYXZuvkClZe4UyyIlXH5/hzGyOGSe7Pag=",
         "owner": "scidonia",
         "repo": "leanin",
-        "rev": "e2f7ebc88e60072351a942b24e624e0b77a41e2a",
+        "rev": "b365502b68e58eeb3ca80ed039572a5102a390e1",
         "type": "github"
       },
       "original": {
         "owner": "scidonia",
         "repo": "leanin",
-        "rev": "e2f7ebc88e60072351a942b24e624e0b77a41e2a",
+        "rev": "b365502b68e58eeb3ca80ed039572a5102a390e1",
         "type": "github"
       }
     },
@@ -205,17 +205,17 @@
     "sc_tls": {
       "flake": false,
       "locked": {
-        "lastModified": 1796426984,
-        "narHash": "sha256-ii5XvtYpeMxI2yyPs2Th7tNA6KLf8NhkWauhlpUP1SQ=",
+        "lastModified": 1796641190,
+        "narHash": "sha256-m9K4/aKUc6DC+l72eG2uELBoWPrfODUEJAH71hQiIf0=",
         "owner": "scidonia",
         "repo": "sc-tls-lean",
-        "rev": "341d1edb3a5883d578e8b9a12e32e687738705c0",
+        "rev": "de0adf131e4ee262e2ec9777b2f5fe9084857970",
         "type": "github"
       },
       "original": {
         "owner": "scidonia",
         "repo": "sc-tls-lean",
-        "rev": "341d1edb3a5883d578e8b9a12e32e687738705c0",
+        "rev": "de0adf131e4ee262e2ec9777b2f5fe9084857970",
         "type": "github"
       }
     }

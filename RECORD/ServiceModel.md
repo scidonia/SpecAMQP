@@ -1,6 +1,6 @@
 # The LeanIn service model (A1/A2/S1/S2)
 
-LeanIn v0.8.1 adds the carrier-loop lifetime pair (`Runtime.withCarrierLoop`,
+LeanIn v0.9.1 (with sc_tls v0.6.0) carries the carrier-loop lifetime pair (`Runtime.withCarrierLoop`,
 `Runtime.runOn`) and the dead-loop classification. The pinned, loop-local model
 for the proper client/service runtime follows from them.
 
@@ -52,3 +52,15 @@ outbound AMQP.
   external advance thread.
 - The pin bump itself is pin-only for the existing demo; the F2 package and its
   contracts are unchanged.
+
+## TLS: sc-tls-lean versus LeanIn.Net.Tls
+
+A Scidonia direction is to do TLS through sc-tls-lean directly. The v0.9.1
+spike found no upstream deprecation marker on `LeanIn.Net.Tls` - it actively
+tracks sc_tls v0.6.0 - and sc-tls-lean exposes only `Tls.Session` (no socket,
+pump, or `start`). A direct-session client is therefore not a thin adapter: it
+needs an owned pump, a non-consuming stop/deadline read slot, bounded quiet
+close, socket-close-to-unblock, and shared single-close state - the load-bearing
+pump half of `LeanIn.Net.Tls` - revalidated against F24/F25/F29/F30. Until that
+is a contracted item, the working path stays `LeanIn.Net.Tls`; the v0.9.1 pin
+keeps it source-compatible.

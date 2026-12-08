@@ -114,16 +114,18 @@ inductive Capability where
   | messageFilters
 deriving Repr, BEq, DecidableEq
 
-/-- The capability set's representation. Private to this module: the public
-`Capabilities` below names the type without exposing the list a profile carries. -/
+/-- The capability set's representation. The public `Capabilities` below names the
+type, but this `private structure` is only a convention: an external `cases` can
+eliminate it and read the list. -/
 private structure CapabilitiesImpl where
   supported : List Capability
 
 /-- The capabilities a profile declares.
 
-The representation is private to this module: the list a set carries has no public field
-or projection, and `Capabilities.supports` queries a given set. The feature set is
-descriptive metadata, not an authority token — `empty`, `ofList`, and `union` are public
+The representation is not a public field or projection: `Capabilities.supports` queries
+a given set. It is not sealed, though - Lean's `cases` can still eliminate the private
+structure from an external module - so the list is externally readable. The feature set
+is descriptive metadata, not an authority token — `empty`, `ofList`, and `union` are public
 and construct any set, but building another set does not change the set a
 `BrokerProfile` instance declares and grants no authority. -/
 def Capabilities : Type := CapabilitiesImpl
