@@ -11,11 +11,22 @@ observed. Each observation is one line on stdout, flushed immediately:
   RESPONSE <hex>         the length-prefixed response's payload, as sent
   ABRUPT <length>        underlying TCP closed without TLS close_notify
   EOF
+  CLIENT_HELLO           the complete TLS ClientHello record has arrived;
+                         the server handshake flight is withheld until
+                         RELEASE
+  CLOSE clean extra=<n>  recv() returned b'': clean TLS EOF; <n> is every
+                         application byte read after the request frame
+  CLOSE abrupt extra=<n> TLS EOF without the caller's close_notify
+  CLOSE error:<Type> extra=<n>
+                         any other socket or SSL failure, reported as raised
 
 Modes:
   tls-exchange CERT KEY            verified TLS exchange, one connection
   tls-truncate CERT KEY            send a fixed prefix and close TCP without
                                    TLS close_notify
+  tls-close CERT KEY               verified TLS exchange, then report how the
+                                   caller's connection terminates and how many
+                                   application bytes followed the request frame
   tls-handshake CERT KEY           TLS listener reporting handshake completion
   tls-handshake-localhost CERT KEY TLS listener on every loopback address
                                    the system resolver returns for localhost
@@ -194,6 +205,85 @@ def tls_exchange(cert_file, key_file):
         note("EOF")
     except Exception:
         pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def tls_close(cert_file, key_file, sentinel_size=0):
+    """Verified TLS exchange, then report how the caller's connection ends.
+
+    After the fixed framed request/response exchange, F27 optionally reads a
+    fixed-size pre-close sentinel, adds those bytes to the same `extra` counter
+    used for subsequent application data, and acknowledges the parsed sentinel
+    and counted size. It then reads application data until the TLS connection
+    terminates. Ragged-EOF suppression is disabled, so `recv()` returning b""
+    is clean TLS EOF, an `ssl.SSLEOFError` is a transport end without
+    `close_notify`, and any other `OSError` is reported separately.
+    """
+    srv, port = listen_v4()
+    note(f"READY {port}")
+    srv.settimeout(ACCEPT_TIMEOUT)
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        note("CONNECTION none")
+        srv.close()
+        return
+    note("CONNECTION accepted")
+    conn.settimeout(SOCKET_TIMEOUT)
+    try:
+        stream = server_context(cert_file, key_file).wrap_socket(
+            conn, server_side=True, suppress_ragged_eofs=False)
+    except Exception:
+        note("HANDSHAKE fail")
+        try:
+            conn.close()
+        except OSError:
+            pass
+        srv.close()
+        return
+    note("HANDSHAKE ok")
+    srv.close()
+    stream.settimeout(SOCKET_TIMEOUT)
+    extra = 0
+    try:
+        head = recv_exact(stream, 4)
+        if head is None:
+            note("REQUEST absent")
+        else:
+            size = int.from_bytes(head, "big")
+            payload = recv_exact(stream, size)
+            if payload is None:
+                note("REQUEST absent")
+            else:
+                note(f"REQUEST {payload.hex()}")
+                stream.sendall(len(RESPONSE_PAYLOAD).to_bytes(4, "big") + RESPONSE_PAYLOAD)
+                note(f"RESPONSE {RESPONSE_PAYLOAD.hex()}")
+        if sentinel_size:
+            sentinel = b""
+            while len(sentinel) < sentinel_size:
+                chunk = stream.recv(sentinel_size - len(sentinel))
+                if chunk == b"":
+                    break
+                sentinel += chunk
+                extra += len(chunk)
+            if len(sentinel) == sentinel_size:
+                note(f"SENTINEL {sentinel.hex()} extra={extra}")
+            else:
+                note(f"SENTINEL partial={sentinel.hex()} extra={extra}")
+        while True:
+            chunk = stream.recv(4096)
+            if chunk == b"":
+                note(f"CLOSE clean extra={extra}")
+                break
+            extra += len(chunk)
+    except ssl.SSLEOFError:
+        note(f"CLOSE abrupt extra={extra}")
+    except OSError as exc:
+        note(f"CLOSE error:{type(exc).__name__} extra={extra}")
     finally:
         try:
             stream.close()
@@ -538,6 +628,9 @@ def main(argv):
         tls_handshake(argv[2], argv[3])
     elif mode == "tls-truncate" and len(argv) == 4:
         tls_truncate(argv[2], argv[3])
+    elif mode == "tls-close" and len(argv) in (4, 5):
+        sentinel_size = int(argv[4]) if len(argv) == 5 else 0
+        tls_close(argv[2], argv[3], sentinel_size)
     elif mode == "tls-handshake-localhost" and len(argv) == 4:
         tls_handshake(argv[2], argv[3], localhost=True)
     elif mode == "tls-withhold" and len(argv) == 4:

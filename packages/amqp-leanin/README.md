@@ -54,8 +54,8 @@ target.
 LeanIn bounds TLS teardown. If a stream cannot become quiet within that bound,
 it reports an I/O close error and may retain the TLS session rather than free it
 while work might still be active. The opaque TLS stream owns the client and
-exposes no client handle for retry; the Channel retains and reports the close
-failure but does not promise resource reclamation on this path. Recovering a
-retained session would require a client handle that the Stream API does not
-expose.
+exposes no client handle for retry. The F2 Channel separately retains its own
+`Tcp.Client` handle for typed teardown fallback: only a structured `.closed`
+from that fallback becomes `.net.closed`; otherwise the TLS close failure is
+reported. The Channel does not promise resource reclamation on this path.
 

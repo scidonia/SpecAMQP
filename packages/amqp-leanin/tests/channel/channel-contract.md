@@ -23,6 +23,17 @@ lowercase hex only to carry them through a text line; both sides of each
 relation are byte sequences, and the comparison is equality of the whole
 sequence.
 
+F26 and F27 reuse F21's request payload as the framed control payload. F27
+also writes a distinct fixed sentinel payload before close; the peer counts
+those bytes in the same post-request `extra` counter, acknowledges their
+contents and counted size, and later reports the final counter. F27's
+post-close probe payload is fixed at 23 bytes `(13 * i + 9) mod 256`, distinct
+from both the control and sentinel buffers.
+
+F34 and F35 use the same fixed F21 control payload for the Given exchange.
+Only F35 uses the fixed 23-byte probe, distinct from that control, for its
+post-release operation; F34 calls `Channel.close` and has no probe.
+
 ## Running one scenario
 
 The caller elaborates against the built `AmqpLeanIn` modules. The `lean`
@@ -184,6 +195,75 @@ scenario asserts the typed cancellation and the terminal close; it does not
 establish the internal partial-accumulation branch, because no public reading
 distinguishes bytes the peer has sent from bytes the accumulator has consumed,
 and it makes no elapsed-time assertion.
+
+
+### F26
+
+**An orderly close sends TLS close-notify and the peer observes clean TLS EOF.**
+
+**Actor:** a compiled caller of `AmqpLeanIn.Channel`.
+
+**Given:** `peer.py tls-close` is ready on `127.0.0.1`, presenting
+`fixtures/trusted-leaf.pem` and `fixtures/trusted-leaf-key.pem` signed by
+`fixtures/trusted-ca.pem`, and the caller trusts that CA file. The peer
+completes the TLS handshake, parses the caller's fixed framed request, returns
+its fixed framed response, and then reads the caller's application data with
+ragged-EOF suppression disabled.
+
+**When:** after that exchange has succeeded, the caller invokes public
+`Channel.close` once and waits for the peer's terminal close report.
+
+**Then:** the captured close result is `.ok ()`, checked structurally, and the
+peer reports a `CLOSE clean` terminal report only after its TLS `recv()`
+returns `b''`. The report's trailing `extra=<n>` count is carried as diagnostic
+text and is not asserted: the same counter is affirmatively controlled by F27,
+so this scenario asserts only that the connection ended cleanly. A close that
+returns any error is an assertion failure even if the peer's terminal report is
+missing; if close succeeds but the terminal report is missing, that is a setup
+failure because the peer outcome could not be observed. A peer report of
+abrupt EOF or a socket error fails the assertion.
+The observation binds the peer's clean TLS EOF to this caller's connection; it
+does not claim that the peer acknowledged the close, that shutdown was
+mutual, or that any session or resource was reclaimed. No assertion reads
+elapsed time, and the peer's socket timeout only bounds setup and teardown.
+
+
+### F27
+
+**A post-close write returns `.net.closed`; the peer receives no additional application bytes before clean TLS EOF.**
+
+**Actor:** a compiled caller of `AmqpLeanIn.Channel`.
+
+**Given:** `peer.py tls-close` is ready on `127.0.0.1`, presenting
+`fixtures/trusted-leaf.pem` and `fixtures/trusted-leaf-key.pem` signed by
+`fixtures/trusted-ca.pem`, and the caller trusts that CA file. The caller holds
+a fixed control payload and distinct fixed sentinel and probe payloads. After
+parsing the framed control request and returning its fixed framed response,
+the peer counts every later application byte in `extra`. It first reads the
+known sentinel size, adds those bytes to `extra`, and acknowledges the parsed
+sentinel and resulting count; it then continues counting application bytes
+until the connection terminates.
+
+**When:** the caller writes the framed control payload, reads the peer's fixed
+framed response, writes the sentinel and waits for its acknowledgement, invokes
+public `Channel.close` and waits for it to complete, then attempts one
+sequential public `Channel.write` of the probe payload on the same handle.
+
+**Then:** the peer's parsed control payload equals the caller's control buffer;
+the peer's sentinel acknowledgement equals the caller's sentinel and reports
+`extra` equal to the sentinel's size, affirmatively exercising the same counter
+used for the terminal report; the close result is `.ok ()`; the second write
+is exactly `.error (.net .closed)`; and the peer reports `CLOSE clean
+extra=<sentinel size>`. A different post-close result, a final count other than
+the sentinel size, or a peer terminal report of abrupt EOF or a socket error
+fails the assertion. If close or the post-close write already mismatches this
+outcome, that is an assertion failure even when the terminal peer report is
+missing; otherwise a missing terminal report is a setup failure. A missing or
+incorrect sentinel acknowledgement is also a setup failure because the
+affirmative counter control was not established. The caller-side closed result
+is the post-close refusal evidence: this does not claim that the peer can
+observe application bytes after its close-notify boundary, and covers only a
+write begun after `close` has returned, not one racing close.
 
 
 ### F28
@@ -386,3 +466,79 @@ release never reached the peer. The scenario does not force the cleanup-failure
 branch, does not supply a simultaneous deadline, and makes no elapsed-time
 assertion; the peer's socket timeout only bounds teardown.
 
+
+### F34
+
+**A public close after the opening call's runtime loop has been released
+reports `.net.closed`.**
+
+**Actor:** a compiled caller of `AmqpLeanIn.Channel`.
+
+**Given:** `peer.py tls-close` is ready on `127.0.0.1`, presenting
+`fixtures/trusted-leaf.pem` and `fixtures/trusted-leaf-key.pem` signed by
+`fixtures/trusted-ca.pem`, and the caller trusts that CA file. No
+default-context `LeanIn.Runtime.Listener` is bound in the caller; the
+independent `peer.py tls-close` listener remains active. Inside one public
+`Runtime.run`, the caller connects with
+`{ caFile := some "fixtures/trusted-ca.pem" }`, writes the framed control
+payload, reads the peer's fixed framed response, and returns that same
+Channel; the peer's parsed request must equal the caller's control payload.
+That `Runtime.run` call creates and releases the runtime loop it drives, so the
+returned handle outlives the loop that opened its connection.
+
+**When:** the caller invokes public `Channel.close` on that same Channel inside
+a later public `Runtime.run`.
+
+**Then:** the close result is exactly `.error (.net .closed)`, checked
+structurally without inspecting any diagnostic. `.ok ()`, `.tls.io`, any other
+typed error, and a setup failure that never reached the close are not a pass.
+A failed Given exchange, a Channel that was not returned, or a request
+mismatch is a setup failure that never reached the assertion. The peer is only
+needed to establish the trusted TLS channel and the fixed exchange: the peer's
+terminal condition is cleanup rather than an assertion, and this scenario makes
+no close-notify, peer byte-count, or resource-reclamation claim and asserts
+nothing about elapsed time.
+
+
+### F36
+
+**A public close of a live channel with an in-flight write reports the stream's
+own TLS I/O failure rather than `.net.closed`.**
+
+**Actor:** a compiled caller of `AmqpLeanIn.Channel`.
+
+**Given:** `peer.py tls-backpressure` is ready on `127.0.0.1`, presenting
+`fixtures/trusted-leaf.pem` and `fixtures/trusted-leaf-key.pem` signed by
+`fixtures/trusted-ca.pem`, and the caller trusts that CA file. Before `listen`,
+the peer constrains the accepted stream's receive capacity exactly as F29 does,
+with `SO_RCVBUF` 2048 and Linux `TCP_MAXSEG` 536. After the handshake it reads
+a fixed short prefix of 1024 application bytes, reports `PREFIX <hex>` with
+exactly those parsed bytes, and then stops reading until `DRAIN` arrives on its
+standard input. The caller uses F29's fixed 64 KiB payload and supplies no
+operation budget and no stop; it binds a loopback listener before the entry, so
+the one `Runtime.run` it drives keeps that default-context loop live for the
+whole scenario.
+
+**When:** inside that one public `Runtime.run`, the caller connects with
+`{ caFile := some "fixtures/trusted-ca.pem" }`, starts the public 64 KiB
+`write` as its own task, and waits for the peer's `PREFIX`. It requires the
+parsed prefix to equal the first 1024 bytes of its own payload and requires that
+the public write task's `Join` cell is still unresolved. Only then does it
+invoke public `Channel.close` once on that same live channel, and only after
+that close returns does it send `DRAIN` to the peer.
+
+**Then:** the close result is exactly `.error (.tls (.io _))`, checked by
+matching both constructors without inspecting the diagnostic: a successful
+close, `.error (.net .closed)`, or any other typed error fails the assertion.
+The retained TCP client's typed close is the idempotent success a still-live
+loop reports, so the stream's I/O failure is not reclassified as `.net.closed`.
+The peer's terminal report is observed only after the close returns; it may
+report a clean or abrupt transport end, and neither kind changes the assertion,
+because a stream close that fails this way sends no `close_notify`. A missing
+terminal report with an otherwise matching close is a setup failure because the
+peer outcome could not be observed. A resolved write cell before the close, a
+missing or mismatched `PREFIX`, or a missing handshake is a setup failure that
+never reached the assertion. The scenario does not assert the in-flight write's
+own result, does not claim the stream was reclaimed, and makes no elapsed-time
+assertion: the peer's socket timeout and the close's own teardown bounds only
+bound setup and teardown, and nothing here reads a clock or randomizes input.
