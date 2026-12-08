@@ -4,22 +4,24 @@ import Spec.Connection
 import Spec.Frame
 
 /-!
-# Connection-engine behaviour at a local peer
+# Connection-engine behaviour
 
-`main` drives the public connection engine (`Client.Connection.step`) against a
-deterministic in-process peer, which is a `Spec.Connection.Endpoint` started at `START`.
-No socket, clock, credential or random source is read: octets the engine writes are the
-only thing that crosses, and the peer reads them through `Spec.Connection.step` exactly as
-it would read octets that arrived on a channel.
+`main` runs every check pinned here against the public connection engine
+(`Client.Connection.step`). C1 and C2 drive it against a deterministic in-process peer,
+which is a `Spec.Connection.Endpoint` started at `START`; C5 asks the engine directly and
+uses no peer at all. No socket, clock, credential or random source is read: in C1 and C2
+the octets the engine writes are the only thing that crosses, and the peer reads them
+through `Spec.Connection.step` exactly as it would read octets that arrived on a channel.
 
-## The exchange this module pins
+## The exchanges this module pins
 
-The client writes its protocol header and the peer receives it. That exchange is the
-setup for every connection-level check here: the client must be in `HDR_SENT` and the peer
-in `HDR_RCVD` before the client may write `open`, because the table's send column for
-`HDR_SENT` is `OPEN`. The header octets the peer is handed are the ones the engine
-actually emitted, so the peer's state is established from the engine's own wire output
-rather than from a transcribed header.
+In C1 and C2 the client writes its protocol header and the peer receives it. That
+exchange is the setup for those two frame checks only: the client must be in `HDR_SENT`
+and the peer in `HDR_RCVD` before the client may write `open`, because the table's send
+column for `HDR_SENT` is `OPEN`. The header octets the peer is handed are the ones the
+engine actually emitted, so the peer's state is established from the engine's own wire
+output rather than from a transcribed header. C5 has no header preamble: it starts from
+`Engine.initial` and observes the public result of one request.
 
 The first named check is then:
 
@@ -47,8 +49,22 @@ peer with `Spec.Connection.step` and the check holds only if the peer reaches
 frame or a body other than the declared close with an empty field list is a failure, and
 the peer is never shown a re-encoded frame.
 
-With no selector, `main` runs every check pinned here. A selector (`C1` or `C2`) runs
-only the check of that name.
+The third check pins a request the connection table does not admit at all:
+
+    C5 Then: an AMQP open sent at START is refused as illegal-state
+
+Its given is `Engine.initial`, which is the table's `START` row; that row's send class is
+`HDR`, so an `open` frame is not a send the table permits before the protocol header. The
+check asks the public engine for that request and holds only when the answer is a refusal
+whose condition is the artifact's `amqp:illegal-state`, whose reason class is
+`illegalState`, and whose `wrote` list is empty. Any success fails it, and so does a
+refusal that carries octets to write: `Except.error` has no effect list, so the refusal's
+`wrote` field is the only channel through which a rejected request could still return
+output octets, and a request the layer refuses writes none. The refusal's prose is
+incidental and is not asserted.
+
+With no selector, `main` runs every check pinned here. A selector (`C1`, `C2` or `C5`)
+runs only the check of that name.
 -/
 
 namespace SpecAMQP.Client.Test.Connection
@@ -353,9 +369,55 @@ def c2Findings : Except String (List Finding) := do
   return [closeFinding setup
     (SpecAMQP.Client.Connection.step setup.client (.request .close))]
 
+/-- The container id the open request the table refuses names. -/
+def c5ContainerId : String := "client-c5"
+
+/-- The name of the `open`-at-START check. -/
+def c5Then : String := "C5 Then: an AMQP open sent at START is refused as illegal-state"
+
+/-- The `open`-at-START check: a frame the table does not permit at the client's initial
+moment is the layer's illegal-state refusal rather than an emission.
+
+The condition and class are the artifact's and the corpus's names for that failure, and
+both are fields of the public refusal. The check holds only when the request is refused
+with exactly those two values and the refusal writes no octets; any success fails it,
+including the no-op success that returns the engine unchanged with an empty effect list.
+`Except.error` carries no effect list, so the refusal's `wrote` field is the channel
+through which a rejected request could still return output octets, and it must be empty.
+The refusal's prose is incidental and is not asserted. -/
+def openedAtStartFinding
+    (result : Except Refusal
+      (SpecAMQP.Client.Connection.Engine × List (Effect Empty))) : Finding :=
+  let label := c5Then
+  match result with
+  | .ok (_, effects) =>
+    { label, passed := false,
+      detail := s!"the open request at START succeeded with {effects.length} effect(s), \
+        and the table's START row does not permit an open frame" }
+  | .error refusal =>
+    if refusal.condition != "amqp:illegal-state" then
+      { label, passed := false,
+        detail := s!"the open request at START was refused with the condition \
+          {refusal.condition}, not amqp:illegal-state" }
+    else if refusal.reasonClass != "illegalState" then
+      { label, passed := false,
+        detail := s!"the open refusal's reason class is {refusal.reasonClass}, not \
+          illegalState" }
+    else if !refusal.wrote.isEmpty then
+      { label, passed := false,
+        detail := s!"the open refusal at START carries {refusal.wrote.length} written \
+          octet buffer(s), and a refusal the table raises writes no octets" }
+    else { label, passed := true, detail := "" }
+
+/-- The `open`-at-START check, performed against a client that has exchanged nothing. -/
+def c5Findings : Except String (List Finding) :=
+  return [openedAtStartFinding
+    (SpecAMQP.Client.Connection.step SpecAMQP.Client.Connection.Engine.initial
+      (.request (.open c5ContainerId)))]
+
 /-- Every check pinned in this module, by selector. -/
 def pinned : List (String × Except String (List Finding)) :=
-  [("C1", c1Findings), ("C2", c2Findings)]
+  [("C1", c1Findings), ("C2", c2Findings), ("C5", c5Findings)]
 
 /-- The checks one invocation runs: every pinned check when no selector is given, and the
 one named check otherwise. -/
