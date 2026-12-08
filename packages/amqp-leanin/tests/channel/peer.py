@@ -22,6 +22,10 @@ Modes:
   tls-withhold CERT KEY            verified TLS listener that sends nothing
                                    until RELEASE arrives on stdin, then sends
                                    the fixed framed response and closes
+  tls-backpressure CERT KEY        verified TLS listener with a constrained
+                                   receive window: reads a short prefix, reports
+                                   it, stops reading until DRAIN, then reports
+                                   how the connection terminates
   plain                            plain TCP listener draining one connection
 
 Only loopback addresses are bound. Socket timeouts bound teardown; no
@@ -42,6 +46,14 @@ TRUNCATION_PREFIX = b"short!!"
 ACCEPT_TIMEOUT = 15.0
 SOCKET_TIMEOUT = 10.0
 TRUNCATION_SOCKET_TIMEOUT = 30.0
+
+# F29/F30's in-flight write boundary: the listener's receive capacity is
+# constrained before listen, and the caller's fixed 64 KiB payload cannot drain
+# into the kernel after the peer stops reading. This prefix length is fixed
+# here and in driver.lean; the peer reports exactly these parsed bytes.
+BACKPRESSURE_RCVBUF = 2048
+BACKPRESSURE_MAXSEG = 536
+BACKPRESSURE_PREFIX_SIZE = 1024
 
 
 def note(line):
@@ -64,6 +76,24 @@ def listen_v4():
     srv.bind(("127.0.0.1", 0))
     srv.listen(8)
     return srv, srv.getsockname()[1]
+
+
+def listen_backpressure():
+    """A listener whose accepted stream has a small receive window.
+
+    The limits are installed before `listen` so they apply to the accepted
+    connection; the caller's fixed 64 KiB write then fills the sender's buffers
+    and stays in flight after the peer stops reading. This is the F29/F30
+    backpressure setup, not an assertion about measured capacity.
+    """
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, BACKPRESSURE_RCVBUF)
+    srv.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, BACKPRESSURE_MAXSEG)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    return srv, srv.getsockname()[1]
+
 
 
 def listen_localhost():
@@ -265,6 +295,68 @@ def tls_withhold(cert_file, key_file):
         note("EOF")
 
 
+def tls_backpressure(cert_file, key_file):
+    """Verified TLS with constrained receive capacity, then a terminal report.
+
+    After the handshake the peer reads one short application prefix and
+    reports exactly those parsed bytes. It then stops reading until the caller
+    writes `DRAIN`, so a caller's fixed 64 KiB write can remain in flight while
+    the caller checks its task cell and triggers the interruption. After
+    `DRAIN` it reads to the connection's end and reports clean TLS EOF, an
+    abrupt transport end, or another socket failure.
+    """
+    srv, port = listen_backpressure()
+    note(f"READY {port}")
+    srv.settimeout(ACCEPT_TIMEOUT)
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        note("CONNECTION none")
+        srv.close()
+        return
+    note("CONNECTION accepted")
+    conn.settimeout(SOCKET_TIMEOUT)
+    try:
+        stream = server_context(cert_file, key_file).wrap_socket(
+            conn, server_side=True, suppress_ragged_eofs=False)
+    except Exception:
+        note("HANDSHAKE fail")
+        try:
+            conn.close()
+        except OSError:
+            pass
+        srv.close()
+        return
+    note("HANDSHAKE ok")
+    srv.close()
+    stream.settimeout(SOCKET_TIMEOUT)
+    extra = 0
+    try:
+        prefix = recv_exact(stream, BACKPRESSURE_PREFIX_SIZE)
+        if prefix is None:
+            note("PREFIX absent")
+            return
+        note(f"PREFIX {prefix.hex()}")
+        line = sys.stdin.readline()
+        if line.strip() != "DRAIN":
+            note("DRAIN invalid")
+        while True:
+            chunk = stream.recv(65536)
+            if chunk == b"":
+                note(f"CLOSE clean extra={extra}")
+                break
+            extra += len(chunk)
+    except (ssl.SSLEOFError, ConnectionResetError):
+        note(f"CLOSE abrupt extra={extra}")
+    except OSError as exc:
+        note(f"CLOSE error:{type(exc).__name__} extra={extra}")
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
 def tls_handshake(cert_file, key_file, localhost=False):
     if localhost:
         listeners, port, hosts = listen_localhost()
@@ -346,6 +438,8 @@ def main(argv):
         tls_handshake(argv[2], argv[3], localhost=True)
     elif mode == "tls-withhold" and len(argv) == 4:
         tls_withhold(argv[2], argv[3])
+    elif mode == "tls-backpressure" and len(argv) == 4:
+        tls_backpressure(argv[2], argv[3])
     elif mode == "plain" and len(argv) == 2:
         plain()
     else:

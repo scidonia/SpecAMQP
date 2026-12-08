@@ -211,6 +211,103 @@ so the peer's completion signal is a setup barrier, not the verdict. The
 uses neither elapsed time nor random input.
 
 
+### F29
+
+**A write deadline that fires during a pending write fails as a net deadline,
+closes the channel, and tears the connection down.**
+
+**Actor:** a compiled caller of `AmqpLeanIn.Channel`.
+
+**Given:** `peer.py tls-backpressure` is ready on `127.0.0.1`, presenting
+`fixtures/trusted-leaf.pem` and `fixtures/trusted-leaf-key.pem` signed by
+`fixtures/trusted-ca.pem`, and the caller trusts that CA file. Before
+`listen`, the peer sets `SO_RCVBUF` to 2048 and Linux `TCP_MAXSEG` to 536 so
+the accepted stream's receive capacity cannot absorb the caller's payload.
+After the handshake it reads a fixed short prefix of 1024 application bytes,
+stops reading, and reports `PREFIX <hex>` with exactly those parsed bytes. The
+caller supplies a driver-authored `Runtime.Clock` through
+`connect("127.0.0.1", port, { caFile := some ..., clock := some ... })`. That
+clock's `schedule` records the requested fire together with its cancellation
+token, and the driver's explicit trigger runs a recorded fire only while its
+token is unset. The caller supplies a fixed nonzero 1000 ms budget through
+`write`'s `OperationOptions.timeout`.
+
+**When:** the caller connects, starts the public 64 KiB `write` as its own
+task, and waits for the peer's `PREFIX`. It requires the parsed prefix to equal
+the first 1024 bytes of its own payload and requires that the public write
+task's `Join` cell is still unresolved. Only then does it invoke the stored
+deadline fire, send `DRAIN` to the peer, and await the public write result. It
+then attempts one sequential public `write` of a distinct fixed probe payload
+on the same handle. No `HarnessClock` is used, and no deadline is fabricated
+when the implementation armed none: the trigger does nothing in that case and
+`DRAIN` still lets the write settle so its result is the assertion's verdict.
+
+**Then:** the public write returns `.error (.net .deadline)` when the teardown
+close succeeds, or `.net (.io message)` when that close fails. The aggregate is
+accepted only when `message` is exactly a primary trigger text, the marker
+`; closing the TLS stream also failed: `, and a nonempty cleanup failure text
+in that order: the text before the marker contains `deadline` and not `cancel`,
+and the text after it is nonempty. Any other first result, including a success,
+a different constructor, or an `.net .io` message whose primary names
+cancellation, whose marker does not occur exactly once, or whose cleanup suffix
+is empty, fails the assertion. The later write returns exactly
+`.error (.net .closed)`; and the peer reports connection teardown as either
+`CLOSE clean ...` (TLS EOF) or `CLOSE abrupt ...` (abrupt transport end). The
+scenario does not force the exceptional cleanup-failure branch; it observes
+whichever teardown the close produces and accepts the aggregate only in the
+relation above. A resolved write cell
+before the trigger, a missing or mismatched `PREFIX`, a rejected `DRAIN`, or a
+missing handshake is a setup failure that never reached the assertion. The
+scenario does not claim the interrupted write sent zero bytes, does not require
+`close_notify`, and makes no post-close-notify visibility claim; raw
+cancellation of the public write task after its child was spawned is outside
+this contract. It makes no elapsed-time assertion: the peer's socket timeout
+and the pipe wait only bound setup and teardown. If the socket close fails and
+the native send never settles, that rare unbounded child is accepted rather
+than turned into a scenario outcome.
+
+
+### F30
+
+**A stop that resolves during a pending write fails as a net cancellation,
+closes the channel, and tears the connection down.**
+
+**Actor:** a compiled caller of `AmqpLeanIn.Channel`.
+
+**Given:** the same `peer.py tls-backpressure`, constrained receive capacity,
+trusted fixtures, fixed 64 KiB payload, prefix comparison, and unresolved
+public-write cell gate as F29. The caller supplies an unresolved
+`Task.Task Unit` through `write`'s `OperationOptions.stop`; no injected clock is
+used and no budget is asserted.
+
+**When:** the caller connects, starts the public 64 KiB `write` as its own
+task, and waits for the peer's `PREFIX`. After the parsed prefix equals its own
+payload's first bytes and the public write task's `Join` cell is still
+unresolved, it resolves that same stop handle, sends `DRAIN` to the peer, and
+awaits the public write result. It then attempts one sequential public `write`
+of the distinct fixed probe payload on the same handle.
+
+**Then:** the public write returns `.error (.net .cancelled)` when the teardown
+close succeeds, or `.net (.io message)` when that close fails. The aggregate is
+accepted only when `message` is exactly a primary trigger text, the marker
+`; closing the TLS stream also failed: `, and a nonempty cleanup failure text
+in that order: the text before the marker contains `cancel` and not `deadline`,
+and the text after it is nonempty. Any other first result, including a success,
+a different constructor, or an `.net .io` message whose primary names the
+deadline, whose marker does not occur exactly once, or whose cleanup suffix is
+empty, fails the assertion. The later write returns exactly
+`.error (.net .closed)`; and the peer reports connection teardown as either
+`CLOSE clean ...` or `CLOSE abrupt ...`. The scenario does not force the
+exceptional cleanup-failure branch; it observes whichever teardown the close
+produces and accepts the aggregate only in the relation above. A resolved write cell
+before the trigger, a missing or mismatched `PREFIX`, a rejected `DRAIN`, or a
+missing handshake is a setup failure that never reached the assertion. The
+scenario does not claim the interrupted write sent zero bytes, does not require
+`close_notify`, and makes no post-close-notify visibility claim; raw
+cancellation of the public write task after its child was spawned is outside
+this contract. It makes no elapsed-time assertion.
+
+
 ### F31
 
 **An already-expired connection budget does not hand out a Channel.**

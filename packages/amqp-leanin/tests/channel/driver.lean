@@ -70,6 +70,32 @@ private def responseLength : Nat := 32
 private def truncationReadCount : Nat := 16
 private def truncationPrefixLength : Nat := 7
 
+/-- F29/F30's fixed in-flight write payload. It is larger than the constrained
+loopback connection's buffering, so the peer's short prefix read leaves the
+public write task pending. -/
+private def writePayloadLength : Nat := 65536
+
+/-- The short prefix the backpressure peer reports and the caller compares with
+the corresponding bytes of its own payload; fixed here and in `peer.py`. -/
+private def backpressurePrefixLength : Nat := 1024
+
+private def writePayload : ByteArray := Id.run do
+  let mut out := ByteArray.empty
+  for i in [0:writePayloadLength] do
+    out := out.push (UInt8.ofNat (((i * 29) + 7) % 256))
+  out
+
+/-- F29/F30's fixed post-settle probe, distinct from both the 64 KiB write
+payload and F27's post-close probe. Its 23-byte length keeps the peer's
+post-DRAIN trailing count at 64535. -/
+private def backpressureProbeLength : Nat := 23
+
+private def backpressureProbePayload : ByteArray := Id.run do
+  let mut out := ByteArray.empty
+  for i in [0:backpressureProbeLength] do
+    out := out.push (UInt8.ofNat (((i * 37) + 19) % 256))
+  out
+
 private def lengthPrefix (n : Nat) : ByteArray :=
   ByteArray.mk #[
     UInt8.ofNat (n / 16777216 % 256),
@@ -180,11 +206,39 @@ private def isClosed : AmqpLeanIn.Error → Bool
   | .net .closed => true
   | _ => false
 
+/-- The exact separator `Channel.interrupt` renders between the primary trigger
+and the cleanup failure that accompanied it. -/
+private def teardownSeparator : String := "; closing the TLS stream also failed: "
+
+/-- Split an `.net (.io message)` teardown aggregate into its primary trigger
+text and cleanup failure text. The separator must occur exactly once with both
+sides nonempty, so an arbitrary `.net .io` message is not accepted. -/
+private def teardownParts (message : String) : Option (String × String) :=
+  match message.splitOn teardownSeparator with
+  | [primary, cleanup] =>
+      if primary.isEmpty || cleanup.isEmpty then none else some (primary, cleanup)
+  | _ => none
+
+/-- The primary trigger of an aggregate names the interruption that started the
+teardown: the write deadline for F29, the write cancellation for F30, and never
+the other trigger. -/
+private def primaryNamesTrigger (id primary : String) : Bool :=
+  if id == "F29" then
+    (primary.splitOn "deadline").length > 1 && (primary.splitOn "cancel").length == 1
+  else
+    (primary.splitOn "cancel").length > 1 && (primary.splitOn "deadline").length == 1
+
 /-- The observed read outcome, carried to the assertion line without
 inspecting any diagnostic text. -/
 private def outcomeWord : Except AmqpLeanIn.Error ByteArray → String
   | .error err => s!"error({errorWord err})"
   | .ok bytes => s!"ok({bytes.size})"
+
+/-- The observed write outcome, carried to the assertion line without
+inspecting any diagnostic text. -/
+private def writeOutcome : Except AmqpLeanIn.Error Unit → String
+  | .error err => s!"error({errorWord err})"
+  | .ok () => "ok"
 
 /-- The framed response the withholding peer sends once released, so a caller
 that ignores the operation options still reads a complete success. -/
@@ -218,6 +272,40 @@ private def advancePastDeadline (hc : Runtime.HarnessClock) : Task.Async Unit :=
 private def resolveStop (stop : Task.Task Unit) : Task.Async Unit := do
   let push ← Task.Async.push
   Task.Join.resolve stop.cell push ()
+
+/-- Read a peer line without blocking the carrier: the blocking read runs on a
+stock thread and its completion resumes the computation through the leaf seam.
+The backpressure write task needs the carrier while the caller waits for
+`PREFIX`, so a direct `getLine` in the step would deadlock the one worker. -/
+private def awaitPeerLine (hooks : Runtime.Hooks) (out : IO.FS.Handle)
+    (tag : String) (fuel : Nat) (seen : Array String) :
+    Task.Async (Option String × Array String) := do
+  let t ← IO.asTask (awaitLine out tag fuel seen) _root_.Task.Priority.dedicated
+  Runtime.awaitTask hooks t
+
+/-- F29's driver-authored clock. `schedule` records the requested fire and its
+cancellation token; the explicit trigger runs a recorded fire only while that
+token is unset. It fabricates no deadline: on an implementation that ignores
+the timeout no fire is recorded, so the trigger does nothing and the observed
+write result remains the assertion's verdict. `now` is a fixed reading, and
+`swept = false` marks the virtual, explicitly advanced mode. -/
+private def newTriggerClock : IO (Runtime.Clock × IO Unit) := do
+  let pending ← IO.mkRef ([] : List (Task.Cancel × IO Unit))
+  let clock : Runtime.Clock :=
+    { now := pure 0
+      sleep := fun _ => (Runtime.never : Task.Async Unit)
+      schedule := fun _ cancel fire => do
+        pending.modify (fun arms => arms ++ [(cancel, fire)])
+      scheduleCancel := fun _ cancel fire _ => do
+        pending.modify (fun arms => arms ++ [(cancel, fire)])
+        pure (pure ())
+      swept := false }
+  let fire : IO Unit := do
+    let arms ← pending.modifyGet fun arms => (arms, [])
+    for (cancel, action) in arms do
+      unless ← cancel.isSet do
+        action
+  return (clock, fire)
 
 /-- F22/F23: a refused TLS establishment is typed `.tls (.connect _)`. An
 unexpected Channel is closed before the assertion is evaluated. -/
@@ -292,6 +380,89 @@ private def f28Program (peer : IO.FS.Handle) (port : UInt16) : Task.Async UInt32
           sayA s!"F28|setup-failed|peer-did-not-report-abrupt-close|seen={showSeen seen}"
           pure 2
 
+
+/-- F29/F30: a public 64 KiB write is held in flight by the constrained peer,
+its task cell is checked unresolved, and only then is the deadline fired or the
+stop resolved. `DRAIN` releases the native sender so an unfixed implementation
+can complete and be judged on its result; a fixed one tears the connection
+down and reports the typed trigger. -/
+private def backpressureProgram (hooks : Runtime.Hooks) (id : String)
+    (peerIn peerOut : IO.FS.Handle) (port : UInt16)
+    (options : AmqpLeanIn.Channel.OperationOptions)
+    (clock? : Option Runtime.Clock) (trigger : Task.Async Unit) : Task.Async UInt32 := do
+  let payload := writePayload
+  let connectOptions : AmqpLeanIn.Channel.ConnectOptions :=
+    { caFile := some "fixtures/trusted-ca.pem", clock := clock? }
+  match ← capture (AmqpLeanIn.Channel.connect "127.0.0.1" port connectOptions) with
+  | .error err =>
+      sayA s!"{id}|setup-failed|connect={errorWord err}"
+      pure 2
+  | .ok channel =>
+      let writeHandle ← Task.Async.spawn
+        (capture (AmqpLeanIn.Channel.write channel payload options))
+      let (prefixLine?, seen1) ← awaitPeerLine hooks peerOut "PREFIX " 10 #[]
+      match prefixLine? with
+      | none =>
+          closeQuietly channel
+          sayA s!"{id}|setup-failed|peer-did-not-report-prefix|seen={showSeen seen1}"
+          pure 2
+      | some prefixLine =>
+          let expectedPrefix := hexOf (payload.extract 0 backpressurePrefixLength)
+          if lineValue prefixLine != expectedPrefix then
+            closeQuietly channel
+            sayA s!"{id}|setup-failed|prefix-mismatch|peer={lineValue prefixLine}|caller={expectedPrefix}"
+            pure 2
+          else
+            match ← Task.Async.ofIO writeHandle.cell.value? with
+            | some _ =>
+                closeQuietly channel
+                sayA s!"{id}|setup-failed|write-task-resolved-before-trigger"
+                pure 2
+            | none =>
+                trigger
+                Task.Async.ofIO do
+                  peerIn.putStrLn "DRAIN"
+                  peerIn.flush
+                let first ← Task.Async.await writeHandle
+                let later ← capture (AmqpLeanIn.Channel.write channel backpressureProbePayload {})
+                closeQuietly channel
+                let (closeLine?, seen2) ← awaitPeerLine hooks peerOut "CLOSE " 10 seen1
+                let expectedFirst := if id == "F29" then "net.deadline" else "net.cancelled"
+                let firstOk := match first with
+                  | .ok () => false
+                  | .error (.net .deadline) => id == "F29"
+                  | .error (.net .cancelled) => id == "F30"
+                  | .error (.net (.io message)) =>
+                      match teardownParts message with
+                      | some (primary, _) => primaryNamesTrigger id primary
+                      | none => false
+                  | .error _ => false
+                let laterOk := match later with
+                  | .error err => isClosed err
+                  | .ok () => false
+                let firstText := writeOutcome first
+                let laterText := writeOutcome later
+                let terminalOk := match closeLine? with
+                  | some line =>
+                      line.startsWith "CLOSE clean " || line.startsWith "CLOSE abrupt "
+                  | none => false
+                if seen2.contains "DRAIN invalid" then do
+                  sayA s!"{id}|setup-failed|peer-rejected-drain|first={firstText}|later={laterText}|seen={showSeen seen2}"
+                  pure 2
+                else if firstOk && laterOk && terminalOk then do
+                  sayA s!"{id}|ok|first={firstText}|later=error(net.closed)|peer={closeLine?.getD "<missing>"}"
+                  pure 0
+                else if !firstOk || !laterOk then do
+                  sayA s!"{id}|assertion-failed|first=expected=error({expectedFirst})|observed={firstText}|later=expected=error(net.closed)|observed={laterText}|peer={closeLine?.getD "<missing>"}"
+                  pure 1
+                else
+                  match closeLine? with
+                  | none =>
+                      sayA s!"{id}|setup-failed|peer-did-not-report-terminal-close|first={firstText}|later={laterText}|seen={showSeen seen2}"
+                      pure 2
+                  | some line =>
+                      sayA s!"{id}|assertion-failed|first=expected=error({expectedFirst})|observed={firstText}|later=expected=error(net.closed)|observed={laterText}|peer={line}"
+                      pure 1
 
 /-- F24/F25: a read pending on a withholding peer is interrupted through the
 public options, and the same handle refuses a later read.
@@ -477,6 +648,40 @@ private def runReadInterruption (e : Exe) (id : String) : IO UInt32 := do
       let _ ← child.wait
       return rc
 
+private def runBackpressure (e : Exe) (id : String) : IO UInt32 := do
+  let child ← spawnPeer #["peer.py", "tls-backpressure",
+    "fixtures/trusted-leaf.pem", "fixtures/trusted-leaf-key.pem"]
+  let ready ← child.stdout.getLine
+  match parseReady ready with
+  | none =>
+      IO.println s!"{id}|setup-failed|peer-not-ready|line={ready}"
+      child.kill
+      let _ ← child.wait
+      return 2
+  | some port =>
+      let hooks ← Runtime.Hooks.new
+      -- A listener bound before `Runtime.run` keeps that entry on the
+      -- default-context `blockOnIo` driver, the shape the TLS pump expects.
+      let _listener ← Runtime.Listener.bind (Runtime.loopback 0)
+      let rc ←
+        if id == "F29" then do
+          let (clock, fire) ← newTriggerClock
+          let options : AmqpLeanIn.Channel.OperationOptions :=
+            { timeout := some (Std.Time.Millisecond.Offset.ofNat 1000) }
+          Runtime.run e (backpressureProgram hooks id child.stdin child.stdout port
+            options (some clock) (Task.Async.ofIO fire))
+        else do
+          let cell ← Task.Join.new (α := Unit)
+          let token ← Task.Cancel.new
+          let stop : Task.Task Unit := ⟨cell, token⟩
+          let options : AmqpLeanIn.Channel.OperationOptions := { stop := some stop }
+          Runtime.run e (backpressureProgram hooks id child.stdin child.stdout port
+            options none (resolveStop stop))
+      Runtime.Io.stop
+      child.kill
+      let _ ← child.wait
+      return rc
+
 private def runCase (case : String) : IO UInt32 := do
   let e ← Sched.Executor.new LeanIn.Task.Item 256 1
   let rc ← match case with
@@ -486,6 +691,8 @@ private def runCase (case : String) : IO UInt32 := do
     | "F24" => runReadInterruption e "F24"
     | "F25" => runReadInterruption e "F25"
     | "F28" => runTruncate e
+    | "F29" => runBackpressure e "F29"
+    | "F30" => runBackpressure e "F30"
     | "F31" => runPlainOption e "F31"
     | "F32" => runPlainOption e "F32"
     | other => do
