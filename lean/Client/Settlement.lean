@@ -24,10 +24,22 @@ The delivery is the caller's: the role of the link endpoint whose deliveries the
 disposition settles, and the delivery number it names. The policy receives no
 received-message identity: `Delivery` carries only that endpoint role and the
 caller-supplied delivery number. The decision is the caller's too.
+
 The outcome state and the settled flag are this policy's: the accept decision maps to the
-`accepted` delivery state in the generated table and settles the delivery, because an
-accepted delivery is finished at the receiver. The caller cannot pass a different state or
-settle bit for that decision.
+`accepted` delivery state in the generated table and the release decision to the generated
+`released` state. The caller cannot pass a different state for a decision.
+
+The settled flag follows the receiver's settlement mode, not the outcome. The current API
+omits the attach's `rcv-settle-mode`, so the mode in use is that field's declared default,
+`first`: the receiver settles the delivery without waiting for the sender to settle it.
+Both decisions therefore write a settled disposition. Outcome and settlement are
+independent: `released` reports that this delivery was not and will not be acted upon —
+not that the delivery was left unsettled. It also does not make the message eligible for
+redelivery; this emitter neither decides that eligibility nor sends a later delivery. The
+receive engine, the flow layer, and the peer own whether the message becomes eligible
+again or is delivered anew. This module exposes no settlement-mode setting, and it
+implements no second-mode exchange: it neither sends an unsettled initial disposition nor
+waits for the sender's settlement of the delivery.
 
 The policy does not receive transfers, allocate delivery numbers, track credit, enforce a
 negotiated sender- or receiver-settle mode, or run a link or session state machine. A
@@ -36,23 +48,26 @@ leaves them unchanged and emits nothing.
 
 ## At-least-once
 
-The policy is written for at-least-once delivery. A delivery the application accepts is
-declared settled by the disposition this policy writes; a delivery the application has not
-settled remains eligible for redelivery, so the same message can reach the application more
-than once. The policy does not deduplicate deliveries and makes no exactly-once guarantee:
-accepting one delivery does not promise that another delivery of the same message will be
-suppressed. It does not itself receive transfers or drive redelivery; the receive engine,
-the flow layer, and the peer own those.
+The policy is written for at-least-once delivery. An accepted delivery is declared settled
+and its message was processed; a released delivery is declared settled too, and its
+outcome reports that this delivery was not and will not be acted upon. This policy does
+not decide whether the message is delivered again: the receive engine, the flow layer, and
+the peer own redelivery eligibility and any later delivery, and their behavior is what
+lets the same message reach the application more than once. Settlement is not a
+deduplication guarantee: answering one delivery does not promise that another delivery of
+the same message will be suppressed. The policy does not deduplicate deliveries and makes
+no exactly-once guarantee.
 
 ## Frames
 
 One operation builds one disposition performative for the caller's single delivery:
 `role`, `first`, and `last` name the link endpoint and the delivery number, `settled` is
-the policy's decision, and the delivery state is the described `accepted` outcome with an
-empty field list. The frame's `doff`, type, channel, extended header, and empty payload are
-the disposition layer's, as are the octets `Spec.Frame.writeFrame` produces. The
-`batchable` hint is omitted, which is its declared default. The emitted notification is
-the disposition layer's report that the delivery range was disposed.
+the policy's settlement decision for the delivery, and the delivery state is the described
+outcome the decision selects — `accepted` or `released` — with an empty field list. The
+frame's `doff`, type, channel, extended header, and empty payload are the disposition
+layer's, as are the octets `Spec.Frame.writeFrame` produces. The `batchable` hint is
+omitted, which is its declared default. The emitted notification is the disposition
+layer's report that the delivery range was disposed.
 -/
 
 namespace SpecAMQP.Client.Settlement
@@ -83,6 +98,10 @@ deriving Repr, BEq, DecidableEq
 inductive Request where
   /-- Accept the delivery: settle it with the accepted outcome. -/
   | accept (delivery : Delivery)
+  /-- Release the delivery: settle it with the released outcome, which reports that this
+  delivery was not and will not be acted upon. It does not decide whether the message is
+  delivered again; the receive engine, the flow layer, and the peer own that. -/
+  | release (delivery : Delivery)
 deriving Repr, BEq
 
 /-- The refusal the settlement policy reports: the disposition layer's refusal, because a
@@ -125,37 +144,52 @@ the sealed function applicable, and it is applicable here and nowhere else. -/
 private def unwrap (settlement : Settlement) : SettlementImpl := settlement .key
 
 /-- The `amqp-error` choice the artifact names `internal-error`: the condition a generated
-table that cannot supply the accepted outcome's descriptor is reported under. The table
-declares `accepted`, so this path is unreachable from a current table; it is reported
-rather than dropped if a regeneration removes it. -/
+table that cannot supply an outcome's descriptor is reported under. The table declares
+`accepted` and `released`, so this path is unreachable from a current table; it is
+reported rather than dropped if a regeneration removes either. -/
 private def internalErrorCondition : String :=
   (choiceValue? "amqp-error" "internal-error").getD
     "the amqp-error choice declares no internal-error"
 
-/-- The accepted delivery state: the descriptor the generated table declares for `accepted`
-and an empty field list, which is the outcome's whole body. A missing descriptor is an
-internal-table failure, not a malformed caller request. -/
-private def acceptedState : Except Refusal Value :=
-  match SpecAMQP.Generated.Oasis.descriptorOf "accepted" with
+/-- A delivery state the generated table declares: the outcome's descriptor and an empty
+field list, which is the outcome's whole body. A missing descriptor is an internal-table
+failure, not a malformed caller request. -/
+private def outcomeState (outcome : String) : Except Refusal Value :=
+  match SpecAMQP.Generated.Oasis.descriptorOf outcome with
   | some descriptor =>
       .ok (.described (.ulong (descriptor.domain * 2 ^ 32 + descriptor.code)) (.list []))
   | none =>
       .error { condition := internalErrorCondition, reasonClass := "unsupported",
-               message := "unsupported: the declared surface has no accepted outcome" }
+               message := s!"unsupported: the declared surface has no {outcome} outcome" }
+
+/-- The accepted delivery state: the descriptor the generated table declares for
+`accepted`, with an empty field list. -/
+private def acceptedState : Except Refusal Value :=
+  outcomeState "accepted"
+
+/-- The released delivery state: the descriptor the generated table declares for
+`released`, with an empty field list. Releasing says the message was not and will not be
+processed; it says nothing by itself about whether the delivery is settled. -/
+private def releasedState : Except Refusal Value :=
+  outcomeState "released"
 
 /-- A settlement policy on the given session's channel. The policy's disposition engine is
 built on that session, so every frame it writes carries the session's channel. -/
 def new (session : SpecAMQP.Client.Session.Session) : Settlement :=
   wrap { disposition := SpecAMQP.Client.Disposition.Disposition.new session }
 
-/-- The disposition request an accepted delivery produces: the caller's delivery as the
-disposition's range, the accepted state, and the settled flag the policy chooses for a
-terminal outcome. -/
-private def acceptedRequest (delivery : Delivery) :
-    Except Refusal SpecAMQP.Client.Disposition.Request := do
-  let state ← acceptedState
-  return .disposition delivery.role delivery.deliveryNumber delivery.deliveryNumber true
-    (some state)
+/-- The disposition event a decision produces: the caller's delivery as the disposition's
+range and the delivery state the decision selected. The settled flag is true for both
+decisions, because this policy's API exposes no settlement mode and the receiver's mode is
+therefore the attach's declared default `first`: the receiver settles the delivery
+without waiting for the sender. The flag is that settlement decision, not a property of
+the state. -/
+private def dispositionFor (state : Except Refusal Value) (delivery : Delivery) :
+    Except Refusal (Event SpecAMQP.Client.Disposition.Request) := do
+  let value ← state
+  return .request
+    (.disposition delivery.role delivery.deliveryNumber delivery.deliveryNumber true
+      (some value))
 
 /-- Translate an application event into the disposition layer's event. A settlement
 decision becomes the disposition request that answers it; the other events are the
@@ -163,10 +197,8 @@ disposition layer's own and pass through unchanged. -/
 private def forward (event : Event Request) :
     Except Refusal (Event SpecAMQP.Client.Disposition.Request) :=
   match event with
-  | .request (.accept delivery) =>
-      match acceptedRequest delivery with
-      | .ok request => .ok (.request request)
-      | .error reason => .error reason
+  | .request (.accept delivery) => dispositionFor acceptedState delivery
+  | .request (.release delivery) => dispositionFor releasedState delivery
   | .octets data => .ok (.octets data)
   | .channelClosed => .ok .channelClosed
   | .tick id => .ok (.tick id)
