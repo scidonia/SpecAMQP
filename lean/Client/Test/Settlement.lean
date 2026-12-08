@@ -44,8 +44,10 @@ The delivery count and the lock token are the caller's metadata, and the accesso
 report them for the delivery the policy just settled. No check asserts a delivery count on
 the frame or in a message Header, and no check asserts a lock token on the disposition
 frame or in a refusal: this test claims no acquisition, renewal, or matching of a lock
-token, no reading of it as a Service Bus token or an AMQP `delivery-tag`, no settlement
-mode, and no exactly-once delivery.
+token, no reading of it as a Service Bus token or an AMQP `delivery-tag`; the suite's only
+mode observation is the configured sender settle mode read from the returned policy, and it
+disclaims attach negotiation, sender-mode-dependent transfer and disposition-frame behavior,
+receiver-mode selection, settled-bit selection, and exactly-once delivery.
 
 Nothing here reads a socket, a clock, a random source, or a file; the session and the
 frame parser run in memory.
@@ -642,9 +644,65 @@ def lockTokenSteps : Except String (List Finding) := do
              .error s!"the policy reports the lock token {repr token} for the sender role \
                at delivery {lockDeliveryNumber}, and none was expected") ]
 
+/-- The sender settlement mode a settlement policy is configured with, as the policy's own
+public accessor reports it. -/
+abbrev SenderSettleMode := SpecAMQP.Client.Settlement.SenderSettleMode
+
+/-- Build a policy with the caller's configured sender settle mode, settle one accepted
+delivery with it, and answer the policy the step returned. The mode is the caller's
+configuration, and the steps are the same public ones a caller takes, so the observation
+afterwards is of a policy a step produced. -/
+def modeStep (mode : SenderSettleMode) (deliveryNumber : Nat) : Except String Settlement := do
+  let session ← begunSession settlementChannel
+  let settlement :=
+    SpecAMQP.Client.Settlement.Settlement.newWithSenderSettleMode session mode
+  let delivery : Delivery := { role := settlementRole, deliveryNumber := deliveryNumber }
+  let (returned, _) ←
+    match SpecAMQP.Client.Settlement.Settlement.step session settlement
+        (Event.request (.accept delivery)) with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the accept request was refused: {refusal.condition} {refusal.message}"
+  .ok returned
+
+/-- The mode the policy's public accessor answers, checked against the mode the caller
+configured. -/
+def checkedSenderSettleMode (settlement : Settlement) (configured : SenderSettleMode) :
+    Except String String :=
+  let observed := SpecAMQP.Client.Settlement.Settlement.senderSettleMode settlement
+  if observed == configured then .ok s!"sender settle mode {repr observed}"
+  else
+    .error s!"the policy reports the sender settle mode {repr observed}, and \
+      {repr configured} was configured"
+
+/-- After one accept, the caller reads the configured mode from the returned policy. -/
+def senderSettleModeFinding (label : String) (configured : SenderSettleMode)
+    (deliveryNumber : Nat) : Finding :=
+  checked label (do
+    let returned ← modeStep configured deliveryNumber
+    checkedSenderSettleMode returned configured)
+
+/-- The original constructor still gives a caller a policy with the `mixed` default. -/
+def defaultSenderSettleModeFinding : Finding :=
+  checked "a policy built with the default sender settle mode reports mixed" (do
+    let session ← begunSession settlementChannel
+    let policy := SpecAMQP.Client.Settlement.Settlement.new session
+    checkedSenderSettleMode policy .mixed)
+
+/-- Each configured choice is observed after accepting a different delivery on its own
+session, without inspecting the effects of the step. -/
+def senderSettleModeFindings : List Finding :=
+  [ senderSettleModeFinding "the accepted step retains the configured unsettled sender settle mode"
+      .unsettled 61,
+    senderSettleModeFinding "the accepted step retains the configured settled sender settle mode"
+      .settled 62,
+    senderSettleModeFinding "the accepted step retains the configured mixed sender settle mode"
+      .mixed 63 ]
+
 /-- Every check the module makes, in the order the report names them: the accept
 scenario's checks, then the release scenario's, then the reject scenario's, then the
-modify scenario's, then the delivery-count scenario's, then the lock-token scenario's. -/
+modify scenario's, then the delivery-count scenario's, then the lock-token scenario's,
+then the configured sender-settle-mode choices and the default sender-settle-mode check. -/
 def allFindings : List Finding :=
   (match acceptSteps with
    | .ok findings => findings
@@ -677,6 +735,8 @@ def allFindings : List Finding :=
    | .error message =>
        [failed "the policy returns the supplied lock token for the settled delivery"
          message])
+  ++ senderSettleModeFindings
+  ++ [defaultSenderSettleModeFinding]
 
 /-- Report every check, then the count, and fail the run if any check did not pass. -/
 def report (findings : List Finding) : IO UInt32 := do

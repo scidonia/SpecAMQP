@@ -43,9 +43,15 @@ independent: `released` reports that this delivery was not and will not be acted
 not that the delivery was left unsettled. It also does not make the message eligible for
 redelivery; this emitter neither decides that eligibility nor sends a later delivery. The
 receive engine, the flow layer, and the peer own whether the message becomes eligible
-again or is delivered anew. This module exposes no settlement-mode setting, and it
+again or is delivered anew. This module exposes no receiver-settle-mode setting and
 implements no second-mode exchange: it neither sends an unsettled initial disposition nor
 waits for the sender's settlement of the delivery.
+
+The sender's settlement mode is a separate setting of the policy. It defaults to
+`mixed`, the attach's declared `snd-settle-mode` default, and `Settlement.senderSettleMode`
+reports the configured mode from the policy returned by a step. This layer does not
+negotiate or advertise that mode on an attach, and the setting does not change the
+disposition's state or settled flag.
 
 The policy does not receive transfers, allocate delivery numbers, track credit, enforce a
 negotiated sender- or receiver-settle mode, or run a link or session state machine. A
@@ -141,6 +147,13 @@ about. It is `Client.Link`'s role vocabulary, because the disposition's `role` f
 a link endpoint. -/
 abbrev Role := SpecAMQP.Client.Link.Role
 
+/-- The choices of AMQP's `sender-settle-mode` field type. -/
+inductive SenderSettleMode where
+  | unsettled
+  | settled
+  | mixed
+deriving Repr, BEq, DecidableEq
+
 /-- The delivery a settlement decision is about: the link endpoint's role, the delivery
 number the disposition names, the delivery count the delivery carries, and the lock token
 the caller holds for it.
@@ -212,11 +225,13 @@ private inductive SettlementKey where
   | key
 
 /-- The settlement policy's representation. Private to this module: it holds the
-disposition engine that writes the frames and the delivery the policy most recently
-settled, and there is no other state to forge. -/
+disposition engine that writes the frames, the configured sender settlement mode, and
+the delivery the policy most recently settled. -/
 private structure SettlementImpl where
   /-- The disposition engine every settlement this policy writes goes through. -/
   disposition : SpecAMQP.Client.Disposition.Disposition
+  /-- The configured sender settlement mode; it does not select the settled flag. -/
+  senderSettleMode : SenderSettleMode
   /-- The delivery the policy most recently settled, with the count and lock token the
   caller supplied for it. Keeping the most recent delivery is what makes that metadata
   observable after the step that settled it; keeping every settled delivery would grow
@@ -284,12 +299,23 @@ none of them is valid and this mapping omits all three. -/
 private def modifiedState : Except Refusal Value :=
   outcomeState "modified"
 
-/-- A settlement policy on the given session's channel. The policy's disposition engine is
-built on that session, so every frame it writes carries the session's channel. It has
-settled no delivery yet, so its delivery observations answer nothing. -/
-def new (session : SpecAMQP.Client.Session.Session) : Settlement :=
+/-- A settlement policy on the given session's channel with the supplied sender
+settlement mode. The mode is kept for observation, not sent to the peer. No delivery
+has been settled yet, so the delivery observations answer nothing. -/
+def newWithSenderSettleMode (session : SpecAMQP.Client.Session.Session)
+    (mode : SenderSettleMode) : Settlement :=
   wrap { disposition := SpecAMQP.Client.Disposition.Disposition.new session,
+         senderSettleMode := mode,
          settled := none }
+
+/-- A settlement policy on the given session's channel with the attach's declared
+sender-settle-mode default, `mixed`. -/
+def new (session : SpecAMQP.Client.Session.Session) : Settlement :=
+  newWithSenderSettleMode session .mixed
+
+/-- The sender settlement mode configured on this policy. Settlement steps retain it. -/
+def senderSettleMode (settlement : Settlement) : SenderSettleMode :=
+  (unwrap settlement).senderSettleMode
 
 /-- The delivery count the caller supplied for the delivery the policy most recently
 settled, named by that delivery's role and delivery number. It is `none` before any
@@ -332,10 +358,9 @@ def lockToken (settlement : Settlement) (role : Role) (deliveryNumber : Nat) :
 
 /-- The disposition event a decision produces: the caller's delivery as the disposition's
 range and the delivery state the decision selected. The settled flag is true for every
-decision, because this policy's API exposes no settlement mode and the receiver's mode is
-therefore the attach's declared default `first`: the receiver settles the delivery
-without waiting for the sender. The flag is that settlement decision, not a property of
-the state. -/
+decision, because the receiver's mode is the attach's declared default `first`: the
+receiver settles the delivery without waiting for the sender. Neither the sender's mode
+nor the outcome determines this flag. -/
 private def dispositionFor (state : Except Refusal Value) (delivery : Delivery) :
     Except Refusal (Event SpecAMQP.Client.Disposition.Request) := do
   let value ← state
@@ -386,7 +411,7 @@ def step (session : SpecAMQP.Client.Session.Session) (settlement : Settlement)
     | .octets _ => impl.settled
     | .channelClosed => impl.settled
     | .tick _ => impl.settled
-  return (wrap { disposition := disposition, settled := settled }, effects)
+  return (wrap { impl with disposition := disposition, settled := settled }, effects)
 
 end Settlement
 
