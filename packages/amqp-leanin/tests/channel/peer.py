@@ -26,6 +26,9 @@ Modes:
                                    receive window: reads a short prefix, reports
                                    it, stops reading until DRAIN, then reports
                                    how the connection terminates
+  tls-hello-gate CERT KEY          verified TLS listener that reports
+                                   CLIENT_HELLO and withholds its handshake
+                                   flight until RELEASE arrives on stdin
   plain                            plain TCP listener draining one connection
 
 Only loopback addresses are bound. Socket timeouts bound teardown; no
@@ -357,99 +360,6 @@ def tls_backpressure(cert_file, key_file):
             pass
 
 
-def tls_handshake(cert_file, key_file, localhost=False):
-    if localhost:
-        listeners, port, hosts = listen_localhost()
-        note(f"READY {port} {','.join(hosts)}")
-    else:
-        srv, port = listen_v4()
-        listeners = [srv]
-        note(f"READY {port}")
-    conn = accept_any(listeners)
-    for srv in listeners:
-        srv.close()
-    if conn is None:
-        note("CONNECTION none")
-        return
-    note("CONNECTION accepted")
-    conn.settimeout(SOCKET_TIMEOUT)
-    try:
-        stream = server_context(cert_file, key_file).wrap_socket(conn, server_side=True)
-        note("HANDSHAKE ok")
-        stream.settimeout(SOCKET_TIMEOUT)
-        try:
-            while True:
-                chunk = stream.recv(4096)
-                if not chunk:
-                    break
-            note("EOF")
-        except Exception:
-            pass
-        try:
-            stream.close()
-        except OSError:
-            pass
-    except Exception:
-        note("HANDSHAKE fail")
-        try:
-            conn.close()
-        except OSError:
-            pass
-
-
-def plain():
-    srv, port = listen_v4()
-    note(f"READY {port}")
-    srv.settimeout(ACCEPT_TIMEOUT)
-    try:
-        conn, _ = srv.accept()
-    except socket.timeout:
-        note("CONNECTION none")
-        return
-    note("CONNECTION accepted")
-    conn.settimeout(SOCKET_TIMEOUT)
-    try:
-        while True:
-            chunk = conn.recv(4096)
-            if not chunk:
-                break
-        note("EOF")
-    except Exception:
-        pass
-    finally:
-        try:
-            conn.close()
-        except OSError:
-            pass
-
-
-def main(argv):
-    if len(argv) < 2:
-        note("PEER error=missing mode")
-        return 2
-    mode = argv[1]
-    if mode == "tls-exchange" and len(argv) == 4:
-        tls_exchange(argv[2], argv[3])
-    elif mode == "tls-handshake" and len(argv) == 4:
-        tls_handshake(argv[2], argv[3])
-    elif mode == "tls-truncate" and len(argv) == 4:
-        tls_truncate(argv[2], argv[3])
-    elif mode == "tls-handshake-localhost" and len(argv) == 4:
-        tls_handshake(argv[2], argv[3], localhost=True)
-    elif mode == "tls-withhold" and len(argv) == 4:
-        tls_withhold(argv[2], argv[3])
-    elif mode == "tls-backpressure" and len(argv) == 4:
-        tls_backpressure(argv[2], argv[3])
-    elif mode == "plain" and len(argv) == 2:
-        plain()
-    else:
-        note(f"PEER error=bad arguments for {mode}")
-        return 2
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv))
 def recv_peek_waited(conn, count):
     """Wait for `count` bytes without consuming them from the socket.
 
@@ -551,5 +461,98 @@ def tls_hello_gate(cert_file, key_file):
             pass
 
 
+def tls_handshake(cert_file, key_file, localhost=False):
+    if localhost:
+        listeners, port, hosts = listen_localhost()
+        note(f"READY {port} {','.join(hosts)}")
+    else:
+        srv, port = listen_v4()
+        listeners = [srv]
+        note(f"READY {port}")
+    conn = accept_any(listeners)
+    for srv in listeners:
+        srv.close()
+    if conn is None:
+        note("CONNECTION none")
+        return
+    note("CONNECTION accepted")
+    conn.settimeout(SOCKET_TIMEOUT)
+    try:
+        stream = server_context(cert_file, key_file).wrap_socket(conn, server_side=True)
+        note("HANDSHAKE ok")
+        stream.settimeout(SOCKET_TIMEOUT)
+        try:
+            while True:
+                chunk = stream.recv(4096)
+                if not chunk:
+                    break
+            note("EOF")
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except OSError:
+            pass
+    except Exception:
+        note("HANDSHAKE fail")
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def plain():
+    srv, port = listen_v4()
+    note(f"READY {port}")
+    srv.settimeout(ACCEPT_TIMEOUT)
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        note("CONNECTION none")
+        return
+    note("CONNECTION accepted")
+    conn.settimeout(SOCKET_TIMEOUT)
+    try:
+        while True:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+        note("EOF")
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def main(argv):
+    if len(argv) < 2:
+        note("PEER error=missing mode")
+        return 2
+    mode = argv[1]
+    if mode == "tls-exchange" and len(argv) == 4:
+        tls_exchange(argv[2], argv[3])
+    elif mode == "tls-handshake" and len(argv) == 4:
+        tls_handshake(argv[2], argv[3])
+    elif mode == "tls-truncate" and len(argv) == 4:
+        tls_truncate(argv[2], argv[3])
+    elif mode == "tls-handshake-localhost" and len(argv) == 4:
+        tls_handshake(argv[2], argv[3], localhost=True)
+    elif mode == "tls-withhold" and len(argv) == 4:
+        tls_withhold(argv[2], argv[3])
+    elif mode == "tls-backpressure" and len(argv) == 4:
+        tls_backpressure(argv[2], argv[3])
     elif mode == "tls-hello-gate" and len(argv) == 4:
         tls_hello_gate(argv[2], argv[3])
+    elif mode == "plain" and len(argv) == 2:
+        plain()
+    else:
+        note(f"PEER error=bad arguments for {mode}")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
