@@ -44,9 +44,12 @@ endpoint's links, so a handle a detach released is the one the next attach reuse
 bound is the `handle-max` this endpoint's begin announces. The begin this client writes
 carries no `handle-max` field, so the generated field table's declared default is the
 bound; reading it from the table rather than typing it keeps the allocation consistent
-with what the begin announces. Handles are never exposed by the public API: a caller
-names one of its links by the name it attached it under, and the numeric handle stays a
-wire detail.
+with what the begin announces. A caller does not allocate or choose a handle; it names
+one of its links by the name and role it attached it under, and `Link.handleFor` reports
+the handle that attach was given, or none when this endpoint has no such link attached.
+That observation is what a later emitter — a transfer naming its link — needs, and it
+exposes nothing else: the read cannot report a peer's handle, a released handle, or a
+handle the caller did not attach.
 
 A peer attach that names a handle already bound to another link is answered with the
 `handle-in-use` session error and the connection's close, per `attach/field:handle.2`.
@@ -220,8 +223,8 @@ inductive Notification where
 deriving Repr, BEq, DecidableEq
 
 /-- A link this endpoint attached: the name the caller gave it, the output handle it was
-allocated, and the role it attached as. Private, because the handle is a wire detail the
-public API does not expose. -/
+allocated, and the role it attached as. The `LocalLink` representation stays private;
+`handleFor` exposes only its allocated handle when selected by name and role. -/
 private structure LocalLink where
   name : String
   handle : Nat
@@ -241,8 +244,9 @@ private inductive LinkKey where
   | key
 
 /-- The link engine's representation. Private to this module: a caller reads the attached
-names through `Link.localNames` and `Link.peerNames` and cannot construct a table that
-binds one handle to two links or skips the allocation. -/
+names through `Link.localNames` and `Link.peerNames`, and the handle one of its own
+attaches was given through `Link.handleFor`, and cannot construct a table that binds one
+handle to two links or skips the allocation. -/
 private structure LinkImpl where
   /-- The session channel every frame this table writes carries. -/
   channelNumber : Nat
@@ -256,9 +260,9 @@ private structure LinkImpl where
 The public type is a function from a key of this module's own to the representation. The
 key is constructible in this module alone, so the representation is sealed: unfolding the
 type yields only a function whose argument no caller can produce, and applying it reaches
-the state exactly where this module does so, so the handles stay a wire detail. Every
-observation and every transition goes through the operations below, and a caller cannot
-forge a handle binding or a state that skips an attach. -/
+the state exactly where this module does. `handleFor` exposes only the handle of an attached
+local link selected by name and role; the `LocalLink` representation and the rest of the
+table remain private. No caller can forge a handle binding or a state that skips an attach. -/
 def Link : Type := LinkKey → LinkImpl
 
 namespace Link
@@ -286,13 +290,26 @@ def new (session : SpecAMQP.Client.Session.Session) : Link :=
          localLinks := [], peerLinks := [] }
 
 /-- The names of the links this endpoint attached, newest first. A caller names its link
-by this name when it detaches it; the handle stays inside the table. -/
+when it detaches it; the corresponding local handle is exposed separately through
+`handleFor` for a matching attached name and role. -/
 def localNames (link : Link) : List String :=
   (unwrap link).localLinks.map (fun entry => entry.name)
 
 /-- The names of the links the peer attached, newest first. -/
 def peerNames (link : Link) : List String :=
   (unwrap link).peerLinks.map (fun entry => entry.name)
+
+/-- The handle this endpoint's attach allocated for the link with this name and role, or
+`none` when no such link is attached. A later frame on the link names this value in its
+`handle` field, so an emitter reads it here rather than reconstructing an allocation.
+
+The name and role select one of the caller's own attached links: a name it attached in the
+other role, a name it never attached, and a handle a detach released are all `none`. The
+read reports only a local handle — never a peer's input handle — and cannot construct,
+move, or reuse one. -/
+def handleFor (link : Link) (name : String) (role : Role) : Option Nat :=
+  ((unwrap link).localLinks.find? (fun entry => entry.name == name && entry.role == role)).map
+    (fun entry => entry.handle)
 
 /-- The value a performative's descriptor takes: the declared type's domain and code
 combined as `Spec.Frame.typeOfDescriptor` reads them, looked up by the type's declared
