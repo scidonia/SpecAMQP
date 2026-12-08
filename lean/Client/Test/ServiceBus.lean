@@ -28,6 +28,12 @@ and `decodeMessage`. The section each scenario expects is built independently fr
 own key and value, a timestamp for scheduled-enqueue and a string for partition-key, so an
 annotation the profile drops, renames, or retypes cannot pass.
 
+The delivery-count scenario carries a Header through the same public codec: the
+downstream client builds a Header section whose fifth field is the AMQP `uint` delivery
+count, round-trips it, and compares the complete decoded section list with a Header built
+independently from its own delivery-count value, so a Header field that is lost, moved, or
+retyped cannot pass.
+
 Every scenario is evaluated and reported whether it passes or fails. Nothing here reads a
 clock, a network, or a random source. Descriptors come from `Generated.Oasis.Types`,
 never from a code written in this file.
@@ -234,6 +240,50 @@ def partitionKeyScenarioFinding : Finding :=
     { label := label, passed := false,
       detail := s!"no expected message-annotations section: {message}" }
 
+/-- The fixed delivery count the Header scenario supplies as an AMQP `uint`. -/
+def deliveryCount : Nat := 7
+
+/-- The delivery count the Header scenario expects, independently initialized. -/
+def expectedDeliveryCount : Nat := 7
+
+/-- The Header delivery-count scenario: the downstream client builds a message whose only
+section is a Header (`0x70`) whose fifth field is the AMQP `uint` delivery count, and
+round-trips it through the public `encodeMessage` and `decodeMessage`. The expected Header
+is built independently from its own delivery-count value, so the complete-section
+comparison binds that fifth field to the `uint` value through the codec; a Header that
+loses, moves, or retypes the field cannot pass. The value is a Header field, not an
+annotation: no `x-opt-delivery-count` key is involved. -/
+def deliveryCountScenarioFinding : Finding :=
+  let label := "Service Bus Header delivery count survives the message round trip"
+  let actualBody : Value :=
+    .list [.boolean true, .ubyte 7, .uint 30000, .boolean false, .uint deliveryCount]
+  let expectedBody : Value :=
+    .list [.boolean true, .ubyte 7, .uint 30000, .boolean false,
+      .uint expectedDeliveryCount]
+  match sectionOf "header" actualBody, sectionOf "header" expectedBody with
+  | .ok actualSection, .ok expectedSection' =>
+    match encodeMessage ⟨[actualSection]⟩ with
+    | .error reason =>
+      { label := label, passed := false, detail := s!"encoding refused: {reason.message}" }
+    | .ok octets =>
+      match decodeMessage octets with
+      | .error reason =>
+        { label := label, passed := false, detail := s!"decoding refused: {reason.message}" }
+      | .ok message =>
+        let expected := [expectedSection']
+        let passed := sameValue (.list message.sections) (.list expected)
+        { label := label,
+          passed := passed,
+          detail :=
+            if passed then ""
+            else s!"decoded {repr message.sections}, expected {repr expected}" }
+  | .error message, _ =>
+    { label := label, passed := false,
+      detail := s!"no actual header section: {message}" }
+  | _, .error message =>
+    { label := label, passed := false,
+      detail := s!"no expected header section: {message}" }
+
 def report (findings : List Finding) : IO UInt32 := do
   for finding in findings do
     if finding.passed then IO.println s!"ok   {finding.label}"
@@ -254,7 +304,8 @@ def main : IO UInt32 :=
       topicTargetScenarioFinding,
       subscriptionSourceScenarioFinding,
       scheduledEnqueueScenarioFinding,
-      partitionKeyScenarioFinding ]
+      partitionKeyScenarioFinding,
+      deliveryCountScenarioFinding ]
 
 end SpecAMQP.Client.Test.ServiceBus
 
