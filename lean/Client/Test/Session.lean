@@ -418,6 +418,14 @@ def parsedBool (frame : SpecAMQP.Spec.Frame.Frame) (typeName fieldName : String)
     | .boolean bit => .ok bit
     | _ => .error s!"the {typeName} frame's {fieldName} field is not a boolean")
 
+/-- One string field of a frame's performative body. -/
+def parsedString (frame : SpecAMQP.Spec.Frame.Frame) (typeName fieldName : String) :
+    Except String String :=
+  (fieldOfFrame frame typeName fieldName).bind (fun value =>
+    match value with
+    | .string text => .ok text
+    | _ => .error s!"the {typeName} frame's {fieldName} field is not a string")
+
 /-- The `role` field's boolean for a link endpoint, read from the generated choice table
 rather than typed: `sender` and `receiver` are the two choices the declared type names. -/
 def roleBool (role : LinkRole) : Bool :=
@@ -482,6 +490,20 @@ def refusalFindings (label condition : String)
              .error "the request was accepted, and a refusal was expected"
            else
              .error s!"{linkEmittedBytes effects |>.length} channel buffer(s) were emitted") ]
+
+/-- The finding a caller makes about a refusal that the wire classifies without closing
+the connection: the refusal reports that the frame's channel stays open. -/
+def nonClosingRefusalFindings (label : String)
+    (result : Except LinkRefusal (ClientLink × List (Effect LinkNotification))) :
+    List Finding :=
+  [ checked s!"{label} does not close the channel"
+      (match result with
+       | .error refusal =>
+           if refusal.closesChannel then
+             .error "the refusal reports that the channel closes, and a refusal at this \
+               boundary leaves it open"
+           else .ok "the refusal reports no connection close"
+       | .ok _ => .error "the frame was accepted, so no refusal was reported") ]
 
 /-! ### A link's attach and its detach name the same handle -/
 
@@ -587,21 +609,75 @@ def peerAttachBody (name : String) (handle : Nat) : Except String SpecAMQP.Spec.
 def peerDetachBody (handle : Nat) : Except String SpecAMQP.Spec.Codec.Value :=
   performativeBody "detach" [.uint handle]
 
-/-- The peer's first attach is accepted; its second attach reuses the same live handle
-under another name, which the specification's own peer refuses with handle-in-use. The
-client must refuse it the same way and keep the link it already holds. -/
-def remoteHandleReuseSteps : Except String (List Finding) := do
+/-- Begin a session through the caller boundary, as each scenario below starts. -/
+def begunSession (channel : Nat) : Except String ClientSession := do
   let session ←
-    match SpecAMQP.Client.Session.Session.new remoteChannel with
+    match SpecAMQP.Client.Session.Session.new channel with
     | .ok session => .ok session
     | .error refusal => .error s!"the caller's session was refused: {refusal.message}"
   let (begun, _) ←
     match offer session (.begin beginNextOutgoingId beginIncomingWindow beginOutgoingWindow) with
     | .ok result => .ok result
     | .error refusal => .error s!"the begin request was refused: {refusal.message}"
-  let link := SpecAMQP.Client.Link.Link.new begun
+  .ok begun
+
+/-- A peer begin body: the `remote-channel` it claims, then the three mandatory fields in
+their declared order. -/
+def peerBeginBody (remoteChannel : Nat) :
+    Except String SpecAMQP.Spec.Codec.Value :=
+  performativeBody "begin"
+    [.ushort remoteChannel, .uint beginNextOutgoingId, .uint beginIncomingWindow,
+     .uint beginOutgoingWindow]
+
+/-- A peer end body: no mandatory field, and the optional error omitted. -/
+def peerEndBody : Except String SpecAMQP.Spec.Codec.Value :=
+  performativeBody "end" []
+
+/-- Hand one inbound buffer to a client session, as its channel does. -/
+def deliverToSession (session : ClientSession) (octets : Octets) :
+    Except ClientRefusal (ClientSession × List (Effect ClientNotification)) :=
+  SpecAMQP.Client.Session.Session.step session (Event.octets octets)
+
+/-- Begin a session on `channel` and hand it the peer's begin on `peerChannel`, which maps
+that channel as the session's incoming channel. The returned frame is the peer begin the
+caller parsed, so a check binds the mapping to the channel the frame carries. -/
+def mappedCallerSession (channel peerChannel claimedRemote : Nat) :
+    Except String (ClientSession × SpecAMQP.Spec.Frame.Frame) := do
+  let begun ← begunSession channel
+  let body ← peerBeginBody claimedRemote
+  let octets ← peerOctets peerChannel body
+  let frame ← readOneFrame octets
+  let (mapped, _) ←
+    match deliverToSession begun octets with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the client refused the peer begin that maps the session: {refusal.message}"
+  .ok (mapped, frame)
+
+/-- The link the caller holds after a step: a refused step returns no link, so the caller
+still holds the one it passed in. -/
+def retainedLink (prior : ClientLink)
+    (result : Except LinkRefusal (ClientLink × List (Effect LinkNotification))) : ClientLink :=
+  match result with
+  | .ok (link, _) => link
+  | .error _ => prior
+
+/-- A peer begin maps the caller's session on the channel it arrives on; the peer then
+sends one attach and reuses that live handle under another name. The specification's own
+peer refuses the reuse with handle-in-use, and the client must refuse it the same way and
+keep the link it already holds. -/
+def remoteHandleReuseSteps : Except String (List Finding) := do
+  let (mapped, peerBeginFrame) ←
+    mappedCallerSession remoteChannel remoteChannel remoteChannel
+  let link := SpecAMQP.Client.Link.Link.new mapped
   let firstBody ← peerAttachBody firstRemoteName remoteHandle
   let firstOctets ← peerOctets remoteChannel firstBody
+  let firstFrame ← readOneFrame firstOctets
+  let firstHandle ← parsedNat firstFrame "attach" "handle"
+  let secondBody ← peerAttachBody secondRemoteName remoteHandle
+  let secondOctets ← peerOctets remoteChannel secondBody
+  let secondFrame ← readOneFrame secondOctets
+  let secondHandle ← parsedNat secondFrame "attach" "handle"
   let peerAfterFirst ←
     match SpecAMQP.Spec.Protocol.step (peerSessionOn remoteChannel) false remoteChannel
         firstBody #[] with
@@ -609,22 +685,36 @@ def remoteHandleReuseSteps : Except String (List Finding) := do
     | .error refusal =>
         .error s!"the specification's peer refused the first remote attach: {refusal.detail}"
   let (accepted, acceptedEffects) ←
-    match deliverLink begun link firstOctets with
+    match deliverLink mapped link firstOctets with
     | .ok result => .ok result
     | .error refusal => .error s!"the client refused the first remote attach: {refusal.message}"
-  let secondBody ← peerAttachBody secondRemoteName remoteHandle
-  let secondOctets ← peerOctets remoteChannel secondBody
   let peerRefusal :=
     match SpecAMQP.Spec.Protocol.step peerAfterFirst false remoteChannel secondBody #[] with
     | .error refusal => some refusal.condition
     | .ok _ => none
-  let duplicate := deliverLink begun accepted secondOctets
-  let held :=
-    match duplicate with
-    | .error _ => accepted
-    | .ok (link, _) => link
+  let duplicate := deliverLink mapped accepted secondOctets
+  let held := retainedLink accepted duplicate
   .ok
-    [ checked "the specification's peer refuses the duplicate attach with handle-in-use"
+    [ checked "the peer begin's parsed channel is the channel the caller's session maps"
+        (match SpecAMQP.Client.Session.Session.incomingChannel mapped with
+         | some mappedChannel =>
+             if mappedChannel == peerBeginFrame.channel &&
+                 peerBeginFrame.channel == remoteChannel then
+               .ok s!"channel {mappedChannel}"
+             else
+               .error s!"the session maps channel {mappedChannel}, and the peer begin \
+                 carries channel {peerBeginFrame.channel} on local channel {remoteChannel}"
+         | none => .error "the peer begin was not mapped"),
+      checked "the caller's session is mapped after the peer begin"
+        (if mapped.status == .mapped then .ok (statusName mapped.status)
+         else .error s!"the session is {statusName mapped.status}"),
+      checked "the reused handle is the handle the first remote attach carries"
+        (if firstHandle == remoteHandle && secondHandle == firstHandle then
+           .ok s!"handle {firstHandle}"
+         else
+           .error s!"the first attach names handle {firstHandle}, the second names handle \
+             {secondHandle}, and {remoteHandle} was sent for both"),
+      checked "the specification's peer refuses the duplicate attach with handle-in-use"
         (match peerRefusal with
          | some condition =>
              if condition == handleInUseCondition then .ok condition
@@ -800,9 +890,11 @@ def emissionAgreementSteps : Except String (List Finding) := do
 
 /-! ### Link requests require the owning session's current state -/
 
-/-- The channel the session is on, the channel its second session uses, and the names
-the caller attaches before and after its begin, and after its end. -/
+/-- The channel the session is on, the channel its peer speaks on, the channel its second
+session uses, and the names the caller attaches before and after its begin, in its mapped
+session, and after its ends. -/
 def lifecycleChannel : Nat := 15
+def lifecyclePeerChannel : Nat := 20
 def otherChannel : Nat := 19
 def earlyName : String := "early"
 /-- A link name the caller asks to detach while its session has not begun. The detach is
@@ -810,12 +902,14 @@ refused for the session's state, so whether any link ever held this name is besi
 point: the request is offered before the table is consulted. -/
 def earlyDetachName : String := "pending"
 def startedName : String := "started"
+def mappedName : String := "mapped"
 def lateName : String := "late"
 def elsewhereName : String := "elsewhere"
 
-/-- An attach and a detach while unmapped are refused; the same link works once the begun
-session is supplied; an attach and a detach after the end are refused; and a session on
-another channel is refused with the link's own session. -/
+/-- An attach and a detach while unmapped are refused; the begun session's attach works;
+a peer begin maps the session and the same link attaches and detaches while mapped; after
+the local end and after a peer end the requests are refused; and a session on another
+channel is refused with the link's own session. -/
 def sessionStateSteps : Except String (List Finding) := do
   let session ←
     match SpecAMQP.Client.Session.Session.new lifecycleChannel with
@@ -828,17 +922,48 @@ def sessionStateSteps : Except String (List Finding) := do
     match offer session (.begin beginNextOutgoingId beginIncomingWindow beginOutgoingWindow) with
     | .ok result => .ok result
     | .error refusal => .error s!"the begin request was refused: {refusal.message}"
-  let (attached, startedEffects) ←
+  let (begunLink, startedEffects) ←
     match offerLink begun link (.attach startedName .receiver linkInitialDeliveryCount) with
     | .ok result => .ok result
     | .error refusal => .error s!"the begun session's attach was refused: {refusal.message}"
-  let (ended, _) ←
-    match offer begun .end_ with
+  let peerBeginMapping ← peerBeginBody lifecycleChannel
+  let peerBeginOctets ← peerOctets lifecyclePeerChannel peerBeginMapping
+  let (mapped, _) ←
+    match deliverToSession begun peerBeginOctets with
     | .ok result => .ok result
-    | .error refusal => .error s!"the end request was refused: {refusal.message}"
+    | .error refusal =>
+        .error s!"the client refused the peer begin that maps the session: {refusal.message}"
+  let mappedAttach :=
+    offerLink mapped begunLink (.attach mappedName .receiver linkInitialDeliveryCount)
+  let afterMappedAttach := retainedLink begunLink mappedAttach
+  let mappedDetach := offerLink mapped afterMappedAttach (.detach startedName)
+  let afterMappedDetach := retainedLink afterMappedAttach mappedDetach
+  let (ended, _) ←
+    match offer mapped .end_ with
+    | .ok result => .ok result
+    | .error refusal => .error s!"the mapped session's end was refused: {refusal.message}"
   let lateAttach :=
-    offerLink ended attached (.attach lateName .receiver linkInitialDeliveryCount)
-  let lateDetach := offerLink ended attached (.detach startedName)
+    offerLink ended afterMappedDetach (.attach lateName .receiver linkInitialDeliveryCount)
+  let lateDetach := offerLink ended afterMappedDetach (.detach mappedName)
+  let second ← begunSession lifecycleChannel
+  let peerBeginMapping2 ← peerBeginBody lifecycleChannel
+  let peerBeginOctets2 ← peerOctets lifecyclePeerChannel peerBeginMapping2
+  let (secondMapped, _) ←
+    match deliverToSession second peerBeginOctets2 with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the client refused the second peer begin: {refusal.message}"
+  let peerEnd ← peerEndBody
+  let peerEndOctets ← peerOctets lifecyclePeerChannel peerEnd
+  let (arrived, _) ←
+    match deliverToSession secondMapped peerEndOctets with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the client refused the peer end on the mapped channel: {refusal.message}"
+  let endRcvdLink := SpecAMQP.Client.Link.Link.new arrived
+  let endAttach :=
+    offerLink arrived endRcvdLink (.attach lateName .receiver linkInitialDeliveryCount)
+  let endDetach := offerLink arrived endRcvdLink (.detach mappedName)
   let otherSession ←
     match SpecAMQP.Client.Session.Session.new otherChannel with
     | .ok session => .ok session
@@ -849,7 +974,8 @@ def sessionStateSteps : Except String (List Finding) := do
     | .ok result => .ok result
     | .error refusal => .error s!"the second begin request was refused: {refusal.message}"
   let foreign :=
-    offerLink otherBegun attached (.attach elsewhereName .receiver linkInitialDeliveryCount)
+    offerLink otherBegun afterMappedDetach
+      (.attach elsewhereName .receiver linkInitialDeliveryCount)
   .ok
     (refusalFindings "the attach supplied with a session that has not begun"
         SpecAMQP.Client.Session.illegalStateCondition early
@@ -864,11 +990,52 @@ def sessionStateSteps : Except String (List Finding) := do
               else .error "the emitted frame buffer is empty"
           | .error message => .error message),
        checked "the begun session's attach leaves the link attached under the caller's name"
-         (if SpecAMQP.Client.Link.Link.localNames attached == [startedName] then .ok startedName
+         (if SpecAMQP.Client.Link.Link.localNames begunLink == [startedName] then .ok startedName
           else
             .error s!"the link names \
-              {SpecAMQP.Client.Link.Link.localNames attached |>.length} entries"),
-       checked "the ended session is endSent"
+              {SpecAMQP.Client.Link.Link.localNames begunLink |>.length} entries"),
+       checked "the peer begin moves the caller's session to mapped"
+         (if mapped.status == .mapped then .ok (statusName mapped.status)
+          else .error s!"the session is {statusName mapped.status}"),
+       checked "the peer begin maps the channel the peer speaks on"
+         (if SpecAMQP.Client.Session.Session.incomingChannel mapped ==
+             some lifecyclePeerChannel then
+            .ok s!"channel {lifecyclePeerChannel}"
+          else
+            .error s!"the session maps \
+              {repr (SpecAMQP.Client.Session.Session.incomingChannel mapped)}"),
+       checked "the mapped session's attach emits one frame buffer"
+         (match mappedAttach with
+          | .ok (_, effects) =>
+              (match linkSingleFrame effects with
+               | .ok octets =>
+                   if octets.size > 0 then .ok s!"{octets.size} octets"
+                   else .error "the emitted frame buffer is empty"
+               | .error message => .error message)
+          | .error refusal =>
+              .error s!"the mapped attach was refused: {refusal.condition} {refusal.message}"),
+       checked "the mapped session's attach leaves both names attached"
+         (if SpecAMQP.Client.Link.Link.localNames afterMappedAttach ==
+             [mappedName, startedName] then
+            .ok s!"{mappedName}, {startedName}"
+          else
+            .error s!"the link names {SpecAMQP.Client.Link.Link.localNames afterMappedAttach}"),
+       checked "the mapped session's detach emits one frame buffer"
+         (match mappedDetach with
+          | .ok (_, effects) =>
+              (match linkSingleFrame effects with
+               | .ok octets =>
+                   if octets.size > 0 then .ok s!"{octets.size} octets"
+                   else .error "the emitted frame buffer is empty"
+               | .error message => .error message)
+          | .error refusal =>
+              .error s!"the mapped detach was refused: {refusal.condition} {refusal.message}"),
+       checked "the mapped session's detach leaves the other name attached"
+         (if SpecAMQP.Client.Link.Link.localNames afterMappedDetach == [mappedName] then
+            .ok mappedName
+          else
+            .error s!"the link names {SpecAMQP.Client.Link.Link.localNames afterMappedDetach}"),
+       checked "the local end leaves the mapped session in endSent"
          (if ended.status == .endSent then .ok (statusName ended.status)
           else .error s!"the session is {statusName ended.status}") ]
      ++
@@ -877,6 +1044,16 @@ def sessionStateSteps : Except String (List Finding) := do
      ++
      refusalFindings "the detach supplied with the session that has ended"
         SpecAMQP.Client.Session.illegalStateCondition lateDetach
+     ++
+     [ checked "the peer end leaves the second session in endRcvd"
+         (if arrived.status == .endRcvd then .ok (statusName arrived.status)
+          else .error s!"the session is {statusName arrived.status}") ]
+     ++
+     refusalFindings "the attach supplied with the session the peer has ended"
+        SpecAMQP.Client.Session.illegalStateCondition endAttach
+     ++
+     refusalFindings "the detach supplied with the session the peer has ended"
+        SpecAMQP.Client.Session.illegalStateCondition endDetach
      ++
      refusalFindings "the attach supplied with a session on another channel"
         SpecAMQP.Client.Session.illegalStateCondition foreign)
@@ -894,18 +1071,22 @@ def identitySteps : Except String (List Finding) := do
     match SpecAMQP.Client.Session.Session.new identityChannel with
     | .ok session => .ok session
     | .error refusal => .error s!"the caller's session was refused: {refusal.message}"
-  let (begun, _) ←
+  let (begun, beginEffects) ←
     match offer session (.begin beginNextOutgoingId beginIncomingWindow beginOutgoingWindow) with
     | .ok result => .ok result
     | .error refusal => .error s!"the begin request was refused: {refusal.message}"
+  let beginOctets ← singleFrame beginEffects
+  let (peerAfterBegin, _) ← accept SpecAMQP.Spec.Session.Session.initial beginOctets
   let link := SpecAMQP.Client.Link.Link.new begun
   let (senderLink, senderEffects) ←
     match offerLink begun link
         (.attach identityName .sender linkInitialDeliveryCount) with
     | .ok result => .ok result
     | .error refusal => .error s!"the sender attach was refused: {refusal.message}"
-  let senderFrame ← readOneFrame (← linkSingleFrame senderEffects)
+  let senderOctets ← linkSingleFrame senderEffects
+  let senderFrame ← readOneFrame senderOctets
   let senderHandle ← parsedNat senderFrame "attach" "handle"
+  let senderAccept := accept peerAfterBegin senderOctets
   let duplicate := offerLink begun senderLink
     (.attach identityName .sender linkInitialDeliveryCount)
   let afterDuplicate :=
@@ -916,8 +1097,13 @@ def identitySteps : Except String (List Finding) := do
     match offerLink begun afterDuplicate (.attach identityName .receiver 0) with
     | .ok result => .ok result
     | .error refusal => .error s!"the opposite-role attach was refused: {refusal.message}"
-  let receiverFrame ← readOneFrame (← linkSingleFrame receiverEffects)
+  let receiverOctets ← linkSingleFrame receiverEffects
+  let receiverFrame ← readOneFrame receiverOctets
   let receiverHandle ← parsedNat receiverFrame "attach" "handle"
+  let secondAccept :=
+    match senderAccept with
+    | .ok (peerAfterSender, _) => accept peerAfterSender receiverOctets
+    | .error message => .error message
   let (afterFirst, firstEffects) ←
     match offerLink begun bothLink (.detach identityName) with
     | .ok result => .ok result
@@ -937,11 +1123,15 @@ def identitySteps : Except String (List Finding) := do
              if octets.size > 0 then .ok s!"{octets.size} octets"
              else .error "the emitted frame buffer is empty"
          | .error message => .error message),
-      checked "the first attach declares the sender role"
+      checked "the sender attach frame binds the caller's name, sender role and handle"
         (do
+          let name ← parsedString senderFrame "attach" "name"
           let bit ← parsedBool senderFrame "attach" "role"
-          if bit == roleBool .sender then .ok "sender"
-          else .error s!"the attach's role bit is {bit}, and the sender bit was expected"),
+          if name ≠ identityName then
+            .error s!"the sender attach names {name}, and {identityName} was requested"
+          else if bit ≠ roleBool .sender then
+            .error s!"the attach's role bit is {bit}, and the sender bit was expected"
+          else .ok s!"{name}, sender, handle {senderHandle}"),
       checked "a second attach with the same name and role is refused"
         (match duplicate with
          | .error refusal => .ok refusal.message
@@ -977,11 +1167,28 @@ def identitySteps : Except String (List Finding) := do
          else
            .error s!"the link names \
              {(SpecAMQP.Client.Link.Link.localNames bothLink).length} entries"),
-      checked "the opposite-role attach declares the receiver role"
+      checked "the receiver attach frame binds the caller's name, receiver role and handle"
         (do
+          let name ← parsedString receiverFrame "attach" "name"
           let bit ← parsedBool receiverFrame "attach" "role"
-          if bit == roleBool .receiver then .ok "receiver"
-          else .error s!"the attach's role bit is {bit}, and the receiver bit was expected"),
+          if name ≠ identityName then
+            .error s!"the receiver attach names {name}, and {identityName} was requested"
+          else if bit ≠ roleBool .receiver then
+            .error s!"the attach's role bit is {bit}, and the receiver bit was expected"
+          else .ok s!"{name}, receiver, handle {receiverHandle}"),
+      checked "the two opposite-role attach frames carry distinct handles"
+        (if senderHandle == receiverHandle then
+           .error s!"the sender attach names handle {senderHandle}, and the receiver attach \
+             names the same handle {receiverHandle}"
+         else .ok s!"handles {senderHandle} and {receiverHandle}"),
+      checked "the loopback peer accepts the first actual attach frame"
+        (match senderAccept with
+         | .ok _ => .ok s!"handle {senderHandle}"
+         | .error message => .error message),
+      checked "the loopback peer accepts the second actual attach frame"
+        (match secondAccept with
+         | .ok _ => .ok s!"handle {receiverHandle}"
+         | .error message => .error message),
       checked "the first detach selects the newest attach's handle"
         (if firstHandle == receiverHandle then .ok s!"handle {firstHandle}"
          else
@@ -998,96 +1205,448 @@ def identitySteps : Except String (List Finding) := do
            .error s!"the link still names \
              {SpecAMQP.Client.Link.Link.localNames afterSecond |>.length} entries") ]
 
-/-! ### Inbound link frames belong to the link's session channel -/
+/-! ### Inbound link frames belong to the mapped peer channel, not the link's own channel -/
 
-/-- The channel the session is on, the channel its foreign frames claim, and the handles
-and names those frames carry. -/
+/-- The channel the caller's session is on, the different channel its peer speaks on, and
+the name and handle the peer's attach carries. A detach naming a handle other than the
+parsed one sits between the attach and the detach that names it, so the accepted table
+entry is bound to the handle the attach carried rather than to its name alone. -/
 def boundaryChannel : Nat := 17
-def foreignChannel : Nat := 18
-def boundaryPeerName : String := "remote-same"
-def foreignPeerName : String := "remote-foreign"
+def boundaryPeerChannel : Nat := 18
+def boundaryPeerName : String := "remote-mapped"
 def boundaryHandle : Nat := 4
-def foreignHandle : Nat := 6
 
-/-- A same-channel peer attach is accepted; then a complete attach and a complete detach
-on another channel are each refused with the non-closing framing-error and leave the
-table, including the same-channel link, unchanged. -/
+/-- A peer begin on a channel other than the caller's maps that channel, and an attach on
+it is accepted under the peer's name. A detach on that channel naming a distinct handle
+leaves the accepted entry in place, and a detach naming the handle the attach parsed
+removes exactly that entry. Both detaches are written on the mapped channel the attach
+arrived on, so their parsed channels are the mapping's and not the caller's own. -/
 def channelBoundarySteps : Except String (List Finding) := do
-  let session ←
-    match SpecAMQP.Client.Session.Session.new boundaryChannel with
-    | .ok session => .ok session
-    | .error refusal => .error s!"the caller's session was refused: {refusal.message}"
-  let (begun, _) ←
-    match offer session (.begin beginNextOutgoingId beginIncomingWindow beginOutgoingWindow) with
-    | .ok result => .ok result
-    | .error refusal => .error s!"the begin request was refused: {refusal.message}"
-  let link := SpecAMQP.Client.Link.Link.new begun
-  let sameBody ← peerAttachBody boundaryPeerName boundaryHandle
-  let sameOctets ← peerOctets boundaryChannel sameBody
-  let (accepted, sameEffects) ←
-    match deliverLink begun link sameOctets with
-    | .ok result => .ok result
-    | .error refusal => .error s!"the client refused the same-channel attach: {refusal.message}"
-  let foreignAttachBody ← peerAttachBody foreignPeerName foreignHandle
-  let foreignAttachOctets ← peerOctets foreignChannel foreignAttachBody
-  let foreignAttach := deliverLink begun accepted foreignAttachOctets
-  let foreignDetachBody ← peerDetachBody foreignHandle
-  let foreignDetachOctets ← peerOctets foreignChannel foreignDetachBody
-  let foreignDetach := deliverLink begun accepted foreignDetachOctets
+  let (mapped, peerBeginFrame) ←
+    mappedCallerSession boundaryChannel boundaryPeerChannel boundaryChannel
+  let link := SpecAMQP.Client.Link.Link.new mapped
+  let body ← peerAttachBody boundaryPeerName boundaryHandle
+  let octets ← peerOctets boundaryPeerChannel body
+  let frame ← readOneFrame octets
+  let handle ← parsedNat frame "attach" "handle"
+  let accepted := deliverLink mapped link octets
+  let acceptedLink := retainedLink link accepted
+  let otherHandle := handle + 1
+  let otherBody ← peerDetachBody otherHandle
+  let otherOctets ← peerOctets boundaryPeerChannel otherBody
+  let otherFrame ← readOneFrame otherOctets
+  let otherDetachHandle ← parsedNat otherFrame "detach" "handle"
+  let otherDetach := deliverLink mapped acceptedLink otherOctets
+  let afterOther := retainedLink acceptedLink otherDetach
+  let matchedBody ← peerDetachBody handle
+  let matchedOctets ← peerOctets boundaryPeerChannel matchedBody
+  let matchedFrame ← readOneFrame matchedOctets
+  let matchedDetachHandle ← parsedNat matchedFrame "detach" "handle"
+  let matchedDetach := deliverLink mapped afterOther matchedOctets
+  let afterMatched := retainedLink afterOther matchedDetach
   .ok
-    ([ checked "the same-channel peer attach is accepted under the peer's name"
-         (if SpecAMQP.Client.Link.Link.peerNames accepted == [boundaryPeerName] then
-            .ok boundaryPeerName
+    [ checked "the peer begin arrives on a channel other than the caller's own"
+        (if peerBeginFrame.channel == boundaryPeerChannel &&
+            boundaryPeerChannel ≠ boundaryChannel then
+           .ok s!"channel {peerBeginFrame.channel}"
+         else
+           .error s!"the peer begin carries channel {peerBeginFrame.channel}, and channel \
+             {boundaryPeerChannel} was expected for local channel {boundaryChannel}"),
+      checked "the peer begin maps the channel it arrived on"
+        (match SpecAMQP.Client.Session.Session.incomingChannel mapped with
+         | some channel =>
+             if channel == peerBeginFrame.channel then .ok s!"channel {channel}"
+             else
+               .error s!"the session maps channel {channel}, and the peer begin carries \
+                 channel {peerBeginFrame.channel}"
+         | none => .error "the peer begin was not mapped"),
+      checked "an attach on the mapped incoming channel is accepted"
+        (match accepted with
+         | .ok _ => .ok s!"channel {boundaryPeerChannel}"
+         | .error refusal =>
+             .error s!"the attach on the mapped incoming channel was refused: \
+               {refusal.condition} {refusal.message}"),
+      checked "the accepted peer attach is in the link table under the peer's name"
+        (if SpecAMQP.Client.Link.Link.peerNames acceptedLink == [boundaryPeerName] then
+           .ok boundaryPeerName
+         else
+           .error s!"the link names \
+             {SpecAMQP.Client.Link.Link.peerNames acceptedLink |>.length} peer link(s)"),
+      checked "the attach and both detaches are written on the mapped incoming channel"
+        (if frame.channel == boundaryPeerChannel &&
+            otherFrame.channel == boundaryPeerChannel &&
+            matchedFrame.channel == boundaryPeerChannel then
+           .ok s!"channel {boundaryPeerChannel}"
+         else
+           .error s!"the attach carries channel {frame.channel}, the distinct-handle \
+             detach carries channel {otherFrame.channel}, and the parsed-handle detach \
+             carries channel {matchedFrame.channel}, and channel {boundaryPeerChannel} \
+             was expected for all three"),
+      checked "a detach with a distinct handle leaves the accepted peer link in the table"
+        (match otherDetach with
+         | .error refusal =>
+             .error s!"the distinct-handle detach was refused: {refusal.condition} \
+               {refusal.message}"
+         | .ok _ =>
+             if otherDetachHandle == handle then
+               .error s!"the distinct-handle detach carries handle {otherDetachHandle}, the \
+                 same as the attach's handle {handle}, so it does not name a distinct handle"
+             else if SpecAMQP.Client.Link.Link.peerNames afterOther == [boundaryPeerName] then
+               .ok s!"handle {otherDetachHandle} left {boundaryPeerName} in place"
+             else
+               .error s!"the distinct-handle detach carries handle {otherDetachHandle}, the \
+                 attach carries handle {handle}, and the table names \
+                 {SpecAMQP.Client.Link.Link.peerNames afterOther}"),
+      checked "a detach with the parsed attach handle removes exactly the accepted name"
+        (match matchedDetach with
+         | .error refusal =>
+             .error s!"the parsed-handle detach was refused: {refusal.condition} \
+               {refusal.message}"
+         | .ok _ =>
+             if matchedDetachHandle ≠ handle then
+               .error s!"the parsed-handle detach carries handle {matchedDetachHandle}, and \
+                 the attach carries handle {handle}, so it does not name the attach's handle"
+             else if SpecAMQP.Client.Link.Link.peerNames afterOther == [boundaryPeerName] &&
+                 SpecAMQP.Client.Link.Link.peerNames afterMatched == [] then
+               .ok s!"handle {matchedDetachHandle} removed {boundaryPeerName}"
+             else
+               .error s!"the parsed-handle detach carries handle {matchedDetachHandle}, the \
+                 attach carries handle {handle}, and the table named \
+                 {SpecAMQP.Client.Link.Link.peerNames afterOther} before the parsed-handle \
+                 detach and {SpecAMQP.Client.Link.Link.peerNames afterMatched} after it") ]
+
+/-! ### Inbound link events obey the session's receive permission
+
+The session's mapping is the first gate: an inbound attach or detach is this table's to
+answer only on the channel a peer begin mapped, and a session with no mapping refuses it
+as a non-closing framing error before the table is consulted. Once a matching mapping
+exists, the mapped and mapped-`endSent` states may receive; every refusal leaves the
+effects and the peer-link table exactly as they were.
+-/
+
+/-- The channel the caller's session is on, which is also the mapped incoming channel in
+the positive controls, the fresh handle a refused attach sends, and the names and handles
+the positive attaches use. -/
+def matrixChannel : Nat := 31
+def matrixPeerChannel : Nat := matrixChannel
+def matrixPeerName : String := "matrix-live"
+def matrixHandle : Nat := 6
+def matrixFreshName : String := "matrix-fresh"
+def matrixFreshHandle : Nat := 9
+def matrixSecondName : String := "matrix-second"
+def matrixSecondHandle : Nat := 10
+def matrixSentName : String := "matrix-sent"
+def matrixSentHandle : Nat := 11
+def matrixForeignName : String := "matrix-foreign"
+
+/-- A mapped session and a link that has accepted one peer attach on the mapped channel.
+The returned handle is the one the peer's attach frame carried, so the refused detach is
+built from the value the frame holds rather than one typed here. -/
+def primedPeerLink (name : String) (handle : Nat) :
+    Except String (ClientSession × ClientLink × Nat) := do
+  let (mapped, _) ← mappedCallerSession matrixChannel matrixPeerChannel matrixChannel
+  let link := SpecAMQP.Client.Link.Link.new mapped
+  let body ← peerAttachBody name handle
+  let octets ← peerOctets matrixPeerChannel body
+  let frame ← readOneFrame octets
+  let parsedHandle ← parsedNat frame "attach" "handle"
+  let (accepted, _) ←
+    match deliverLink mapped link octets with
+    | .ok result => .ok result
+    | .error refusal => .error s!"the primed peer attach was refused: {refusal.message}"
+  .ok (mapped, accepted, parsedHandle)
+
+/-- The findings for one session state that holds no matching incoming mapping: a
+fresh-handle attach and a live-handle detach are each refused with the wire condition and
+the illegalState class, the refusals emit nothing, the fresh attach adds no table entry,
+and the live handle's peer-link marker is present before and after the refused detach. -/
+def receiveStateRefusalFindings (stateLabel : String) (session : ClientSession)
+    (primed : ClientLink) (attachOctets detachOctets : Octets) : List Finding :=
+  let attach := deliverLink session primed attachOctets
+  let detach := deliverLink session primed detachOctets
+  let namesBefore := SpecAMQP.Client.Link.Link.peerNames primed
+  let namesAfterAttach :=
+    SpecAMQP.Client.Link.Link.peerNames (retainedLink primed attach)
+  let namesAfterDetach :=
+    SpecAMQP.Client.Link.Link.peerNames (retainedLink primed detach)
+  refusalFindings s!"{stateLabel}'s fresh-handle attach"
+      SpecAMQP.Spec.Session.wireCondition attach
+  ++
+  [ checked s!"{stateLabel}'s fresh-handle attach leaves the peer-link table unchanged"
+      (if namesAfterAttach == namesBefore then
+         .ok s!"{namesBefore.length} peer link(s)"
+       else
+         .error s!"the attach changed the table from {namesBefore} to {namesAfterAttach}") ]
+  ++
+  refusalFindings s!"{stateLabel}'s live-handle detach"
+      SpecAMQP.Spec.Session.wireCondition detach
+  ++
+  [ checked s!"{stateLabel} holds the live handle's peer link before the refused detach"
+      (if namesBefore == [matrixPeerName] then .ok matrixPeerName
+       else .error s!"the primed table names {namesBefore}"),
+    checked s!"{stateLabel} keeps the live handle's peer link after the refused detach"
+      (if namesAfterDetach == [matrixPeerName] then .ok matrixPeerName
+       else
+         .error s!"the detach changed the table from {namesBefore} to {namesAfterDetach}") ]
+
+/-- A mapped session with `incomingChannel = matrixPeerChannel = matrixChannel` accepts a
+peer attach and a peer detach on that channel, and the refused detach uses the live handle
+the accepted attach carried. Under `.endSent` without a mapping, under `.beginSent` with
+no peer begin, under `.unmapped`, and under `.endRcvd` the fresh-handle attach and the
+live-handle detach are refused with `framing-error`/`illegalState`, no effects, and no
+table change. A mapped `.endSent` retains its mapping and accepts both operations. Foreign
+frames carry `matrixPeerChannel + 1` while the mapping names `matrixPeerChannel`, in the
+mapped and mapped-`endSent` states, and are refused with the marker retained. -/
+def receiveStateMatrixSteps : Except String (List Finding) := do
+  let freshAttachBody ← peerAttachBody matrixFreshName matrixFreshHandle
+  let freshAttachOctets ← peerOctets matrixPeerChannel freshAttachBody
+  let foreignChannel := matrixPeerChannel + 1
+  let foreignAttachBody ← peerAttachBody matrixForeignName matrixFreshHandle
+  let foreignAttachOctets ← peerOctets foreignChannel foreignAttachBody
+  let foreignFrame ← readOneFrame foreignAttachOctets
+  let foreignDetachBody ← peerDetachBody matrixHandle
+  let foreignDetachOctets ← peerOctets foreignChannel foreignDetachBody
+  let (mapped, _) ←
+    mappedCallerSession matrixChannel matrixPeerChannel matrixChannel
+  let mappedLink := SpecAMQP.Client.Link.Link.new mapped
+  let liveAttachBody ← peerAttachBody matrixPeerName matrixHandle
+  let liveAttachOctets ← peerOctets matrixPeerChannel liveAttachBody
+  let liveAttachFrame ← readOneFrame liveAttachOctets
+  let liveAttachHandle ← parsedNat liveAttachFrame "attach" "handle"
+  let liveAttach := deliverLink mapped mappedLink liveAttachOctets
+  let attached := retainedLink mappedLink liveAttach
+  let liveDetachBody ← peerDetachBody liveAttachHandle
+  let liveDetachOctets ← peerOctets matrixPeerChannel liveDetachBody
+  let liveDetach := deliverLink mapped attached liveDetachOctets
+  let detached := retainedLink attached liveDetach
+  let reattach := deliverLink mapped detached liveAttachOctets
+  let primed := retainedLink detached reattach
+  let (sentMapped, _) ←
+    mappedCallerSession matrixChannel matrixPeerChannel matrixChannel
+  let sentLink := SpecAMQP.Client.Link.Link.new sentMapped
+  let sentAttachBody ← peerAttachBody matrixSentName matrixSentHandle
+  let sentAttachOctets ← peerOctets matrixPeerChannel sentAttachBody
+  let sentAttach := deliverLink sentMapped sentLink sentAttachOctets
+  let sentAttached := retainedLink sentLink sentAttach
+  let (endSentSession, _) ←
+    match offer sentMapped .end_ with
+    | .ok result => .ok result
+    | .error refusal => .error s!"the mapped session's end was refused: {refusal.message}"
+  let secondAttachBody ← peerAttachBody matrixSecondName matrixSecondHandle
+  let secondAttachOctets ← peerOctets matrixPeerChannel secondAttachBody
+  let secondAttach := deliverLink endSentSession sentAttached secondAttachOctets
+  let secondAttached := retainedLink sentAttached secondAttach
+  let secondDetachBody ← peerDetachBody matrixSecondHandle
+  let secondDetachOctets ← peerOctets matrixPeerChannel secondDetachBody
+  let secondDetach := deliverLink endSentSession secondAttached secondDetachOctets
+  let afterSecondDetach := retainedLink secondAttached secondDetach
+  let sentForeignAttach := deliverLink endSentSession afterSecondDetach foreignAttachOctets
+  let sentForeignDetachBody ← peerDetachBody matrixSentHandle
+  let sentForeignDetachOctets ← peerOctets foreignChannel sentForeignDetachBody
+  let sentForeignDetach := deliverLink endSentSession afterSecondDetach sentForeignDetachOctets
+  let (_, unmappedPrimed, unmappedHandle) ← primedPeerLink matrixPeerName matrixHandle
+  let unmappedSession ←
+    match SpecAMQP.Client.Session.Session.new matrixChannel with
+    | .ok session => .ok session
+    | .error refusal => .error s!"the caller's unmapped session was refused: {refusal.message}"
+  let unmappedDetachBody ← peerDetachBody unmappedHandle
+  let unmappedDetachOctets ← peerOctets matrixPeerChannel unmappedDetachBody
+  let begunOnly ← begunSession matrixChannel
+  let (_, begunPrimed, begunHandle) ← primedPeerLink matrixPeerName matrixHandle
+  let begunDetachBody ← peerDetachBody begunHandle
+  let begunDetachOctets ← peerOctets matrixPeerChannel begunDetachBody
+  let (endRcvdMapped, endRcvdPrimed, endRcvdHandle) ←
+    primedPeerLink matrixPeerName matrixHandle
+  let peerEnd ← peerEndBody
+  let peerEndOctets ← peerOctets matrixPeerChannel peerEnd
+  let (endRcvdSession, _) ←
+    match deliverToSession endRcvdMapped peerEndOctets with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the client refused the peer end on the mapped channel: {refusal.message}"
+  let endRcvdDetachBody ← peerDetachBody endRcvdHandle
+  let endRcvdDetachOctets ← peerOctets matrixPeerChannel endRcvdDetachBody
+  let endedStarted ← begunSession matrixChannel
+  let (endedOnly, _) ←
+    match offer endedStarted .end_ with
+    | .ok result => .ok result
+    | .error refusal => .error s!"the begun session's end was refused: {refusal.message}"
+  let (_, endedPrimed, endedHandle) ← primedPeerLink matrixPeerName matrixHandle
+  let endedDetachBody ← peerDetachBody endedHandle
+  let endedDetachOctets ← peerOctets matrixPeerChannel endedDetachBody
+  .ok
+    ([ checked "the positive session maps the caller's local channel as its incoming channel"
+         (if SpecAMQP.Client.Session.Session.incomingChannel mapped == some matrixPeerChannel &&
+             matrixPeerChannel == matrixChannel then
+            .ok s!"channel {matrixPeerChannel}"
+          else
+            .error s!"the session maps \
+              {repr (SpecAMQP.Client.Session.Session.incomingChannel mapped)} and the \
+              peer channel is {matrixPeerChannel}"),
+       checked "an attach on the mapped channel is accepted"
+         (match liveAttach with
+          | .ok _ => .ok matrixPeerName
+          | .error refusal =>
+              .error s!"the attach on the mapped channel was refused: {refusal.condition} \
+                {refusal.message}"),
+       checked "the accepted attach is in the peer-link table under the peer's name"
+         (if SpecAMQP.Client.Link.Link.peerNames attached == [matrixPeerName] then
+            .ok matrixPeerName
+          else
+            .error s!"the link names {SpecAMQP.Client.Link.Link.peerNames attached}"),
+       checked "the accepted attach carries the parsed live handle"
+         (if liveAttachHandle == matrixHandle then .ok s!"handle {liveAttachHandle}"
+          else
+            .error s!"the attach names handle {liveAttachHandle}, and {matrixHandle} was \
+              expected"),
+       checked "a detach naming the live handle is accepted on the mapped channel"
+         (match liveDetach with
+          | .ok _ => .ok s!"handle {liveAttachHandle}"
+          | .error refusal =>
+              .error s!"the live-handle detach was refused: {refusal.condition} \
+                {refusal.message}"),
+       checked "the accepted detach removes the peer link from the table"
+         (if SpecAMQP.Client.Link.Link.peerNames detached == [] then .ok "no peer links"
+          else .error s!"the link names {SpecAMQP.Client.Link.Link.peerNames detached}"),
+       checked "the reattached peer link is present for the foreign-channel controls"
+         (if SpecAMQP.Client.Link.Link.peerNames primed == [matrixPeerName] then
+            .ok matrixPeerName
+          else .error s!"the link names {SpecAMQP.Client.Link.Link.peerNames primed}"),
+       checked "the foreign frame carries the channel after the mapped one"
+         (if foreignFrame.channel == foreignChannel &&
+             foreignChannel ≠ matrixPeerChannel &&
+             SpecAMQP.Client.Session.Session.incomingChannel mapped == some matrixPeerChannel
+           then
+            .ok s!"frame {foreignFrame.channel}, mapped {matrixPeerChannel}"
+          else
+            .error s!"the foreign frame carries channel {foreignFrame.channel}, and the \
+              session maps {repr (SpecAMQP.Client.Session.Session.incomingChannel mapped)}") ]
+     ++
+     refusalFindings "the mapped session's foreign-channel attach"
+        SpecAMQP.Spec.Session.wireCondition
+        (deliverLink mapped primed foreignAttachOctets)
+     ++
+     nonClosingRefusalFindings "the mapped session's foreign-channel attach"
+        (deliverLink mapped primed foreignAttachOctets)
+     ++
+     [ checked "the mapped session's foreign-channel attach leaves the table unchanged"
+         (if SpecAMQP.Client.Link.Link.peerNames
+               (retainedLink primed (deliverLink mapped primed foreignAttachOctets)) ==
+             [matrixPeerName] then
+            .ok matrixPeerName
           else
             .error s!"the link names \
-              {SpecAMQP.Client.Link.Link.peerNames accepted |>.length} peer link(s)"),
-       checked "the same-channel peer attach emits no application effects"
-         (if sameEffects.isEmpty then .ok "no effects"
-          else .error s!"{sameEffects.length} effect(s) were emitted") ]
+              {SpecAMQP.Client.Link.Link.peerNames
+                (retainedLink primed (deliverLink mapped primed foreignAttachOctets))}") ]
      ++
-     refusalFindings "the foreign-channel attach" framingErrorCondition foreignAttach
+     refusalFindings "the mapped session's foreign-channel detach"
+        SpecAMQP.Spec.Session.wireCondition
+        (deliverLink mapped primed foreignDetachOctets)
      ++
-     [ checked "the foreign-channel attach leaves the link table unchanged"
-         (match foreignAttach with
-          | .error _ =>
-              if SpecAMQP.Client.Link.Link.peerNames accepted == [boundaryPeerName] then
-                .ok boundaryPeerName
-              else
-                .error s!"the link names \
-                  {SpecAMQP.Client.Link.Link.peerNames accepted |>.length} peer link(s)"
-          | .ok (link, _) =>
-              .error s!"the foreign-channel attach was accepted and the link names \
-                {SpecAMQP.Client.Link.Link.peerNames link |>.length} peer link(s)"),
-       checked "the foreign-channel attach refusal does not close the connection"
-         (match foreignAttach with
+     nonClosingRefusalFindings "the mapped session's foreign-channel detach"
+        (deliverLink mapped primed foreignDetachOctets)
+     ++
+     [ checked "the mapped session's foreign-channel detach keeps the live handle's marker"
+         (if SpecAMQP.Client.Link.Link.peerNames
+               (retainedLink primed (deliverLink mapped primed foreignDetachOctets)) ==
+             [matrixPeerName] then
+            .ok matrixPeerName
+          else .error "the foreign-channel detach changed the peer-link table") ]
+     ++
+     [ checked "the mapped endSent session keeps its incoming channel"
+         (if endSentSession.status == .endSent &&
+             SpecAMQP.Client.Session.Session.incomingChannel endSentSession ==
+               some matrixPeerChannel then
+            .ok s!"endSent on channel {matrixPeerChannel}"
+          else
+            .error s!"the session is {statusName endSentSession.status} with mapping \
+              {repr (SpecAMQP.Client.Session.Session.incomingChannel endSentSession)}"),
+       checked "the mapped endSent session accepts an attach on the mapped channel"
+         (match secondAttach with
+          | .ok _ => .ok matrixSecondName
           | .error refusal =>
-              if refusal.closesChannel then
-                .error "the framing-error refusal closes the connection"
-              else .ok "the connection stays open"
-          | .ok _ =>
-              .error "the foreign-channel attach was accepted, so no refusal was reported") ]
-     ++
-     refusalFindings "the foreign-channel detach" framingErrorCondition foreignDetach
-     ++
-     [ checked "the foreign-channel detach leaves the same-channel link attached"
-         (match foreignDetach with
-          | .error _ =>
-              if SpecAMQP.Client.Link.Link.peerNames accepted == [boundaryPeerName] then
-                .ok boundaryPeerName
-              else
-                .error s!"the link names \
-                  {SpecAMQP.Client.Link.Link.peerNames accepted |>.length} peer link(s)"
-          | .ok (link, _) =>
-              .error s!"the foreign-channel detach was accepted and the link names \
-                {SpecAMQP.Client.Link.Link.peerNames link |>.length} peer link(s)"),
-       checked "the foreign-channel detach refusal does not close the connection"
-         (match foreignDetach with
+              .error s!"the endSent attach was refused: {refusal.condition} {refusal.message}"),
+       checked "the endSent attach is in the table above the first peer link"
+         (if SpecAMQP.Client.Link.Link.peerNames secondAttached ==
+             [matrixSecondName, matrixSentName] then
+            .ok s!"{matrixSecondName}, {matrixSentName}"
+          else .error s!"the link names {SpecAMQP.Client.Link.Link.peerNames secondAttached}"),
+       checked "the mapped endSent session accepts a detach of the live handle"
+         (match secondDetach with
+          | .ok _ => .ok s!"handle {matrixSecondHandle}"
           | .error refusal =>
-              if refusal.closesChannel then
-                .error "the framing-error refusal closes the connection"
-              else .ok "the connection stays open"
-          | .ok _ =>
-              .error "the foreign-channel detach was accepted, so no refusal was reported") ])
+              .error s!"the endSent detach was refused: {refusal.condition} {refusal.message}"),
+       checked "the endSent detach leaves the first peer link in the table"
+         (if SpecAMQP.Client.Link.Link.peerNames afterSecondDetach == [matrixSentName] then
+            .ok matrixSentName
+          else
+            .error s!"the link names \
+              {SpecAMQP.Client.Link.Link.peerNames afterSecondDetach}") ]
+     ++
+     refusalFindings "the mapped endSent session's foreign-channel attach"
+        SpecAMQP.Spec.Session.wireCondition sentForeignAttach
+     ++
+     nonClosingRefusalFindings "the mapped endSent session's foreign-channel attach"
+        sentForeignAttach
+     ++
+     [ checked "the endSent foreign-channel attach leaves the table unchanged"
+         (if SpecAMQP.Client.Link.Link.peerNames
+               (retainedLink afterSecondDetach sentForeignAttach) == [matrixSentName] then
+            .ok matrixSentName
+          else .error "the endSent foreign-channel attach changed the peer-link table") ]
+     ++
+     refusalFindings "the mapped endSent session's foreign-channel detach"
+        SpecAMQP.Spec.Session.wireCondition sentForeignDetach
+     ++
+     nonClosingRefusalFindings "the mapped endSent session's foreign-channel detach"
+        sentForeignDetach
+     ++
+     [ checked "the endSent foreign-channel detach keeps the live handle's marker"
+         (if SpecAMQP.Client.Link.Link.peerNames
+               (retainedLink afterSecondDetach sentForeignDetach) == [matrixSentName] then
+            .ok matrixSentName
+          else .error "the endSent foreign-channel detach changed the peer-link table") ]
+     ++
+     [ checked "the unmapped state has no incoming channel"
+         (if SpecAMQP.Client.Session.Session.incomingChannel unmappedSession == none then
+            .ok "no incoming channel"
+          else .error "the unmapped session maps an incoming channel") ]
+     ++
+     receiveStateRefusalFindings "the unmapped state" unmappedSession unmappedPrimed
+        freshAttachOctets unmappedDetachOctets
+     ++
+     [ checked "the beginSent-only state is beginSent with no incoming channel"
+         (if begunOnly.status == .beginSent &&
+             SpecAMQP.Client.Session.Session.incomingChannel begunOnly == none then
+            .ok (statusName begunOnly.status)
+          else
+            .error s!"the session is {statusName begunOnly.status} with mapping \
+              {repr (SpecAMQP.Client.Session.Session.incomingChannel begunOnly)}") ]
+     ++
+     receiveStateRefusalFindings "the beginSent-only state" begunOnly begunPrimed
+        freshAttachOctets begunDetachOctets
+     ++
+     [ checked "the peer-ended state is endRcvd with no incoming channel"
+         (if endRcvdSession.status == .endRcvd &&
+             SpecAMQP.Client.Session.Session.incomingChannel endRcvdSession == none then
+            .ok (statusName endRcvdSession.status)
+          else
+            .error s!"the session is {statusName endRcvdSession.status} with mapping \
+              {repr (SpecAMQP.Client.Session.Session.incomingChannel endRcvdSession)}") ]
+     ++
+     receiveStateRefusalFindings "the endRcvd state" endRcvdSession endRcvdPrimed
+        freshAttachOctets endRcvdDetachOctets
+     ++
+     [ checked "the locally ended state is endSent with no incoming channel"
+         (if endedOnly.status == .endSent &&
+             SpecAMQP.Client.Session.Session.incomingChannel endedOnly == none then
+            .ok (statusName endedOnly.status)
+          else
+            .error s!"the session is {statusName endedOnly.status} with mapping \
+              {repr (SpecAMQP.Client.Session.Session.incomingChannel endedOnly)}") ]
+     ++
+     receiveStateRefusalFindings "the endSent-without-mapping state" endedOnly endedPrimed
+        freshAttachOctets endedDetachOctets)
 
 /-- the link's second attach reuses a live remote handle. -/
 def remoteHandleReuseFindings : List Finding :=
@@ -1131,6 +1690,13 @@ def channelBoundaryFindings : List Finding :=
       [failed "the client refuses link frames from another channel" message]
   | .ok findings => findings
 
+/-- inbound link events obey the session's receive permission. -/
+def receiveStateMatrixFindings : List Finding :=
+  match receiveStateMatrixSteps with
+  | .error message =>
+      [failed "inbound link events obey the session's receive permission" message]
+  | .ok findings => findings
+
 /-! ### A peer begin maps the channel its session's peer speaks on -/
 
 /-- The channel the caller creates its session on, the channel the peer's begin arrives
@@ -1140,35 +1706,6 @@ than the caller's, so a client that consulted it would refuse a begin the specif
 def mappingChannel : Nat := 21
 def mappingPeerChannel : Nat := 22
 def mappingClaimedRemote : Nat := 23
-
-/-- Begin a session through the caller boundary, as each scenario below starts. -/
-def begunSession (channel : Nat) : Except String ClientSession := do
-  let session ←
-    match SpecAMQP.Client.Session.Session.new channel with
-    | .ok session => .ok session
-    | .error refusal => .error s!"the caller's session was refused: {refusal.message}"
-  let (begun, _) ←
-    match offer session (.begin beginNextOutgoingId beginIncomingWindow beginOutgoingWindow) with
-    | .ok result => .ok result
-    | .error refusal => .error s!"the begin request was refused: {refusal.message}"
-  .ok begun
-
-/-- A peer begin body: the `remote-channel` it claims, then the three mandatory fields in
-their declared order. -/
-def peerBeginBody (remoteChannel : Nat) :
-    Except String SpecAMQP.Spec.Codec.Value :=
-  performativeBody "begin"
-    [.ushort remoteChannel, .uint beginNextOutgoingId, .uint beginIncomingWindow,
-     .uint beginOutgoingWindow]
-
-/-- A peer end body: no mandatory field, and the optional error omitted. -/
-def peerEndBody : Except String SpecAMQP.Spec.Codec.Value :=
-  performativeBody "end" []
-
-/-- Hand one inbound buffer to a client session, as its channel does. -/
-def deliverToSession (session : ClientSession) (octets : Octets) :
-    Except ClientRefusal (ClientSession × List (Effect ClientNotification)) :=
-  SpecAMQP.Client.Session.Session.step session (Event.octets octets)
 
 /-- The peer begin's channel is the channel the caller's session reports as its incoming
 channel, and the begin's differing `remote-channel` is not a refusal. -/
@@ -1504,12 +2041,159 @@ def peerEndedCompletionFindings : List Finding :=
       [failed "the caller's local end completes a session its peer has ended" message]
   | .ok findings => findings
 
+/-! ### A peer begin is refused once the session is past its begin
+
+A peer's begin answers one locally initiated begin. Once that answer has been taken, a
+second peer begin is not a transition this layer has: the specification refuses it with
+the `illegal-state` condition and the `illegalState` class while keeping the session it
+was handed. The three cases below reach `.mapped`, `.endSent`, and `.endRcvd` through the
+public begin and end operations and the peer's actual frames, then deliver a complete
+peer begin to each. `.unmapped` is not one of them: the specification accepts a peer
+begin there.
+-/
+
+/-- The local and peer channels of three independent sessions. Each session has its own
+channel pair, so a state-specific refusal cannot be attributed to a shared channel. -/
+def refusalMappedChannel : Nat := 33
+def refusalMappedPeerChannel : Nat := 34
+def refusalEndSentChannel : Nat := 35
+def refusalEndSentPeerChannel : Nat := 36
+def refusalEndRcvdChannel : Nat := 37
+def refusalEndRcvdPeerChannel : Nat := 38
+
+/-- The public tuple a caller observes of a session it holds: its lifecycle status, the
+channel it sends on, and the peer channel its received begin mapped. -/
+def sessionObservation (session : ClientSession) : ClientStatus × Nat × Option Nat :=
+  (session.status, SpecAMQP.Client.Session.Session.channel session,
+   SpecAMQP.Client.Session.Session.incomingChannel session)
+
+/-- The session a caller still holds after one step: a refused step returns no session, so
+the caller keeps the one it passed in. -/
+def retainedSession (prior : ClientSession)
+    (result : Except ClientRefusal (ClientSession × List (Effect ClientNotification))) :
+    ClientSession :=
+  match result with
+  | .ok (next, _) => next
+  | .error _ => prior
+
+/-- Begin a session on `channel` and answer it with a complete peer begin on
+`peerChannel`. The returned session is `.mapped`, and the returned octets are the peer
+begin the client accepted, available to deliver once more. -/
+def mappedSessionWithPeerBegin (channel peerChannel : Nat) :
+    Except String (ClientSession × Octets) := do
+  let begun ← begunSession channel
+  let body ← peerBeginBody channel
+  let octets ← peerOctets peerChannel body
+  let (mapped, _) ←
+    match deliverToSession begun octets with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the client refused the peer begin that maps the session: {refusal.message}"
+  .ok (mapped, octets)
+
+/-- The checks one received peer begin produces in a named session state: the refusal, its
+exact condition and reason class, and the caller's pre-action `(status, channel,
+incomingChannel)` tuple surviving the refusal. -/
+def refusedPeerBeginFindings (stateLabel : String) (session : ClientSession)
+    (octets : Octets) : List Finding :=
+  let before := sessionObservation session
+  let result := deliverToSession session octets
+  let after := sessionObservation (retainedSession session result)
+  [ checked s!"the {stateLabel} session refuses a received peer begin"
+      (match result with
+       | .error refusal => .ok refusal.message
+       | .ok _ => .error "the peer begin was accepted and returned a session"),
+    checked s!"the {stateLabel} session's peer-begin refusal is the illegal-state condition"
+      (match result with
+       | .error refusal =>
+           if refusal.condition == SpecAMQP.Client.Session.illegalStateCondition then
+             .ok refusal.condition
+           else
+             .error s!"the refusal condition is {refusal.condition}, and \
+               {SpecAMQP.Client.Session.illegalStateCondition} was expected"
+       | .ok _ =>
+           .error "the peer begin was accepted, so no refusal condition was reported"),
+    checked s!"the {stateLabel} session's peer-begin refusal has the illegalState reason class"
+      (match result with
+       | .error refusal =>
+           if refusal.reasonClass == "illegalState" then .ok refusal.reasonClass
+           else
+             .error s!"the refusal reason class is {refusal.reasonClass}, and \
+               illegalState was expected"
+       | .ok _ =>
+           .error "the peer begin was accepted, so no refusal reason class was reported"),
+    checked s!"the {stateLabel} session keeps its status, channel, and incoming channel"
+      (if after == before then
+         .ok s!"{statusName before.1}, channel {before.2.1}, mapping {repr before.2.2}"
+       else
+         .error s!"the session was {statusName before.1} on channel {before.2.1} with \
+           mapping {repr before.2.2}, and is now {statusName after.1} on channel \
+           {after.2.1} with mapping {repr after.2.2}") ]
+
+/-- Three independent sessions receive a complete peer begin after `.mapped`, `.endSent`,
+and `.endRcvd` have been reached through public operations. -/
+def peerBeginRefusalSteps : Except String (List Finding) := do
+  let (mapped, mappedPeerBegin) ←
+    mappedSessionWithPeerBegin refusalMappedChannel refusalMappedPeerChannel
+  let (beforeEndSent, endSentPeerBegin) ←
+    mappedSessionWithPeerBegin refusalEndSentChannel refusalEndSentPeerChannel
+  let (endSent, _) ←
+    match offer beforeEndSent .end_ with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the local end was refused: {refusal.condition} {refusal.message}"
+  let (beforeEndRcvd, endRcvdPeerBegin) ←
+    mappedSessionWithPeerBegin refusalEndRcvdChannel refusalEndRcvdPeerChannel
+  let endBody ← peerEndBody
+  let endOctets ← peerOctets refusalEndRcvdPeerChannel endBody
+  let (endRcvd, _) ←
+    match deliverToSession beforeEndRcvd endOctets with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the client refused the peer end on the mapped channel: {refusal.message}"
+  .ok <|
+    [ checked "the .mapped session is mapped on its peer's channel before the second peer begin"
+        (if mapped.status == .mapped &&
+            SpecAMQP.Client.Session.Session.incomingChannel mapped ==
+              some refusalMappedPeerChannel then
+           .ok s!"mapped on channel {refusalMappedPeerChannel}"
+         else
+           .error s!"the session is {statusName mapped.status} with mapping \
+             {repr (SpecAMQP.Client.Session.Session.incomingChannel mapped)}") ] ++
+    refusedPeerBeginFindings ".mapped" mapped mappedPeerBegin ++
+    [ checked "the .endSent session has ended locally and kept its mapping"
+        (if endSent.status == .endSent &&
+            SpecAMQP.Client.Session.Session.incomingChannel endSent ==
+              some refusalEndSentPeerChannel then
+           .ok s!"endSent on channel {refusalEndSentPeerChannel}"
+         else
+           .error s!"the session is {statusName endSent.status} with mapping \
+             {repr (SpecAMQP.Client.Session.Session.incomingChannel endSent)}") ] ++
+    refusedPeerBeginFindings ".endSent" endSent endSentPeerBegin ++
+    [ checked "the .endRcvd session received its peer's end on the mapping"
+        (if endRcvd.status == .endRcvd &&
+            SpecAMQP.Client.Session.Session.incomingChannel endRcvd == none then
+           .ok "endRcvd with no mapping"
+         else
+           .error s!"the session is {statusName endRcvd.status} with mapping \
+             {repr (SpecAMQP.Client.Session.Session.incomingChannel endRcvd)}") ] ++
+    refusedPeerBeginFindings ".endRcvd" endRcvd endRcvdPeerBegin
+
+/-- a peer begin is refused in the mapped and ending session states. -/
+def peerBeginRefusalFindings : List Finding :=
+  match peerBeginRefusalSteps with
+  | .error message =>
+      [failed "a peer begin is refused in the mapped and ending states" message]
+  | .ok findings => findings
+
 /-- Every check the module makes, in the order the report names them. -/
 def allFindings : List Finding :=
   lifecycleFindings ++ illegalTransitionFindings ++
   linkRoundTripFindings ++ remoteHandleReuseFindings ++ unattachedDetachFindings ++ emissionAgreementFindings ++ sessionStateFindings ++ identityFindings ++
-  channelBoundaryFindings ++ peerBeginMappingFindings ++ peerEndMappingFindings ++
-  peerEndedCompletionFindings
+  channelBoundaryFindings ++ receiveStateMatrixFindings ++ peerBeginMappingFindings ++
+  peerEndMappingFindings ++
+  peerEndedCompletionFindings ++
+  peerBeginRefusalFindings
 
 /-- Report every check, then the count, and fail the run if any check did not pass. -/
 def report (findings : List Finding) : IO UInt32 := do
@@ -1525,6 +2209,86 @@ def report (findings : List Finding) : IO UInt32 := do
     IO.Process.exit 1
 
 def main : IO UInt32 := report allFindings
+
+/-! ### The session and link representations stay sealed
+
+These declarations are compiled rather than run: they use the observations a caller has,
+and assert that the elaborator rejects a raw representation literal and a read of a field
+the public type does not expose. The expected message is the toolchain's own, so a change
+that re-exposes either representation stops this module from compiling. -/
+
+/-- The observations and constructors a caller has of a session and a link table. -/
+example (session : ClientSession) : Nat :=
+  SpecAMQP.Client.Session.Session.channel session
+
+example (session : ClientSession) : Option Nat :=
+  SpecAMQP.Client.Session.Session.incomingChannel session
+
+example (session : ClientSession) : ClientStatus :=
+  SpecAMQP.Client.Session.Session.status session
+
+example : Nat → Except ClientRefusal ClientSession :=
+  SpecAMQP.Client.Session.Session.new
+
+example (session : ClientSession) : ClientLink :=
+  SpecAMQP.Client.Link.Link.new session
+
+example (link : ClientLink) : List String :=
+  SpecAMQP.Client.Link.Link.localNames link
+
+example (link : ClientLink) : List String :=
+  SpecAMQP.Client.Link.Link.peerNames link
+
+/--
+error: invalid {...} notation, constructor for `SpecAMQP.Client.Session.SessionImpl✝` is marked as private
+-/
+#guard_msgs in
+def rawSessionValue : ClientSession :=
+  fun _ => { channelNumber := 1, phase := .unmapped, incoming := none }
+
+/--
+error: Invalid field `channelNumber`: The environment does not contain `Function.channelNumber`, so it is not possible to project the field `channelNumber` from an expression
+  session
+of type
+  SpecAMQP.Client.Session.SessionKey✝ → SpecAMQP.Client.Session.SessionImpl✝
+-/
+#guard_msgs in
+def readSessionChannel (session : ClientSession) := session.channelNumber
+
+/--
+error: Invalid field `channelNumber`: The environment does not contain `Function.channelNumber`, so it is not possible to project the field `channelNumber` from an expression
+  session
+of type
+  SpecAMQP.Client.Session.SessionKey✝ → SpecAMQP.Client.Session.SessionImpl✝
+-/
+#guard_msgs in
+def readSessionChannelUnderUnfolding (session : ClientSession) := by
+  with_unfolding_all exact session.channelNumber
+
+/--
+error: invalid {...} notation, constructor for `SpecAMQP.Client.Link.LinkImpl✝` is marked as private
+-/
+#guard_msgs in
+def rawLinkValue : ClientLink :=
+  fun _ => { channelNumber := 0, localLinks := [], peerLinks := [] }
+
+/--
+error: Invalid field `localLinks`: The environment does not contain `Function.localLinks`, so it is not possible to project the field `localLinks` from an expression
+  link
+of type
+  SpecAMQP.Client.Link.LinkKey✝ → SpecAMQP.Client.Link.LinkImpl✝
+-/
+#guard_msgs in
+def readLinkLocalNames (link : ClientLink) := link.localLinks
+
+/--
+error: Invalid field `peerLinks`: The environment does not contain `Function.peerLinks`, so it is not possible to project the field `peerLinks` from an expression
+  link
+of type
+  SpecAMQP.Client.Link.LinkKey✝ → SpecAMQP.Client.Link.LinkImpl✝
+-/
+#guard_msgs in
+def readLinkPeerNames (link : ClientLink) := link.peerLinks
 
 end SpecAMQP.Client.Test.Session
 

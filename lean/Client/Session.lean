@@ -163,6 +163,12 @@ inductive Notification where
   | ended
 deriving Repr, BEq, DecidableEq
 
+/-- The key a session's representation is held behind. Its only value is declared here,
+and the public `Session` is a function from it, so a caller outside this module can write
+no application of that function: the sealed type has no public eliminator. -/
+private inductive SessionKey where
+  | key
+
 /-- The session engine's representation. Private to this module: a caller compares and
 reads the public `Session` through `Session.status`, `Session.channel`, and
 `Session.incomingChannel`, and cannot construct a state that skips a transition. -/
@@ -174,11 +180,24 @@ private structure SessionImpl where
   incoming : Option Nat
 
 /-- A session endpoint: the channel it sends on, the state of its begin/end lifecycle,
-and the peer channel its received begin mapped. The representation is hidden, so a
-caller cannot forge a session that is begun without a begin having been written. -/
-def Session : Type := SessionImpl
+and the peer channel its received begin mapped.
+
+The public type is a function from a key of this module's own to the representation. The
+key is constructible in this module alone, so the representation is sealed: unfolding the
+type yields only a function whose argument no caller can produce, and applying it reaches
+the state exactly where this module does so. Every observation and every transition goes
+through the operations below, and a caller cannot forge a session that is begun without a
+begin having been written. -/
+def Session : Type := SessionKey → SessionImpl
 
 namespace Session
+
+/-- Build a public session from its representation. -/
+private def wrap (impl : SessionImpl) : Session := fun _ => impl
+
+/-- The representation of a public session. The module's own key is what makes the
+sealed function applicable, and it is applicable here and nowhere else. -/
+private def unwrap (session : Session) : SessionImpl := session .key
 
 /-- The greatest channel number the two CHANNEL octets carry. The frame writer checks the
 same bound; this layer refuses the channel when the session is constructed so that no
@@ -196,7 +215,7 @@ emission, because every frame this session writes would carry it and no request 
 make the session usable. -/
 def new (channel : Nat) : Except Refusal Session :=
   if channel ≤ channelMax then
-    .ok { channelNumber := channel, phase := .unmapped, incoming := none }
+    .ok (wrap { channelNumber := channel, phase := .unmapped, incoming := none })
   else
     .error (refusal invalidFieldCondition "malformed"
       s!"channel {channel} does not fit the two CHANNEL octets: the largest channel is \
@@ -204,14 +223,14 @@ def new (channel : Nat) : Except Refusal Session :=
 
 /-- The channel this session sends on, which every frame it writes carries. It is the
 local channel, and it may differ from the peer channel a received begin mapped. -/
-def channel (session : Session) : Nat := session.channelNumber
+def channel (session : Session) : Nat := (unwrap session).channelNumber
 
 /-- The peer channel this session's received begin mapped, when one has been received
 and the mapping has not yet been closed. -/
-def incomingChannel (session : Session) : Option Nat := session.incoming
+def incomingChannel (session : Session) : Option Nat := (unwrap session).incoming
 
 /-- Where this session is in its begin/end lifecycle. -/
-def status (session : Session) : Status := session.phase
+def status (session : Session) : Status := (unwrap session).phase
 
 /-- The value a performative's descriptor takes: the declared type's domain and code
 combined as `Spec.Frame.typeOfDescriptor` reads them, looked up by the type's declared
@@ -231,10 +250,10 @@ private def descriptorOf (typeName : String) : Except Refusal Value :=
 
 /-- One frame on this session's channel: no extended header, an AMQP type, and the
 performative this operation wrote as the body. -/
-private def frameOf (session : Session) (body : Value) : Frame :=
+private def frameOf (session : SessionImpl) (body : Value) : Frame :=
   { doff := 2
     frameType := .amqp
-    channel := session.channel
+    channel := session.channelNumber
     extended := #[]
     body := some body
     payload := #[] }
@@ -303,14 +322,30 @@ begin maps the channel it actually arrived on, which is the peer's channel for e
 later frame it sends. Its `remote-channel` is deliberately not read: the
 specification's `.beginSent` receive branch records the arriving channel without
 validating that field, and only the opposite direction — a begin answering a remotely
-initiated session — checks it. A begin in any other state is not part of this layer's
-locally initiated mapping model, so it leaves the session and effects unchanged. -/
-private def receiveBegin (session : Session) (frame : Frame) :
-    Except Refusal (Session × List (Effect Notification)) :=
-  match session.status with
+initiated session — checks it.
+
+A peer begin answers one locally initiated begin, so it is taken only while
+`.beginSent`. In `.mapped`, `.endSent`, and `.endRcvd` the answer has already been
+taken, and a second peer begin is the `amqp:illegal-state` refusal: no session or
+effect is returned, and the supplied session keeps its channel and mapping. `.unmapped`
+is not a refusal here because a begin in that state is the peer initiating a session
+this layer does not own; it leaves the session and effects unchanged. -/
+private def receiveBegin (session : SessionImpl) (frame : Frame) :
+    Except Refusal (SessionImpl × List (Effect Notification)) :=
+  match session.phase with
   | .beginSent =>
       .ok ({ session with phase := .mapped, incoming := some frame.channel }, [])
-  | .unmapped | .mapped | .endSent | .endRcvd => .ok (session, [])
+  | .mapped =>
+      .error (refusal illegalStateCondition "illegalState"
+        "a peer begin answers one locally initiated begin, and this session's begin \
+          has already been answered")
+  | .endSent =>
+      .error (refusal illegalStateCondition "illegalState"
+        "a session that has ended cannot answer a peer begin")
+  | .endRcvd =>
+      .error (refusal illegalStateCondition "illegalState"
+        "a session that has received its peer's end cannot answer a peer begin")
+  | .unmapped => .ok (session, [])
 
 /-- Answer a received end, which closes the mapping a received begin established. It is
 accepted only on the channel that mapping names: on `.mapped` it moves the session to
@@ -318,9 +353,9 @@ accepted only on the channel that mapping names: on `.mapped` it moves the sessi
 to `.unmapped`, completing the lifecycle. A frame on any other channel, or a state with
 no incoming mapping, is the wire-level `framing-error` with the `illegalState` class, and
 the supplied session is preserved. -/
-private def receiveEnd (session : Session) (frame : Frame) :
-    Except Refusal (Session × List (Effect Notification)) :=
-  match session.incomingChannel, session.status with
+private def receiveEnd (session : SessionImpl) (frame : Frame) :
+    Except Refusal (SessionImpl × List (Effect Notification)) :=
+  match session.incoming, session.phase with
   | some mapped, .mapped =>
       if frame.channel == mapped then
         .ok ({ session with phase := .endRcvd, incoming := none }, [])
@@ -343,8 +378,8 @@ private def receiveEnd (session : Session) (frame : Frame) :
 end. A performative this layer does not own — a link attach, detach, or transfer — leaves
 the session unchanged, because the link layer answers it. No receive path emits an
 effect: a peer's frame is not this endpoint's application request. -/
-private def receive (session : Session) (octets : Octets) :
-    Except Refusal (Session × List (Effect Notification)) := do
+private def receive (session : SessionImpl) (octets : Octets) :
+    Except Refusal (SessionImpl × List (Effect Notification)) := do
   let frame ← frameOfOctets octets
   let body ←
     match frame.body with
@@ -360,10 +395,10 @@ private def receive (session : Session) (octets : Octets) :
 /-- The begin operation: one begin from UNMAPPED, otherwise the illegal-state refusal.
 The state is read before the fields are, so a begin in a begun, mapped, ended, or
 peer-ended session is refused as a transition rather than as a field problem. -/
-private def beginSession (session : Session)
+private def beginSession (session : SessionImpl)
     (nextOutgoingId incomingWindow outgoingWindow : Nat) :
-    Except Refusal (Session × List (Effect Notification)) := do
-  match session.status with
+    Except Refusal (SessionImpl × List (Effect Notification)) := do
+  match session.phase with
   | .unmapped => pure ()
   | .beginSent =>
       .error (refusal illegalStateCondition "illegalState"
@@ -390,9 +425,9 @@ the illegal-state refusal. A local end from `mapped` moves to `endSent` and reta
 incoming mapping, because the peer's end may still arrive on it; from `endRcvd` it
 completes the lifecycle in `unmapped`, with no mapping left. Ending a session that has
 not begun or has already ended writes nothing. -/
-private def endSession (session : Session) :
-    Except Refusal (Session × List (Effect Notification)) := do
-  match session.status with
+private def endSession (session : SessionImpl) :
+    Except Refusal (SessionImpl × List (Effect Notification)) := do
+  match session.phase with
   | .beginSent | .mapped | .endRcvd => pure ()
   | .unmapped =>
       .error (refusal illegalStateCondition "illegalState"
@@ -402,15 +437,15 @@ private def endSession (session : Session) :
         "a session that has ended cannot end again")
   let body ← endBody
   let octets ← octetsOf (frameOf session body)
-  let completed : Session :=
-    if session.status == .endRcvd then
+  let completed : SessionImpl :=
+    if session.phase == .endRcvd then
       { session with phase := .unmapped, incoming := none }
     else { session with phase := .endSent }
   return (completed, [Effect.octets octets, Effect.notification .ended])
 
 /-- Dispatch one request of this layer's alphabet. -/
-private def handle (session : Session) (request : Request) :
-    Except Refusal (Session × List (Effect Notification)) :=
+private def handle (session : SessionImpl) (request : Request) :
+    Except Refusal (SessionImpl × List (Effect Notification)) :=
   match request with
   | .begin nextOutgoingId incomingWindow outgoingWindow =>
       beginSession session nextOutgoingId incomingWindow outgoingWindow
@@ -427,10 +462,15 @@ the event alphabet because the engine's input type is, and a layer that silently
 another layer's event would be the place two readings of the same frame could diverge. -/
 def step (session : Session) (event : Event Request) :
     Except Refusal (Session × List (Effect Notification)) :=
-  match event with
-  | Event.request request => handle session request
-  | Event.octets data => receive session data
-  | Event.channelClosed | Event.tick _ => .ok (session, [])
+  let impl := unwrap session
+  let answer : Except Refusal (SessionImpl × List (Effect Notification)) :=
+    match event with
+    | Event.request request => handle impl request
+    | Event.octets data => receive impl data
+    | Event.channelClosed | Event.tick _ => .ok (impl, [])
+  match answer with
+  | .ok (next, effects) => .ok (wrap next, effects)
+  | .error refusal => .error refusal
 
 end Session
 
