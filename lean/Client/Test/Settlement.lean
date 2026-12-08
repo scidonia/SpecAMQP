@@ -6,7 +6,7 @@ import Spec.Connection
 import Spec.Frame
 
 /-!
-# A settlement caller's accepted, released, and rejected outcomes
+# A settlement caller's accepted, released, rejected, and modified outcomes
 
 `main` drives what a downstream settlement caller observes from `Client.Settlement`.
 
@@ -14,24 +14,29 @@ The caller creates a session on synthetic channel 17, begins it through
 `Client.Session.Session.step`, builds a settlement policy on that session with
 `Settlement.new`, and submits one decision to `Settlement.step`: `.request (.accept
 delivery)` for receiver delivery number 29, `.request (.release delivery)` for receiver
-delivery number 31, and `.request (.reject delivery)` for receiver delivery number 37.
-Everything asserted afterwards belongs to the caller: the one channel buffer the step
-emitted, parsed with `Spec.Frame.readFrame`, and the ordered effects the step returned.
+delivery number 31, `.request (.reject delivery)` for receiver delivery number 37, and
+`.request (.modify delivery)` for receiver delivery number 43. Everything asserted
+afterwards belongs to the caller: the one channel buffer the step emitted, parsed with
+`Spec.Frame.readFrame`, and the ordered effects the step returned.
 
 Each parsed field is bound to the request value it represents: the performative is a
 `disposition` on channel 17, the role bit is the generated `role` choice for the supplied
 `.receiver`, `first` and `last` are the supplied delivery number, `settled` is true, and
-`state` is the declared delivery-state the decision names — `accepted`, `released`, or
-`rejected` — with an empty field list, resolved from the generated types table rather than
-typed here. The rejected state omits the outcome's optional `error` field.
+`state` is the declared delivery-state the decision names — `accepted`, `released`,
+`rejected`, or `modified` — with an empty field list, resolved from the generated types
+table rather than typed here. The rejected state omits the outcome's optional `error`
+field, and the modified state omits that outcome's optional `delivery-failed`,
+`undeliverable-here`, and `message-annotations` fields.
 The notification beside the octets is exactly `.disposed` over the supplied delivery
 range.
 
-The release decision reports that this delivery was not and will not be acted upon, and
-the reject decision reports that the receiver rejected the message; both are settled under
-the current default-first API. Nothing here asserts that the message becomes eligible for
-redelivery or is delivered again: the receive engine, the flow layer, and the peer own
-that behavior.
+The release decision reports that this delivery was not and will not be acted upon, the
+reject decision reports that the receiver rejected the message, and the modify decision
+reports that the message was modified but not processed; all are settled under the current
+default-first API. Nothing here asserts that the message becomes eligible for redelivery
+or is delivered again, and nothing asserts a delivery count, lock metadata, a settlement
+mode, or exactly-once delivery: the receive engine, the flow layer, and the peer own
+redelivery.
 
 Nothing here reads a socket, a clock, a random source, or a file; the session and the
 frame parser run in memory.
@@ -85,6 +90,10 @@ def releaseDeliveryNumber : Nat := 31
 /-- The delivery number the caller rejects. It differs from both other decisions'
 delivery numbers, so the reject frame's range cannot be satisfied by their values. -/
 def rejectDeliveryNumber : Nat := 37
+
+/-- The delivery number the caller modifies. It differs from every other decision's
+delivery number, so the modify frame's range cannot be satisfied by their values. -/
+def modifyDeliveryNumber : Nat := 43
 
 /-- The role of the link endpoint whose deliveries the disposition settles. -/
 def settlementRole : LinkRole := .receiver
@@ -214,6 +223,16 @@ def rejectedState : Except String SpecAMQP.Spec.Codec.Value :=
   | some descriptor =>
       .ok (.described (.ulong (descriptor.domain * 2 ^ 32 + descriptor.code)) (.list []))
   | none => .error "the declared surface has no rejected outcome"
+
+/-- The `modified` delivery state: the descriptor the generated table declares for
+`modified` and an empty field list, which omits the outcome's optional `delivery-failed`,
+`undeliverable-here`, and `message-annotations` fields. It differs from every other
+outcome, so a modify decision cannot be satisfied by any of them. -/
+def modifiedState : Except String SpecAMQP.Spec.Codec.Value :=
+  match SpecAMQP.Generated.Oasis.descriptorOf "modified" with
+  | some descriptor =>
+      .ok (.described (.ulong (descriptor.domain * 2 ^ 32 + descriptor.code)) (.list []))
+  | none => .error "the declared surface has no modified outcome"
 
 /-- The declared type a delivery state's descriptor names, for a failure's detail. -/
 def stateTypeName (value : SpecAMQP.Spec.Codec.Value) : String :=
@@ -405,8 +424,73 @@ def rejectSteps : Except String (List Finding) := do
                followed by .disposed {rejectDeliveryNumber} {rejectDeliveryNumber} was \
                expected") ]
 
+/-- The checks a settlement caller's modify request produces: one complete disposition
+frame on the caller's channel, the caller's role and delivery range, the policy's
+settlement under the current default-first API, the declared modified state with its three
+optional fields omitted, and the disposition notification beside the octets. The delivery
+number is the caller's, distinct from the other scenarios', so every field is bound to
+this request's input. -/
+def modifySteps : Except String (List Finding) := do
+  let session ← begunSession settlementChannel
+  let settlement := SpecAMQP.Client.Settlement.Settlement.new session
+  let delivery : Delivery :=
+    { role := settlementRole, deliveryNumber := modifyDeliveryNumber }
+  let (_, effects) ←
+    match SpecAMQP.Client.Settlement.Settlement.step session settlement
+        (Event.request (.modify delivery)) with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the modify request was refused: {refusal.condition} {refusal.message}"
+  let octets ← singleFrame (buffersOf effects)
+  let frame ← readOneFrame octets
+  let modified ← modifiedState
+  .ok
+    [ checked "the modify emits one disposition frame on the caller's channel"
+        (frameShape frame "disposition" settlementChannel),
+      checked "the disposition names the caller's receiver role"
+        (parsedBool frame "disposition" "role" |>.bind (fun bit =>
+          if bit == roleBool settlementRole then .ok (roleName settlementRole)
+          else
+            .error s!"the role bit is {bit}, and {roleName settlementRole} \
+              ({roleBool settlementRole}) was expected")),
+      checked "the disposition names the caller's first modified delivery"
+        (parsedNat frame "disposition" "first" |>.bind (fun parsed =>
+          if parsed == modifyDeliveryNumber then .ok s!"delivery {parsed}"
+          else
+            .error s!"the first delivery is {parsed}, and {modifyDeliveryNumber} was \
+              expected")),
+      checked "the disposition names the caller's last modified delivery"
+        (parsedNat frame "disposition" "last" |>.bind (fun parsed =>
+          if parsed == modifyDeliveryNumber then .ok s!"delivery {parsed}"
+          else
+            .error s!"the last delivery is {parsed}, and {modifyDeliveryNumber} was \
+              expected")),
+      checked "the modify settles the delivery"
+        (parsedBool frame "disposition" "settled" |>.bind (fun bit =>
+          if bit then .ok "settled true"
+          else .error "the settled flag is false, and true was expected")),
+      checked "the disposition state is modified"
+        ((fieldOfFrame frame "disposition" "state").bind (fun decoded =>
+          if decoded == modified then .ok "modified with an empty field list"
+          else
+            .error s!"the disposition state is {stateTypeName decoded}, and modified with \
+              an empty field list was expected")),
+      checked "the modify reports the disposed delivery range after its octets"
+        (match effects with
+         | [.octets _, .notification (.disposed first last)] =>
+             if first == modifyDeliveryNumber && last == modifyDeliveryNumber then
+               .ok s!"disposed {first} {last}"
+             else
+               .error s!"the disposition reports deliveries {first} to {last}, and \
+                 {modifyDeliveryNumber} to {modifyDeliveryNumber} were expected"
+         | other =>
+             .error s!"the modify's effects are {repr other}, and one disposition frame \
+               followed by .disposed {modifyDeliveryNumber} {modifyDeliveryNumber} was \
+               expected") ]
+
 /-- Every check the module makes, in the order the report names them: the accept
-scenario's checks, then the release scenario's, then the reject scenario's. -/
+scenario's checks, then the release scenario's, then the reject scenario's, then the
+modify scenario's. -/
 def allFindings : List Finding :=
   (match acceptSteps with
    | .ok findings => findings
@@ -422,6 +506,11 @@ def allFindings : List Finding :=
    | .ok findings => findings
    | .error message =>
        [failed "the reject emits the rejected disposition" message])
+  ++
+  (match modifySteps with
+   | .ok findings => findings
+   | .error message =>
+       [failed "the modify emits the modified disposition" message])
 
 /-- Report every check, then the count, and fail the run if any check did not pass. -/
 def report (findings : List Finding) : IO UInt32 := do
