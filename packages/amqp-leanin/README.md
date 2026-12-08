@@ -10,8 +10,8 @@ under `lean/Client/`; this package is the runtime boundary beneath it.
 | component | pin |
 |---|---|
 | Lean | `leanprover/lean4:v4.35.0` (`lean-toolchain`) |
-| LeanIn | `scidonia/leanin` `v0.7.0`, commit `a4a58bfea00fe28e54c572797389cbf5e54dfc12` |
-| sc_tls | `scidonia/sc-tls-lean` `v0.2.0`, commit `1dfd5e1bdf635544ff67ba07e0c9390b4b594681` |
+| LeanIn | `scidonia/leanin` `v0.9.2`, commit `10f532be87525381cd681fff1012ebaab7b8757b` |
+| sc_tls | `scidonia/sc-tls-lean` `v0.6.0`, commit `de0adf131e4ee262e2ec9777b2f5fe9084857970` |
 
 The root `flake.lock` records the upstream LeanIn and sc_tls revisions and their
 content hashes, and the root flake materialises those sources. The `spec` and
@@ -54,8 +54,8 @@ target.
 LeanIn bounds TLS teardown. If a stream cannot become quiet within that bound,
 it reports an I/O close error and may retain the TLS session rather than free it
 while work might still be active. The opaque TLS stream owns the client and
-exposes no client handle for retry; the Channel retains and reports the close
-failure but does not promise resource reclamation on this path. Recovering a
-retained session would require a client handle that the Stream API does not
-expose.
+exposes no client handle for retry. The F2 Channel separately retains its own
+`Tcp.Client` handle for typed teardown fallback: only a structured `.closed`
+from that fallback becomes `.net.closed`; otherwise the TLS close failure is
+reported. The Channel does not promise resource reclamation on this path.
 

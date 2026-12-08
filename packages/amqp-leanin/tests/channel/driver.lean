@@ -10,9 +10,13 @@ boundary, and asserts the scenario's `Then`. Exit status 0 is the scenario
 holding, 1 is its own `Then` failing, and 2 is a setup failure that never
 reached the assertion.
 
-The peer owns no assertion. It reports the request payload it parsed and the
-response payload it sent; the caller binds those to its own input buffer and
-to the bytes the public read returned.
+The peer owns no assertion. It reports the request payload it parsed, the
+response payload it sent, and how the connection terminated (clean TLS EOF,
+abrupt EOF, or a socket error) with the application bytes it read after the
+parsed request frame. F27 additionally has the peer acknowledge a known
+pre-close sentinel after counting it in the same counter used for terminal
+application bytes; the caller binds these reports to its own input buffers and
+public close/post-close results.
 -/
 
 open LeanIn
@@ -62,6 +66,22 @@ private def requestPayload : ByteArray := Id.run do
   let mut out := ByteArray.empty
   for i in [0:37] do
     out := out.push (UInt8.ofNat (((i * 11) + 5) % 256))
+  out
+
+/-- F27's post-close probe payload, distinct from the control buffer so bytes
+captured after the control frame cannot be mistaken for the control payload. -/
+private def probePayload : ByteArray := Id.run do
+  let mut out := ByteArray.empty
+  for i in [0:23] do
+    out := out.push (UInt8.ofNat (((i * 13) + 9) % 256))
+  out
+
+/-- F27's fixed pre-close counter control, distinct from both the framed
+control payload and the post-close probe. -/
+private def sentinelPayload : ByteArray := Id.run do
+  let mut out := ByteArray.empty
+  for i in [0:19] do
+    out := out.push (UInt8.ofNat (((i * 17) + 2) % 256))
   out
 
 /-- The response payload the peer sends: the same fixed shape, distinct from
@@ -381,6 +401,234 @@ private def f28Program (peer : IO.FS.Handle) (port : UInt16) : Task.Async UInt32
           pure 2
 
 
+/-- F26/F27: consume the peer's fixed framed exchange and check the caller's
+read against it as setup. Returns the peer's parsed request line, a setup
+diagnostic when the exchange the scenario depends on did not complete, and the
+lines already seen. The control relation itself stays with the caller, because
+F27 asserts it as part of its outcome rather than as setup. -/
+private def exchangeSetup (peer : IO.FS.Handle) (response : ByteArray)
+    (responseCount : Nat) :
+    Task.Async (Option String × Option String × Array String) := do
+  let (requestLine?, seen1) ← Task.Async.ofIO (awaitLine peer "REQUEST " 10 #[])
+  let (responseLine?, seen2) ← Task.Async.ofIO (awaitLine peer "RESPONSE " 10 seen1)
+  let failure : Option String :=
+    match requestLine?, responseLine? with
+    | none, _ => some s!"peer-did-not-report-request|seen={showSeen seen2}"
+    | _, none => some s!"peer-did-not-report-response|seen={showSeen seen2}"
+    | some _, some responseLine =>
+        if response.size != responseCount then
+          some s!"response-size=expected={responseCount}|observed={response.size}"
+        else if response.extract 0 4 != lengthPrefix responseLength then
+          some s!"response-length-prefix=expected={hexOf (lengthPrefix responseLength)}|observed={hexOf (response.extract 0 4)}"
+        else if hexOf (response.extract 4 responseCount) != lineValue responseLine then
+          some s!"response-mismatch|caller={hexOf (response.extract 4 responseCount)}|peer={lineValue responseLine}"
+        else
+          none
+  pure (requestLine?, failure, seen2)
+
+/-- F26: public close succeeds and the independent peer observes a clean TLS
+EOF after the fixed exchange. The exchange, including the peer's parsed
+request, is setup; close success and the peer's clean terminal report are this
+scenario's own assertion. -/
+private def f26Program (peer : IO.FS.Handle) (port : UInt16) : Task.Async UInt32 := do
+  let request := requestPayload
+  let responseCount := 4 + responseLength
+  match ← capture (AmqpLeanIn.Channel.connect "127.0.0.1" port
+      { caFile := some "fixtures/trusted-ca.pem" }) with
+  | .error err =>
+      sayA s!"F26|setup-failed|connect={errorWord err}"
+      pure 2
+  | .ok channel =>
+      match ← capture (AmqpLeanIn.Channel.write channel (frame request) {}) with
+      | .error err =>
+          closeQuietly channel
+          sayA s!"F26|setup-failed|write={errorWord err}"
+          pure 2
+      | .ok () =>
+          match ← capture (AmqpLeanIn.Channel.readExact channel responseCount {}) with
+          | .error err =>
+              closeQuietly channel
+              sayA s!"F26|setup-failed|readExact={errorWord err}"
+              pure 2
+          | .ok response =>
+              match ← exchangeSetup peer response responseCount with
+              | (_, some failure, _) =>
+                  closeQuietly channel
+                  sayA s!"F26|setup-failed|exchange|{failure}"
+                  pure 2
+              | (none, none, seen) =>
+                  closeQuietly channel
+                  sayA s!"F26|setup-failed|peer-did-not-report-request|seen={showSeen seen}"
+                  pure 2
+              | (some requestLine, none, seen) =>
+                  if lineValue requestLine != hexOf request then
+                    closeQuietly channel
+                    sayA s!"F26|setup-failed|request-mismatch|peer={lineValue requestLine}|caller={hexOf request}"
+                    pure 2
+                  else do
+                    let closeResult ← capture (AmqpLeanIn.Channel.close channel)
+                    let (closeLine?, seen2) ← Task.Async.ofIO (awaitLine peer "CLOSE " 10 seen)
+                    match closeResult with
+                    | .error err =>
+                        sayA s!"F26|assertion-failed|close=expected=ok|observed=error({errorWord err})|peer={closeLine?.getD "<missing>"}"
+                        pure 1
+                    | .ok () =>
+                        match closeLine? with
+                        | none =>
+                            sayA s!"F26|setup-failed|peer-did-not-report-terminal-close|close=ok|seen={showSeen seen2}"
+                            pure 2
+                        | some line =>
+                            if line.startsWith "CLOSE clean " then
+                              sayA s!"F26|ok|close=ok|peer={line}"
+                              pure 0
+                            else
+                              sayA s!"F26|assertion-failed|close=expected=ok|observed=ok|peer={line}"
+                              pure 1
+
+/-- F27: a write begun after a successful public close is refused with
+`.net .closed`. The peer first counts and acknowledges a distinct sentinel in
+the same post-request counter used to detect any later plaintext before its
+clean TLS EOF. -/
+private def f27Program (peer : IO.FS.Handle) (port : UInt16) : Task.Async UInt32 := do
+  let control := requestPayload
+  let sentinel := sentinelPayload
+  let probe := probePayload
+  let responseCount := 4 + responseLength
+  match ← capture (AmqpLeanIn.Channel.connect "127.0.0.1" port
+      { caFile := some "fixtures/trusted-ca.pem" }) with
+  | .error err =>
+      sayA s!"F27|setup-failed|connect={errorWord err}"
+      pure 2
+  | .ok channel =>
+      match ← capture (AmqpLeanIn.Channel.write channel (frame control) {}) with
+      | .error err =>
+          closeQuietly channel
+          sayA s!"F27|setup-failed|write={errorWord err}"
+          pure 2
+      | .ok () =>
+          match ← capture (AmqpLeanIn.Channel.readExact channel responseCount {}) with
+          | .error err =>
+              closeQuietly channel
+              sayA s!"F27|setup-failed|readExact={errorWord err}"
+              pure 2
+          | .ok response =>
+              match ← exchangeSetup peer response responseCount with
+              | (_, some failure, _) =>
+                  closeQuietly channel
+                  sayA s!"F27|setup-failed|exchange|{failure}"
+                  pure 2
+              | (none, none, seen) =>
+                  closeQuietly channel
+                  sayA s!"F27|setup-failed|peer-did-not-report-request|seen={showSeen seen}"
+                  pure 2
+              | (some requestLine, none, seen) =>
+                  match ← capture (AmqpLeanIn.Channel.write channel sentinel {}) with
+                  | .error err =>
+                      closeQuietly channel
+                      sayA s!"F27|setup-failed|sentinel-write={errorWord err}"
+                      pure 2
+                  | .ok () =>
+                      let (sentinelLine?, seen2) ← Task.Async.ofIO (awaitLine peer "SENTINEL " 10 seen)
+                      let expectedSentinelLine :=
+                        s!"SENTINEL {hexOf sentinel} extra={sentinel.size}"
+                      if sentinelLine? != some expectedSentinelLine then
+                        closeQuietly channel
+                        sayA s!"F27|setup-failed|sentinel-counter-control|expected={expectedSentinelLine}|observed={sentinelLine?.getD "<missing>"}|seen={showSeen seen2}"
+                        pure 2
+                      else do
+                        let closeResult ← capture (AmqpLeanIn.Channel.close channel)
+                        let probeResult ← capture (AmqpLeanIn.Channel.write channel probe {})
+                        let (closeLine?, seen3) ← Task.Async.ofIO (awaitLine peer "CLOSE " 10 seen2)
+                        let closeOk := match closeResult with
+                          | .ok () => true
+                          | .error _ => false
+                        let closeText := match closeResult with
+                          | .ok () => "ok"
+                          | .error err => s!"error({errorWord err})"
+                        let probeOk := match probeResult with
+                          | .error err => isClosed err
+                          | .ok () => false
+                        let probeText := match probeResult with
+                          | .ok () => "ok"
+                          | .error err => s!"error({errorWord err})"
+                        let controlOk := lineValue requestLine == hexOf control
+                        let expectedCloseLine := s!"CLOSE clean extra={sentinel.size}"
+                        match closeLine? with
+                        | none =>
+                            if !controlOk || !closeOk || !probeOk then
+                              sayA s!"F27|assertion-failed|control=expected={hexOf control}|observed={lineValue requestLine}|close=expected=ok|observed={closeText}|probe=expected=error(net.closed)|observed={probeText}|peer=<missing>|seen={showSeen seen3}"
+                              pure 1
+                            else
+                              sayA s!"F27|setup-failed|peer-did-not-report-terminal-close|close=ok|probe=error(net.closed)|seen={showSeen seen3}"
+                              pure 2
+                        | some line =>
+                            if controlOk && closeOk && probeOk && line == expectedCloseLine then
+                              sayA s!"F27|ok|control={hexOf control}|sentinel={hexOf sentinel}|close=ok|probe=error(net.closed)|peer={line}"
+                              pure 0
+                            else
+                              sayA s!"F27|assertion-failed|control=expected={hexOf control}|observed={lineValue requestLine}|close=expected=ok|observed={closeText}|probe=expected=error(net.closed)|observed={probeText}|peer={line}"
+                              pure 1
+
+/-- F34/F35: the shared Given. Under a `Runtime.run` with no listener bound,
+connect to the trusted loopback peer, complete the fixed framed control
+exchange, and return that same live Channel. The call-created loop is released
+when this computation returns, so the handle outlives the loop that opened it.
+A failed setup is reported and never becomes the scenario's own assertion. -/
+private def releasedGivenProgram (id : String) (peer : IO.FS.Handle) (port : UInt16) :
+    Task.Async (Option AmqpLeanIn.Channel.Channel) := do
+  let control := requestPayload
+  let responseCount := 4 + responseLength
+  match ← capture (AmqpLeanIn.Channel.connect "127.0.0.1" port
+      { caFile := some "fixtures/trusted-ca.pem" }) with
+  | .error err =>
+      sayA s!"{id}|setup-failed|connect={errorWord err}"
+      pure none
+  | .ok channel =>
+      match ← capture (AmqpLeanIn.Channel.write channel (frame control) {}) with
+      | .error err =>
+          closeQuietly channel
+          sayA s!"{id}|setup-failed|write={errorWord err}"
+          pure none
+      | .ok () =>
+          match ← capture (AmqpLeanIn.Channel.readExact channel responseCount {}) with
+          | .error err =>
+              closeQuietly channel
+              sayA s!"{id}|setup-failed|readExact={errorWord err}"
+              pure none
+          | .ok response =>
+              match ← exchangeSetup peer response responseCount with
+              | (_, some failure, _) =>
+                  closeQuietly channel
+                  sayA s!"{id}|setup-failed|exchange|{failure}"
+                  pure none
+              | (none, none, seen) =>
+                  closeQuietly channel
+                  sayA s!"{id}|setup-failed|peer-did-not-report-request|seen={showSeen seen}"
+                  pure none
+              | (some requestLine, none, _) =>
+                  if lineValue requestLine != hexOf control then
+                    closeQuietly channel
+                    sayA s!"{id}|setup-failed|request-mismatch|peer={lineValue requestLine}|caller={hexOf control}"
+                    pure none
+                  else
+                    pure (some channel)
+
+/-- F34: public close on a Channel whose opening loop has been released reports
+exactly `.net.closed`. -/
+private def releasedCloseProgram (channel : AmqpLeanIn.Channel.Channel) :
+    Task.Async UInt32 := do
+  match ← capture (AmqpLeanIn.Channel.close channel) with
+  | .error err =>
+      if isClosed err then
+        sayA "F34|ok|close=error(net.closed)"
+        pure 0
+      else
+        sayA s!"F34|assertion-failed|close=expected=error(net.closed)|observed=error({errorWord err})"
+        pure 1
+  | .ok () =>
+      sayA "F34|assertion-failed|close=expected=error(net.closed)|observed=ok"
+      pure 1
+
 /-- F29/F30: a public 64 KiB write is held in flight by the constrained peer,
 its task cell is checked unresolved, and only then is the deadline fired or the
 stop resolved. `DRAIN` releases the native sender so an unfixed implementation
@@ -609,6 +857,66 @@ private def f33Program (hooks : Runtime.Hooks)
               sayA s!"F33|ok|result=error(net.cancelled)|peer={closeLine}"
               pure 0
 
+/-- F36: a public close of a live channel whose fixed 64 KiB write is still in
+flight reports the stream's own `.tls.io` failure. The constrained peer has
+reported its prefix and stopped reading, so the writer admission stays held and
+the stream's close cannot become quiet; the channel's retained TCP client is
+still on a live loop, so its typed close is an idempotent success and the
+stream's failure is not reclassified as `.net.closed`. The peer is released with
+`DRAIN` only after the close returns, so its terminal report cannot precede the
+result. The pending write's own outcome is not this scenario's assertion. -/
+private def liveCloseProgram (hooks : Runtime.Hooks)
+    (peerIn peerOut : IO.FS.Handle) (port : UInt16) : Task.Async UInt32 := do
+  let payload := writePayload
+  match ← capture (AmqpLeanIn.Channel.connect "127.0.0.1" port
+      { caFile := some "fixtures/trusted-ca.pem" }) with
+  | .error err =>
+      sayA s!"F36|setup-failed|connect={errorWord err}"
+      pure 2
+  | .ok channel =>
+      let writeHandle ← Task.Async.spawn
+        (capture (AmqpLeanIn.Channel.write channel payload {}))
+      let (prefixLine?, seen1) ← awaitPeerLine hooks peerOut "PREFIX " 10 #[]
+      match prefixLine? with
+      | none =>
+          closeQuietly channel
+          sayA s!"F36|setup-failed|peer-did-not-report-prefix|seen={showSeen seen1}"
+          pure 2
+      | some prefixLine =>
+          let expectedPrefix := hexOf (payload.extract 0 backpressurePrefixLength)
+          if lineValue prefixLine != expectedPrefix then
+            closeQuietly channel
+            sayA s!"F36|setup-failed|prefix-mismatch|peer={lineValue prefixLine}|caller={expectedPrefix}"
+            pure 2
+          else
+            match ← Task.Async.ofIO writeHandle.cell.value? with
+            | some _ =>
+                closeQuietly channel
+                sayA "F36|setup-failed|write-task-resolved-before-close"
+                pure 2
+            | none =>
+                let closeResult ← capture (AmqpLeanIn.Channel.close channel)
+                let _ ← Task.Async.await writeHandle
+                Task.Async.ofIO do
+                  peerIn.putStrLn "DRAIN"
+                  peerIn.flush
+                let (closeLine?, seen2) ← awaitPeerLine hooks peerOut "CLOSE " 10 seen1
+                let closeText := writeOutcome closeResult
+                let closeOk := match closeResult with
+                  | .error err => isTlsIo err
+                  | .ok () => false
+                if closeOk then do
+                  match closeLine? with
+                  | some line =>
+                      sayA s!"F36|ok|close=error(tls.io)|peer={line}"
+                      pure 0
+                  | none =>
+                      sayA s!"F36|setup-failed|peer-did-not-report-terminal-close|close=error(tls.io)|seen={showSeen seen2}"
+                      pure 2
+                else do
+                  sayA s!"F36|assertion-failed|close=expected=error(tls.io)|observed={closeText}|peer={closeLine?.getD "<missing>"}"
+                  pure 1
+
 private def spawnPeer (args : Array String) : IO (IO.Process.Child
     { stdin := .piped, stdout := .piped, stderr := .inherit }) :=
   IO.Process.spawn {
@@ -652,6 +960,59 @@ private def runTruncate (e : Exe) : IO UInt32 := do
       let _ ← child.wait
       return rc
 
+
+private def runClose (e : Exe) (id : String) : IO UInt32 := do
+  let peerArgs :=
+    if id == "F27" then
+      #["peer.py", "tls-close", "fixtures/trusted-leaf.pem",
+        "fixtures/trusted-leaf-key.pem", toString sentinelPayload.size]
+    else
+      #["peer.py", "tls-close", "fixtures/trusted-leaf.pem",
+        "fixtures/trusted-leaf-key.pem"]
+  let child ← spawnPeer peerArgs
+  let ready ← child.stdout.getLine
+  match parseReady ready with
+  | none =>
+      IO.println s!"{id}|setup-failed|peer-not-ready|line={ready}"
+      child.kill
+      let _ ← child.wait
+      return 2
+  | some port =>
+      let rc ←
+        if id == "F26" then Runtime.run e (f26Program child.stdout port)
+        else Runtime.run e (f27Program child.stdout port)
+      Runtime.Io.stop
+      child.kill
+      let _ ← child.wait
+      return rc
+
+private def runReleased (e : Exe) (id : String) : IO UInt32 := do
+  let child ← spawnPeer #["peer.py", "tls-close", "fixtures/trusted-leaf.pem",
+    "fixtures/trusted-leaf-key.pem"]
+  let ready ← child.stdout.getLine
+  match parseReady ready with
+  | none =>
+      IO.println s!"{id}|setup-failed|peer-not-ready|line={ready}"
+      child.kill
+      let _ ← child.wait
+      return 2
+  | some port =>
+      -- No listener is bound before either entry, so each `Runtime.run` takes
+      -- its fresh branch and releases the loop it created on return.
+      let given ← Runtime.run e (releasedGivenProgram id child.stdout port)
+      match given with
+      | none =>
+          Runtime.Io.stop
+          child.kill
+          let _ ← child.wait
+          return 2
+      | some channel =>
+          let rc ←
+            Runtime.run e (releasedCloseProgram channel)
+          Runtime.Io.stop
+          child.kill
+          let _ ← child.wait
+          return rc
 
 private def runTlsRefusal (e : Exe) (id mode cert key host : String) : IO UInt32 := do
   let child ← spawnPeer #["peer.py", mode, cert, key]
@@ -764,6 +1125,28 @@ private def runBackpressure (e : Exe) (id : String) : IO UInt32 := do
       let _ ← child.wait
       return rc
 
+private def runLiveClose (e : Exe) : IO UInt32 := do
+  let child ← spawnPeer #["peer.py", "tls-backpressure",
+    "fixtures/trusted-leaf.pem", "fixtures/trusted-leaf-key.pem"]
+  let ready ← child.stdout.getLine
+  match parseReady ready with
+  | none =>
+      IO.println s!"F36|setup-failed|peer-not-ready|line={ready}"
+      child.kill
+      let _ ← child.wait
+      return 2
+  | some port =>
+      let hooks ← Runtime.Hooks.new
+      -- A listener bound before `Runtime.run` keeps that entry on the
+      -- default-context `blockOnIo` driver, the shape the TLS pump expects
+      -- while a public close races an in-flight write on the same live loop.
+      let _listener ← Runtime.Listener.bind (Runtime.loopback 0)
+      let rc ← Runtime.run e (liveCloseProgram hooks child.stdin child.stdout port)
+      Runtime.Io.stop
+      child.kill
+      let _ ← child.wait
+      return rc
+
 private def runConnectStop (e : Exe) : IO UInt32 := do
   let child ← spawnPeer #["peer.py", "tls-hello-gate",
     "fixtures/trusted-leaf.pem", "fixtures/trusted-leaf-key.pem"]
@@ -794,12 +1177,16 @@ private def runCase (case : String) : IO UInt32 := do
     | "F23" => runTlsRefusal e "F23" "tls-handshake-localhost" "fixtures/mismatch-leaf.pem" "fixtures/mismatch-leaf-key.pem" "localhost"
     | "F24" => runReadInterruption e "F24"
     | "F25" => runReadInterruption e "F25"
+    | "F26" => runClose e "F26"
+    | "F27" => runClose e "F27"
     | "F28" => runTruncate e
     | "F29" => runBackpressure e "F29"
     | "F30" => runBackpressure e "F30"
     | "F31" => runPlainOption e "F31"
     | "F32" => runPlainOption e "F32"
     | "F33" => runConnectStop e
+    | "F34" => runReleased e "F34"
+    | "F36" => runLiveClose e
     | other => do
         IO.eprintln s!"driver|setup-failed|unknown-case|{other}"
         pure 2

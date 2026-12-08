@@ -17,7 +17,12 @@ session is verified against the requested identity rather than against the
 resolved peer address. A TCP connect failure is reported as `.net` and a TLS
 establishment failure as `.tls`; once connected, the channel's writes, reads,
 and close use the TLS stream, whose I/O failures are also reported as `.tls`.
-Failures are reported on the typed `AmqpLeanIn.Error` channel.
+Closing is the one exception: a close whose stream fails with a primary I/O
+error also closes the retained TCP client on the transport channel, and when
+that client's owning loop has already been released — the one outcome LeanIn
+reports structurally as `.closed` — the connection is reported as `.net`
+`closed` rather than as `.tls` `io`. An ordinary TLS close I/O failure keeps
+`.tls` `io`. Failures are reported on the typed `AmqpLeanIn.Error` channel.
 
 A connection carries a caller budget and a caller stop through
 `ConnectOptions`. A budget bounds the whole connection — name resolution, TCP
@@ -47,6 +52,13 @@ fails, as `.net` `io` naming both the trigger and the close failure. Closing is
 bounded as the package README describes: a stream that cannot become quiet
 within the bound reports an I/O close error and may be retained rather than
 reclaimed, so the channel does not promise resource reclamation on that path.
+The channel also keeps the TCP client its session was established over, and a
+stream close that fails with a primary I/O error is followed by that client's
+typed transport close: a client whose owning loop has been released is reported
+there as `.closed`, and only that outcome replaces the stream's failure, so the
+close reports `.net` `closed` and an interruption it triggered names that
+closed outcome beside the trigger. A transport close that succeeds, or fails
+with any other error, leaves the stream's own failure as the close's outcome.
 Every later read or write on the same handle reports `.net` `closed`.
 
 The channel is closed at most once. The first operation to take the channel out
@@ -63,26 +75,34 @@ namespace AmqpLeanIn.Channel
 
 /-- The channel's lifecycle: usable, being torn down with the shared completion
 of its single close, or terminally closed with the close's retained outcome
-(`none` for a successful close, the stream's own failure otherwise). The
+(`none` for a successful close, the teardown's own failure otherwise). The
 transition out of `open` happens before the TLS stream is closed, so a later
-read or write is refused without touching the stream. -/
+read or write is refused without touching the stream.
+
+The channel's retained TCP client lives here and nowhere else. It is the client
+the TLS session was established over, kept for typed teardown only: when closing
+the stream fails with a primary I/O error, that client's transport close reports
+whether its owning loop has been released. The `open` → `closing` transition
+carries it to the one caller that owns the close, and the terminal `closed`
+state drops it. -/
 private inductive Lifecycle where
-  | open
-  | closing (result : LeanIn.Task.Join (Option LeanIn.Net.Error))
+  | open (client : LeanIn.Net.Tcp.Client)
+  | closing (client : LeanIn.Net.Tcp.Client)
+      (result : LeanIn.Task.Join (Option LeanIn.Net.Error))
   | closed (failure : Option LeanIn.Net.Error)
 
 /-- A connected peer. The constructor is private; only `connect` creates one. -/
 structure Channel where
   private mk ::
-  /-- The verified TLS stream, which owns the TCP client and the session. -/
+  /-- The verified TLS session whose reads and writes the channel performs. -/
   private stream : LeanIn.Net.Tls.Stream
   /-- The clock supplied at connect, used for read and write deadline races;
   `none` selects the live clock. -/
   private raceClock : Option LeanIn.Runtime.Clock
   /-- The runtime registrations the read races use. -/
   private hooks : LeanIn.Runtime.Hooks
-  /-- The channel's lifecycle; `closing` carries the shared completion of its
-  single close. -/
+  /-- The channel's lifecycle; `closing` carries the retained TCP client and
+  the shared completion of its single close. -/
   private lifecycle : Std.Mutex Lifecycle
 
 /-- Options for an operation on a connected channel. -/
@@ -198,16 +218,19 @@ refused. -/
 private def isTerminalIO (channel : Channel) : IO Bool :=
   channel.lifecycle.atomically do
     match ← get with
-    | .open => return false
-    | .closing _ | .closed _ => return true
+    | .open _ => return false
+    | .closing _ _ => return true
+    | .closed _ => return true
 
 /-- What a caller of `beginTeardown` learned: the close already finished with
 this outcome, a close is in flight with this shared completion to await, or this
-caller owns the close and must start it with the installed completion. -/
+caller owns the close — with the retained client that close needs — and must
+start it with the installed completion. -/
 private inductive CloseClaim where
   | finished (failure : Option LeanIn.Net.Error)
   | waiting (result : LeanIn.Task.Join (Option LeanIn.Net.Error))
-  | owner (result : LeanIn.Task.Join (Option LeanIn.Net.Error))
+  | owner (client : LeanIn.Net.Tcp.Client)
+      (result : LeanIn.Task.Join (Option LeanIn.Net.Error))
 
 /-- Take the channel out of service and report whether this caller owns the
 single close. A caller that finds the channel `open` installs the close's shared
@@ -220,10 +243,10 @@ private def beginTeardown (channel : Channel) : IO CloseClaim := do
   channel.lifecycle.atomically do
     match ← get with
     | .closed failure => return .finished failure
-    | .closing result => return .waiting result
-    | .open =>
-        set (Lifecycle.closing fresh)
-        return .owner fresh
+    | .closing _ result => return .waiting result
+    | .open client =>
+        set (Lifecycle.closing client fresh)
+        return .owner client fresh
 
 /-- Record the close's outcome as the channel's terminal state. -/
 private def finishTeardown (channel : Channel) (failure : Option LeanIn.Net.Error) : IO Unit :=
@@ -238,19 +261,35 @@ private def awaitResult {α : Type} (result : LeanIn.Task.Join α) :
   ⟨fun k ctx =>
     LeanIn.Task.Join.onReady result ctx (fun value ctx' => k (.ok value) ctx')⟩
 
+/-- The teardown's own outcome. The TLS stream is closed first and its failure
+is kept. A primary `.io` from that close is a wire-level failure, so the
+retained TCP client is closed on the transport channel as well: LeanIn reports a
+client whose owning loop has been released as `.closed`, and only that
+structural outcome replaces the stream's failure, because it says the loop was
+already gone rather than that a live session's close failed. A transport close
+that succeeds, or fails with any other error — a live session's `.io` included —
+leaves the stream's own failure standing. -/
+private def closeOutcome (channel : Channel) (client : LeanIn.Net.Tcp.Client) :
+    LeanIn.Task.EAsync AmqpLeanIn.Error (Option LeanIn.Net.Error) := do
+  match ← capture (LeanIn.Net.Tls.close channel.stream) with
+  | .ok () => pure none
+  | .error streamFailure =>
+      match streamFailure with
+      | .io _ => do
+          match ← capture (LeanIn.Net.Tcp.transport.close client) with
+          | .error .closed => pure (some .closed)
+          | _ => pure (some streamFailure)
+      | _ => pure (some streamFailure)
+
 /-- The channel's single teardown: close the TLS stream once, record the outcome
 as the channel's terminal state, and publish it to every caller parked on the
 shared completion. It runs as the channel's own spawned task, so cancelling a
 caller — one that started the close included — cannot cancel it or strand the
 channel in `.closing`. -/
-private def teardownWorker (channel : Channel)
+private def teardownWorker (channel : Channel) (client : LeanIn.Net.Tcp.Client)
     (result : LeanIn.Task.Join (Option LeanIn.Net.Error)) :
     LeanIn.Task.EAsync AmqpLeanIn.Error (Option LeanIn.Net.Error) := do
-  let closed ← capture (LeanIn.Net.Tls.close channel.stream)
-  let failure : Option LeanIn.Net.Error :=
-    match closed with
-    | .ok () => none
-    | .error error => some error
+  let failure ← closeOutcome channel client
   liftIO (finishTeardown channel failure)
   let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
   liftIO (LeanIn.Task.Join.resolve result push failure)
@@ -264,9 +303,9 @@ private def beginRunTeardown (channel : Channel) :
   match ← liftIO (beginTeardown channel) with
   | .finished failure => return .finished failure
   | .waiting result => return .waiting result
-  | .owner result => do
-      let _ ← LeanIn.Task.MonadAsync.spawn (teardownWorker channel result)
-      return .owner result
+  | .owner client result => do
+      let _ ← LeanIn.Task.MonadAsync.spawn (teardownWorker channel client result)
+      return .owner client result
 
 /-- Await the completion of a close that `beginRunTeardown` began, or reuse a
 finished close's retained outcome. -/
@@ -274,7 +313,7 @@ private def awaitClaim (claim : CloseClaim) :
     LeanIn.Task.EAsync AmqpLeanIn.Error (Option LeanIn.Net.Error) :=
   match claim with
   | .finished failure => pure failure
-  | .waiting result | .owner result => awaitResult result
+  | .waiting result | .owner _ result => awaitResult result
 
 /-- Report the close's outcome to a caller: a finished close is reused, an
 in-flight one is awaited, and a channel still `open` gets the channel's single
@@ -556,7 +595,7 @@ def connect (host : String) (port : UInt16)
                   let cleanup ← closeLateStream stream
                   throw (terminalError "the connection was cancelled" .cancelled cleanup)
                 else do
-                  let lifecycle : Std.Mutex Lifecycle ← liftIO (Std.Mutex.new .open)
+                  let lifecycle : Std.Mutex Lifecycle ← liftIO (Std.Mutex.new (.open client))
                   return ⟨stream, options.clock, hooks, lifecycle⟩
 
 /-- What ended a write's wait for its send: the send itself or the caller's stop
@@ -780,9 +819,11 @@ The close runs once. A success is idempotent: a later `close` returns without
 touching the stream, and a later read or write reports `.net` `closed`. A failed
 close is retained, so a repeated `close` reports that same failure rather than a
 success the teardown never reached, and a read that a budget or stop interrupted
-shares the outcome instead of starting a second close. The close runs as the
-channel's own task, so a caller cancelled while it waits stops waiting without
-aborting the teardown. -/
+shares the outcome instead of starting a second close. The stream's own I/O
+failure is reported as `.tls` `io`; when the retained TCP client's owning loop
+is already released, that structured outcome is reported instead, as `.net`
+`closed`. The close runs as the channel's own task, so a caller cancelled while
+it waits stops waiting without aborting the teardown. -/
 def close (channel : Channel) : LeanIn.Task.EAsync AmqpLeanIn.Error Unit := do
   match ← runTeardown channel with
   | none => return ()
