@@ -1,5 +1,7 @@
 import Client.Profile.ServiceBus
 import Client.BrokerProfile
+import Client.Message
+import Generated.Oasis.Types
 
 /-!
 # The Service Bus address's role evidence
@@ -18,8 +20,16 @@ the first segment, the topic's node name. The subscription source scenario build
 same two-segment address, as a receiver does when it listens on a subscription, and
 expects the subscription's node path, `<topic>/subscriptions/<subscription>`.
 
+The scheduled-enqueue scenario carries a message annotation through the profile and the
+public message codec: the downstream client asks the public `BrokerProfile.annotate`
+operation for the annotations to send, builds the message-annotations section from that
+answer, and round-trips it through `encodeMessage` and `decodeMessage`. The section it
+expects is built independently from the same key and timestamp, so an annotation the
+profile drops, renames, or retypes cannot pass.
+
 Every scenario is evaluated and reported whether it passes or fails. Nothing here reads a
-clock, a network, or a random source.
+clock, a network, or a random source. Descriptors come from `Generated.Oasis.Types`,
+never from a code written in this file.
 -/
 
 namespace SpecAMQP.Client.Test.ServiceBus
@@ -27,6 +37,8 @@ namespace SpecAMQP.Client.Test.ServiceBus
 open SpecAMQP.Client
 open SpecAMQP.Client.BrokerProfile
 open SpecAMQP.Client.Profile.ServiceBus (serviceBus)
+open SpecAMQP.Generated.Oasis (types)
+open SpecAMQP.Spec.Codec (Value sameValue)
 
 /-- One scenario's outcome, reported whether it passed or not. -/
 structure Finding where
@@ -111,6 +123,68 @@ def subscriptionSourceScenarioFinding : Finding :=
       if sameResult actual expected then ""
       else s!"rendered {renderResult actual}, expected {renderResult expected}" }
 
+/-- The descriptor code the declared surface gives a type, by type name. -/
+def descriptorCodeOf (name : String) : Except String Nat :=
+  match types.find? (fun entry => entry.name == name) with
+  | none => .error s!"the declared surface has no type named {name}"
+  | some decl =>
+    match decl.descriptor with
+    | none => .error s!"the declared surface gives {name} no descriptor"
+    | some descriptor => .ok descriptor.code
+
+/-- A section: the declared descriptor of a section type, then the body. -/
+def sectionOf (name : String) (body : Value) : Except String Value :=
+  match descriptorCodeOf name with
+  | .error message => .error message
+  | .ok code => .ok (.described (.ulong code) body)
+
+/-- The annotation key the scheduled-enqueue scenario supplies and expects. -/
+def scheduledEnqueueKey : String := "x-opt-scheduled-enqueue-time"
+
+/-- The fixed synthetic timestamp the scheduled-enqueue scenario supplies and expects. -/
+def scheduledEnqueueTimestamp : Int := 1700000000123
+
+/-- The scheduled-enqueue scenario: the downstream client supplies one annotation to the
+public `BrokerProfile.annotate` operation, builds the actual message-annotations section
+from what the profile returned, and round-trips it through the public `encodeMessage` and
+`decodeMessage`. The expected section is built independently from the same key and fixed
+timestamp, so the complete-list comparison binds the symbol key to that timestamp through
+both the profile and the codec; a dropped, renamed, mistyped, or changed annotation cannot
+pass. -/
+def scheduledEnqueueScenarioFinding : Finding :=
+  let label := "Service Bus scheduled enqueue annotation survives the message round trip"
+  let supplied : Annotation :=
+    { key := scheduledEnqueueKey, value := .timestamp scheduledEnqueueTimestamp }
+  let annotated := BrokerProfile.annotate serviceBus [supplied]
+  let actualBody : Value :=
+    .map (annotated.map (fun annotation => (.symbol annotation.key, annotation.value)))
+  let expectedBody : Value :=
+    .map [(.symbol scheduledEnqueueKey, .timestamp scheduledEnqueueTimestamp)]
+  match sectionOf "message-annotations" actualBody,
+      sectionOf "message-annotations" expectedBody with
+  | .ok actualSection, .ok expectedSection' =>
+    match encodeMessage ⟨[actualSection]⟩ with
+    | .error reason =>
+      { label := label, passed := false, detail := s!"encoding refused: {reason.message}" }
+    | .ok octets =>
+      match decodeMessage octets with
+      | .error reason =>
+        { label := label, passed := false, detail := s!"decoding refused: {reason.message}" }
+      | .ok message =>
+        let expected := [expectedSection']
+        let passed := sameValue (.list message.sections) (.list expected)
+        { label := label,
+          passed := passed,
+          detail :=
+            if passed then ""
+            else s!"decoded {repr message.sections}, expected {repr expected}" }
+  | .error message, _ =>
+    { label := label, passed := false,
+      detail := s!"no actual message-annotations section: {message}" }
+  | _, .error message =>
+    { label := label, passed := false,
+      detail := s!"no expected message-annotations section: {message}" }
+
 def report (findings : List Finding) : IO UInt32 := do
   for finding in findings do
     if finding.passed then IO.println s!"ok   {finding.label}"
@@ -129,7 +203,8 @@ def main : IO UInt32 :=
     [ targetScenarioFinding,
       sourceScenarioFinding,
       topicTargetScenarioFinding,
-      subscriptionSourceScenarioFinding ]
+      subscriptionSourceScenarioFinding,
+      scheduledEnqueueScenarioFinding ]
 
 end SpecAMQP.Client.Test.ServiceBus
 
