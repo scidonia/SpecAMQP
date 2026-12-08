@@ -401,11 +401,11 @@ vectors.
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "loopback connection and SASL peers accept the emitted frames",
+        "in-process connection and SASL peers (the specification's own endpoint) accept the emitted frames",
         "illegal-state and unoffered-mechanism refusals are surfaced",
         "the emitted octets agree with Spec.Frame.writeFrame"
       ],
-      "commit": "client: emit the connection and SASL layer"
+      "commit": "client: emit the connection and SASL layer (landed as 99dc615, 1e7e163, dc7095c, 066a5e5, 20048aa)"
     },
     {
       "id": "E3",
