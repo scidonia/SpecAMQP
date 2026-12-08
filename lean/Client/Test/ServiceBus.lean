@@ -20,12 +20,13 @@ the first segment, the topic's node name. The subscription source scenario build
 same two-segment address, as a receiver does when it listens on a subscription, and
 expects the subscription's node path, `<topic>/subscriptions/<subscription>`.
 
-The scheduled-enqueue scenario carries a message annotation through the profile and the
-public message codec: the downstream client asks the public `BrokerProfile.annotate`
-operation for the annotations to send, builds the message-annotations section from that
-answer, and round-trips it through `encodeMessage` and `decodeMessage`. The section it
-expects is built independently from the same key and timestamp, so an annotation the
-profile drops, renames, or retypes cannot pass.
+The scheduled-enqueue and partition-key scenarios carry a message annotation through the
+profile and the public message codec: the downstream client asks the public
+`BrokerProfile.annotate` operation for the annotations to send, builds the
+message-annotations section from that answer, and round-trips it through `encodeMessage`
+and `decodeMessage`. The section each scenario expects is built independently from its
+own key and value, a timestamp for scheduled-enqueue and a string for partition-key, so an
+annotation the profile drops, renames, or retypes cannot pass.
 
 Every scenario is evaluated and reported whether it passes or fails. Nothing here reads a
 clock, a network, or a random source. Descriptors come from `Generated.Oasis.Types`,
@@ -185,6 +186,54 @@ def scheduledEnqueueScenarioFinding : Finding :=
     { label := label, passed := false,
       detail := s!"no expected message-annotations section: {message}" }
 
+/-- The annotation key the partition-key scenario supplies and expects. -/
+def partitionKeyAnnotationKey : String := "x-opt-partition-key"
+
+/-- The fixed partition key the partition-key scenario supplies and expects as a string
+value. -/
+def partitionKeyValue : String := "<partition-key>"
+
+/-- The partition-key scenario: the downstream client supplies one annotation with the
+partition-key symbol key and a string value to the public `BrokerProfile.annotate`
+operation, builds the actual message-annotations section from what the profile returned,
+and round-trips it through the public `encodeMessage` and `decodeMessage`. The expected
+section is built independently from the literal key and the same fixed value, so the
+complete-list comparison binds that symbol key to a string value through both the profile
+and the codec; a dropped, renamed, or retyped annotation cannot pass. -/
+def partitionKeyScenarioFinding : Finding :=
+  let label := "Service Bus partition key annotation survives the message round trip"
+  let supplied : Annotation :=
+    { key := partitionKeyAnnotationKey, value := .string partitionKeyValue }
+  let annotated := BrokerProfile.annotate serviceBus [supplied]
+  let actualBody : Value :=
+    .map (annotated.map (fun annotation => (.symbol annotation.key, annotation.value)))
+  let expectedBody : Value :=
+    .map [(.symbol partitionKeyAnnotationKey, .string partitionKeyValue)]
+  match sectionOf "message-annotations" actualBody,
+      sectionOf "message-annotations" expectedBody with
+  | .ok actualSection, .ok expectedSection' =>
+    match encodeMessage ⟨[actualSection]⟩ with
+    | .error reason =>
+      { label := label, passed := false, detail := s!"encoding refused: {reason.message}" }
+    | .ok octets =>
+      match decodeMessage octets with
+      | .error reason =>
+        { label := label, passed := false, detail := s!"decoding refused: {reason.message}" }
+      | .ok message =>
+        let expected := [expectedSection']
+        let passed := sameValue (.list message.sections) (.list expected)
+        { label := label,
+          passed := passed,
+          detail :=
+            if passed then ""
+            else s!"decoded {repr message.sections}, expected {repr expected}" }
+  | .error message, _ =>
+    { label := label, passed := false,
+      detail := s!"no actual message-annotations section: {message}" }
+  | _, .error message =>
+    { label := label, passed := false,
+      detail := s!"no expected message-annotations section: {message}" }
+
 def report (findings : List Finding) : IO UInt32 := do
   for finding in findings do
     if finding.passed then IO.println s!"ok   {finding.label}"
@@ -204,7 +253,8 @@ def main : IO UInt32 :=
       sourceScenarioFinding,
       topicTargetScenarioFinding,
       subscriptionSourceScenarioFinding,
-      scheduledEnqueueScenarioFinding ]
+      scheduledEnqueueScenarioFinding,
+      partitionKeyScenarioFinding ]
 
 end SpecAMQP.Client.Test.ServiceBus
 
