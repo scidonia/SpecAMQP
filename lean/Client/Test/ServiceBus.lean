@@ -2,16 +2,21 @@ import Client.Profile.ServiceBus
 import Client.BrokerProfile
 
 /-!
-# The Service Bus queue address's role evidence
+# The Service Bus address's role evidence
 
-A downstream client of the public Service Bus profile builds a logical address whose sole
-segment is a queue name and asks the public `BrokerProfile.renderAddress` operation for the
-link's `target` and `source` address. Each scenario is set up independently: it binds its
-own queue name, builds its own address from that value, and compares the operation's
-complete `Except ProfileError String` result with the exact value the address was built
-from, so a near-miss rendering cannot pass either check.
+A downstream client of the public Service Bus profile builds a logical address and asks
+the public `BrokerProfile.renderAddress` operation for the link's `target` and `source`
+address. Each scenario is set up independently: it binds its own names, builds its own
+address from those values, and compares the operation's complete
+`Except ProfileError String` result with the exact value the address was built from, so a
+near-miss rendering cannot pass.
 
-Both scenarios are evaluated and reported whether they pass or fail. Nothing here reads a
+The queue scenarios build a one-segment address whose sole segment is a queue name and
+expect that name for either role. The topic target scenario builds a two-segment
+`<topic>`/`<subscription>` address, as a sender does when it sends to a topic, and expects
+the first segment, the topic's node name.
+
+Every scenario is evaluated and reported whether it passes or fails. Nothing here reads a
 clock, a network, or a random source.
 -/
 
@@ -67,21 +72,42 @@ def sourceScenarioFinding : Finding :=
   queueRoleFinding "Service Bus queue source address names the queue entity"
     AddressRole.source
 
+/-- The topic name the topic target scenario builds its address from. -/
+def topicName : String := "<topic>"
+
+/-- The subscription name the topic target scenario's second address segment is built
+from. -/
+def subscriptionName : String := "<subscription>"
+
+/-- The topic target scenario: a downstream sender builds an address whose segments are
+exactly the topic then the subscription and asks the public renderer for the link's
+target. The comparison binds the two-segment input and the `.target` role to the complete
+result, so a result naming anything but that same topic entity fails. -/
+def topicTargetScenarioFinding : Finding :=
+  let address : Address := { segments := [topicName, subscriptionName] }
+  let expected : Except ProfileError String := .ok topicName
+  let actual := BrokerProfile.renderAddress serviceBus address AddressRole.target
+  { label := "Service Bus topic target address names the topic entity",
+    passed := sameResult actual expected,
+    detail :=
+      if sameResult actual expected then ""
+      else s!"rendered {renderResult actual}, expected {renderResult expected}" }
+
 def report (findings : List Finding) : IO UInt32 := do
   for finding in findings do
     if finding.passed then IO.println s!"ok   {finding.label}"
     else IO.println s!"FAIL {finding.label}: {finding.detail}"
   let failures := findings.filter (fun finding => !finding.passed)
   if failures.isEmpty then
-    IO.println s!"service bus queue addresses: {findings.length} check(s) passed"
+    IO.println s!"service bus addresses: {findings.length} check(s) passed"
     return 0
   else
-    IO.println s!"service bus queue addresses: {failures.length} of {findings.length} \
+    IO.println s!"service bus addresses: {failures.length} of {findings.length} \
       check(s) failed"
     IO.Process.exit 1
 
 def main : IO UInt32 :=
-  report [targetScenarioFinding, sourceScenarioFinding]
+  report [targetScenarioFinding, sourceScenarioFinding, topicTargetScenarioFinding]
 
 end SpecAMQP.Client.Test.ServiceBus
 
