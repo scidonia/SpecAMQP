@@ -61,20 +61,19 @@ leaves them unchanged and emits nothing.
 
 ## Delivery count
 
-The delivery count is a link-level quantity of the delivery, not a field of the
-disposition: the artifact's disposition table declares none, so this layer has no place
-on the wire to put it. It is not the message Header's `delivery-count` field either: this
-layer neither reads nor writes a message, let alone a Header. The count is therefore the
-caller's metadata about the delivery it settles, supplied with that delivery, and the
-policy records it so it is not dropped at the boundary.
+`Delivery.deliveryCount` is caller-supplied metadata: the number of prior unsuccessful
+delivery attempts. Its E5 local constructor default is zero. AMQP Flow `delivery-count`
+is a sender-initialized sequence number, not an attempt count. The policy does not read
+wire count fields, including the AMQP Header `delivery-count` attempt field, and the
+disposition declares no field for the count.
 
 The policy keeps the delivery it most recently wrote an outcome for, with the count the
 caller supplied for it, and `Settlement.deliveryCount` answers for that delivery by the
 role and delivery number the caller named. A disposition naming a different delivery
 replaces the record: a client that retained each delivery would grow without bound. A
 refused request records nothing, because no disposition was written. The count is
-reported exactly as supplied: no outcome changes it, and this layer implements none of
-rules that the flow layer, the receive layer, and the delivery-state machine apply.
+reported exactly as supplied: no outcome changes it, and the policy does not apply
+the counting rules of the flow layer, the receive layer, or the delivery-state machine.
 
 ## Lock token
 
@@ -98,12 +97,13 @@ both answered with no token.
 ## At-least-once
 
 The policy is written for at-least-once delivery. Acceptance reports that the message
-was processed; release reports that this delivery was not and will not be acted upon;
+was processed; release reports that this transfer was not and will not be acted upon;
 rejection reports that the receiver rejected the message, with the optional `error`
-field omitted; modification reports that the message was modified but not processed,
-with the optional `delivery-failed`, `undeliverable-here`, and `message-annotations`
-fields omitted so that the frame carries the default modified state. The delivery count
-and lock token the caller supplied with the delivery are recorded for every decision;
+field omitted. The modified outcome reports that this transfer was not and will not be
+acted upon and that the message SHOULD be modified in the specified ways at the node.
+The policy emits the default modified state with the optional `delivery-failed`,
+`undeliverable-here`, and `message-annotations` fields omitted, so it specifies no changes.
+The delivery count and lock token the caller supplied are recorded for every decision;
 no outcome field is derived from either. No decision changes the configured settlement
 modes. This policy does not decide whether the message is delivered again: the receive
 engine, the flow layer, and the peer own redelivery eligibility and any later delivery,
@@ -164,18 +164,18 @@ number as the disposition's `first` and `last` bound; a single delivery's range 
 ends at the same number.
 
 The delivery count and the lock token are the caller's metadata about that delivery, and
-they are supplied here because the disposition frame declares no field for either. A
-caller that names no count carries the count's declared default of zero, and a caller that
-holds no lock token supplies none. -/
+they are supplied here because the disposition frame declares no field for either.
+`Delivery.deliveryCount` defaults to zero locally in E5, and a caller that holds no lock
+token supplies none. -/
 structure Delivery where
   /-- The role of the link endpoint whose deliveries the disposition settles. -/
   role : Role
   /-- The delivery number the disposition settles. -/
   deliveryNumber : Nat
-  /-- The number of prior unsuccessful delivery attempts this delivery carries, as the
-  caller knows it. It is link-level metadata of the delivery, not the message Header's
-  `delivery-count` field, which this layer neither reads nor writes; the field's declared
-  default is zero, and so is the value here when the caller supplies none. -/
+  /-- `Delivery.deliveryCount` is caller-supplied metadata for prior unsuccessful
+  delivery attempts. Its E5 local constructor default is zero. AMQP Flow `delivery-count`
+  is a sender-initialized sequence number. The policy reads no wire count fields,
+  including the AMQP Header `delivery-count` attempt field. -/
   deliveryCount : Nat := 0
   /-- The profile-specific lock identifier the caller holds for the delivery, when it
   holds one, as opaque octets whose meaning belongs to the receiving profile. It is not
@@ -200,11 +200,11 @@ inductive Request where
   whether the message is delivered again; the receive engine, the flow layer, and the
   peer own that. -/
   | reject (delivery : Delivery)
-  /-- Report the modified outcome: the message was modified but not processed. The
-  generated table marks that outcome's `delivery-failed`, `undeliverable-here`, and
-  `message-annotations` fields optional, so this decision omits them and carries the
-  default modified state. It does not decide whether the message is delivered again;
-  the receive engine, the flow layer, and the peer own that. -/
+  /-- Report that this transfer was not and will not be acted upon and that the message
+  SHOULD be modified in the specified ways at the node. This policy emits the default
+  modified state, omitting the optional `delivery-failed`, `undeliverable-here`, and
+  `message-annotations` fields, so it specifies no changes. It does not decide whether
+  the message is delivered again; the receive engine, the flow layer, and the peer own that. -/
   | modify (delivery : Delivery)
 deriving Repr, BEq
 
@@ -281,8 +281,8 @@ private def acceptedState : Except Refusal Value :=
   outcomeState "accepted"
 
 /-- The released delivery state: the descriptor the generated table declares for
-`released`, with an empty field list. Releasing says the message was not and will not be
-processed; it says nothing by itself about whether the delivery is settled. -/
+`released`, with an empty field list. Releasing says this transfer was not and will not be
+acted upon; it says nothing by itself about whether the delivery is settled. -/
 private def releasedState : Except Refusal Value :=
   outcomeState "released"
 
@@ -402,12 +402,15 @@ private def deliveryOf : Request → Delivery
 
 /-- Consume one settlement event on behalf of the supplied session.
 
-The session must be the one the policy was constructed on; the disposition layer checks
-that, because the policy holds that layer's engine. A request is translated into its
-initial disposition; every other event is forwarded unchanged. A refusal returns before
-an effect exists, and a taken request's effects are the disposition layer's ordered
-octets and notification. A taken request records the delivery it wrote an outcome for,
-so the delivery count and lock token stay observable; a refused one records nothing. -/
+The caller must pair the policy with the session it was constructed for. The policy does
+not track session identity. The disposition layer checks the supplied session's channel
+and, for requests, its active phase, but does not check session identity.
+
+A request is translated into its initial disposition; every other event is forwarded
+unchanged. A refusal returns before an effect exists, and a taken request's effects are
+the disposition layer's ordered octets and notification. A taken request records the
+delivery it wrote an outcome for, so the delivery count and lock token stay observable;
+a refused one records nothing. -/
 def step (session : SpecAMQP.Client.Session.Session) (settlement : Settlement)
     (event : Event Request) :
     Except Refusal (Settlement × List (Effect Notification)) := do

@@ -35,21 +35,27 @@ field, and the modified state omits that outcome's optional `delivery-failed`,
 The notification beside the octets is exactly `.disposed` over the supplied delivery
 range.
 
-The release decision reports that this delivery was not and will not be acted upon, the
-reject decision reports that the receiver rejected the message, and the modify decision
-reports that the message was modified but not processed; all are settled under the current
-default-first API. Nothing here asserts that the message becomes eligible for redelivery
-or is delivered again; the receive engine, the flow layer, and the peer own redelivery.
+The release decision reports that this transfer was not and will not be acted upon; the
+reject decision reports that the receiver rejected the message. The modified outcome
+reports that this transfer was not and will not be acted upon and that the message SHOULD
+be modified in the specified ways at the node. This policy omits all optional modified
+fields and therefore specifies no changes. All are settled under the current default-first
+API. Nothing here asserts that the message becomes eligible for redelivery or is delivered
+again; the receive engine, the flow layer, and the peer own redelivery.
 The delivery count and the lock token are the caller's metadata, and the accessors above
 report them for the delivery the policy just settled. No check asserts a delivery count on
 the frame or in a message Header, and no check asserts a lock token on the disposition
 frame or in a refusal: this test claims no acquisition, renewal, or matching of a lock
-token, no reading of it as a Service Bus token or an AMQP `delivery-tag`. The combined
-constructor cases observe the configured receiver mode on the returned policy and the
-configured sender mode after the second-mode accept. The first-mode accept emits a
-settled disposition; second-mode accept, release, reject, and modify emit their declared
-outcomes with `settled=false`. Nothing here asserts attach negotiation, sender-mode-
-dependent transfer or disposition-frame behavior, or exactly-once delivery.
+token, no reading of it as a Service Bus token or an AMQP `delivery-tag`.
+The mode cases cross the configured inputs on independent sessions: with the sender
+mode fixed at `.settled`, a first-mode accept is compared with the second-mode accept,
+and with the receiver mode fixed at `.first` and the decision fixed at accept, a sender
+`.settled` case is compared with a sender `.unsettled` case. Each asserts the returned
+receiver mode and the disposition's `settled` bit, so `.first` settles and `.second`
+leaves the disposition unsettled. Second-mode accept, release, reject, and modify each
+emit their declared outcome with `settled=false`. These cases join the existing union of
+settlement findings. Nothing here asserts attach negotiation, sender-mode-dependent
+transfer or disposition-frame behavior, or exactly-once delivery.
 
 Nothing here reads a socket, a clock, a random source, or a file; the session and the
 frame parser run in memory.
@@ -781,7 +787,9 @@ def modeOutcomeFindings (label : String) (senderMode : SenderSettleMode)
 
 /-- Observe first-mode accept and all four second-mode decisions, each on its own session. -/
 def receiverSettleModeFindings : List Finding :=
-  modeOutcomeFindings "the first-mode accept" .mixed .first 37 .accept
+  modeOutcomeFindings "the first-mode accept" .settled .first 37 .accept
+    acceptedState "emits accepted state" true
+  ++ modeOutcomeFindings "the first-mode accept with sender unsettled" .unsettled .first 59 .accept
     acceptedState "emits accepted state" true
   ++ modeOutcomeFindings "the second-mode accept" .settled .second 41 .accept
     acceptedState "emits accepted state" false
@@ -797,8 +805,9 @@ def receiverSettleModeFindings : List Finding :=
 scenario's checks, then the release scenario's, then the reject scenario's, then the
 modify scenario's, then the delivery-count scenario's, then the lock-token scenario's,
 then the configured sender-settle-mode choices and the default sender-settle-mode check,
-then the first- and second-mode receiver observations, disposition outcomes and settled
-bits, and the second-mode accept's configured sender mode. -/
+then the first-mode accept with a settled sender and the first-mode accept with an
+unsettled sender, the four second-mode outcome observations with their disposition
+outcomes and settled bits, and the second-mode accept's configured sender mode. -/
 def allFindings : List Finding :=
   (match acceptSteps with
    | .ok findings => findings

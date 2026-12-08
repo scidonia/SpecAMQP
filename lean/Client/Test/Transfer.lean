@@ -1304,7 +1304,7 @@ requests from them, and emits through the public API. `Client.Settlement` now ex
 the settlement policy boundary. The transfer's message-format is the fixed AMQP 1.0
 format 0 that `Client.Message` models, and the check binds the emitted field to it. -/
 
-/-- A settlement policy's decision, in the shape E5 will hand downstream: the role whose
+/-- A settlement policy's decision, in the shape `Client.Settlement` hands downstream: the role whose
 deliveries it is about, the range, the settlement, and the delivery state it chose. -/
 structure SettlementDecision where
   role : LinkRole
