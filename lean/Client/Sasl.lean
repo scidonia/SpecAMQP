@@ -1,32 +1,46 @@
 import Client.BrokerProfile
 import Client.State
 import Spec.Connection
+import Spec.Frame
 
 /-!
-# The client's SASL layer: the protocol header and received octets
+# The client's SASL layer: mechanism selection and initiation
 
 `Client.State` fixes the client's vocabulary, and `Client.Connection` is the connection
-layer's engine. This module is the security layer's engine: it writes this peer's SASL
-protocol header, and it passes the octets a channel delivers back to the specification's
-connection layer.
+layer's engine. This module is the security layer's: it writes the SASL protocol header,
+chooses a mechanism from those the partner announced through the broker profile's policy,
+and writes the `sasl-init` that names it.
 
-Two boundaries keep this module from deciding what the specification decides:
+Three boundaries keep this module from deciding what the specification decides:
 
-* **Legality is the dialogue's.** The header is submitted to `Spec.Connection.step` as a
-  send on the engine's own endpoint, so the dialogue's layer, phase and direction decide
-  whether the moment permits it. A moment the table forbids is a refusal the caller
-  sees, not an emission.
-* **The declared surface supplies the constants.** The header's protocol id and version
-  are `Layer.version`'s answer for the SASL layer, so a caller cannot offer a version
-  the exchange is not in and cannot send an AMQP header from the security layer. A
-  table that states no SASL version is refused rather than answered with a transcribed
-  one.
+* **Selection is the profile's.** `BrokerProfile.selectAuthentication` is called with
+  the mechanisms the partner's `sasl-mechanisms` frame announced, as the specification
+  recorded them in the endpoint. This module has no preference order and no mechanism
+  list of its own: it initiates with the mechanism the profile selected, and it compares
+  no mechanism names itself — a mechanism is a symbol, and no clause makes mechanism
+  names case-insensitive.
+* **Legality is the dialogue's.** The initiation is submitted to
+  `Spec.Connection.step` as a send, so the dialogue's phase, the client direction and the
+  requirement that the mechanism be one the partner announced are the layer's refusals
+  rather than checks repeated here. The profile's selection is a request to initiate, not
+  a licence to put octets on the wire. Selection and encoding happen first, because the
+  mechanism is chosen before a frame body exists to submit, so a profile that selects no
+  SASL mechanism, or a table that cannot describe the initiation, reports that refusal
+  without asking the dialogue what phase it is in — out of phase, a local refusal can
+  therefore surface where a phase refusal would have been due.
+* **Encoding is the frame writer's.** The body is a `sasl-init` whose descriptor is
+  looked up in the generated type table by name, and the octets are
+  `Spec.Frame.writeFrame`'s answer to a SASL frame on channel 0. Those same octets are
+  the ones submitted to the layer and the ones returned as `Effect.octets`.
 
-## What the engine sends
+## What the initiation carries
 
-`Request.sendHeader` writes this peer's SASL protocol header. It is the alphabet's only
-request, and it carries no mechanism: mechanism selection and the `sasl-init` that would
-name a selection are not part of this engine's surface.
+`sasl-init` declares one mandatory field, `mechanism`, and two optional ones,
+`initial-response` and `hostname`. The initiation this module writes sets only the
+mechanism: the field list stops after it, which the trailing-null rule turns into the two
+unset fields. Credential material and a target hostname belong to the layers that own
+them, and a client that invented either here would be putting a value on the wire that no
+request supplied.
 
 ## What the engine does with received octets
 
@@ -35,17 +49,20 @@ the engine's endpoint after the partner's header, after its mechanisms, and afte
 challenge or an outcome is the specification's endpoint after that frame. Receiving
 writes nothing of its own; a refusal is reported rather than turned into octets.
 
-The engine does not choose a mechanism, write a `sasl-init`, answer a challenge, send a
-response or an outcome, read a credential, or open a socket, a clock or a random source.
-Those are the SASL dialogue's remaining steps and the credential and transport layers'
-behaviour.
+The engine writes only the header and the initiation. It does not answer a challenge,
+send a response or an outcome, read a credential, or open a socket, a clock or a random
+source. Those are the SASL dialogue's remaining steps and the credential and transport
+layers' behaviour, and nothing here pre-empts them.
 -/
 
 namespace SpecAMQP.Client.Sasl
 
+open SpecAMQP.Client.BrokerProfile (Authentication Mechanism)
 open SpecAMQP.Client.State (ClientState Effect Event)
 open SpecAMQP.Harness (Octets)
+open SpecAMQP.Spec.Codec (Value)
 open SpecAMQP.Spec.Connection (Endpoint Layer ProtocolHeader ProtocolId Refusal)
+open SpecAMQP.Spec.Frame (Frame FrameType)
 
 /-- The SASL engine's state: the specification's connection endpoint.
 
@@ -64,14 +81,109 @@ def Engine.initial : Engine := ⟨Endpoint.initialFor .sasl⟩
 
 /-- What the application asks the SASL engine to do.
 
-The alphabet names a protocol operation, not a frame constructor. It carries no
-mechanism: mechanism selection is not part of this engine's surface, so a request that
-named one would advertise a selection this module does not make. -/
+The alphabet names protocol operations, not frame constructors. Neither request carries a
+mechanism: which one to initiate is the profile's decision over what the partner offered,
+and a request that named one would be a second selection policy beside the profile's. -/
 inductive Request where
   /-- Write this peer's SASL protocol header. The version and protocol id are the
   declared surface's, not the caller's. -/
   | sendHeader
+  /-- Select a mechanism through the profile and write the `sasl-init` naming it. Legal
+  only where the dialogue's send direction and phase admit the initiation. -/
+  | initiate
 deriving Repr, BEq, DecidableEq
+
+/-- The descriptor value the generated type table declares for a type name, or `none`
+when the table does not declare the type. A described value names its type with the
+artifact's domain/code pair as one `ulong`. -/
+private def descriptorOf (typeName : String) : Option Value :=
+  match (SpecAMQP.Generated.Oasis.types.find?
+      (fun declaration => declaration.name == typeName)).bind
+      (fun declaration => declaration.descriptor) with
+  | some descriptor => some (.ulong (descriptor.domain * 2 ^ 32 + descriptor.code))
+  | none => none
+
+/-- The body of a `sasl-init` that names one mechanism. The remaining fields,
+`initial-response` and `hostname`, are left to their declared absence: a list that stops
+short of a field leaves it unset, which is AMQP's trailing-null rule rather than an
+omission. -/
+private def saslInitBody (mechanism : String) : Except Refusal Value :=
+  match descriptorOf "sasl-init" with
+  | some descriptor => .ok (.described descriptor (.list [.symbol mechanism]))
+  | none =>
+    .error (SpecAMQP.Spec.Connection.refusal "unsupported"
+      "the declared surface does not define the sasl-init performative")
+
+/-- The mechanisms the partner announced, as the profile interface's own type: the
+endpoint holds the symbols a `sasl-mechanisms` frame carried, and the profile selects over
+`Mechanism` values. -/
+private def offeredMechanisms (engine : Engine) : List Mechanism :=
+  engine.endpoint.mechanisms.map (fun name => ⟨name⟩)
+
+/-- The mechanism the profile selects from what the partner announced.
+
+The offer is read from the endpoint, where the specification recorded the symbols a
+`sasl-mechanisms` frame carried, so the selection sees exactly the mechanisms the
+partner offered and no list this module kept alongside them. A profile that names
+claims-based security selects an AMQP-layer exchange rather than a SASL mechanism, and a
+profile that can use none of the offer has failed to authenticate: both are refusals at
+this boundary, and neither is turned into an initiation. A selection the partner did not
+offer reaches `Spec.Connection.step`, which refuses it as an unannounced mechanism. -/
+private def selectedMechanism {Profile : Type}
+    [SpecAMQP.Client.BrokerProfile.BrokerProfile Profile]
+    (profile : Profile) (engine : Engine) : Except Refusal String :=
+  match SpecAMQP.Client.BrokerProfile.BrokerProfile.selectAuthentication profile
+      (offeredMechanisms engine) with
+  | .sasl mechanism => .ok mechanism.name
+  | .cbs =>
+    .error (SpecAMQP.Spec.Connection.refusal "unsupported"
+      "the profile selected claims-based security, which is an AMQP-layer exchange and \
+        not a SASL mechanism")
+  | .none =>
+    .error (SpecAMQP.Spec.Connection.refusal "unsupported"
+      s!"the profile can use none of the mechanisms the partner announced: \
+        {engine.endpoint.mechanisms}")
+
+/-- Write one frame and apply it to the endpoint as a send.
+
+The writer produces the octets and the layer judges exactly those octets, so the size the
+SASL layer checks against its limit is the frame's own size. A writer refusal is reported
+in the layer's vocabulary, with the frame layer's reason class and detail carried
+through. -/
+private def sendFrame (engine : Engine) (frame : Frame) (body : Value) :
+    Except Refusal (Engine × List Octets) := do
+  let octets ←
+    match SpecAMQP.Spec.Frame.writeFrame frame with
+    | .ok octets => .ok octets
+    | .error reason =>
+      .error
+        { condition := SpecAMQP.Spec.Connection.framingError
+          reasonClass := reason.reasonClass
+          detail := reason.message
+          state := none
+          wrote := [] }
+  let outcome ←
+    SpecAMQP.Spec.Connection.step engine.endpoint true
+      (.frame frame.channel octets (some body))
+  return (⟨outcome.endpoint⟩, outcome.wrote)
+
+/-- The frame envelope a SASL performative uses: a SASL frame on channel 0, with the
+minimum header and no extended header or payload. A SASL frame carries no meaning in its
+channel octets; zero is what this layer writes and what its corpus reads. -/
+private def saslFrame (body : Value) : Frame :=
+  { doff := SpecAMQP.Spec.Frame.minDoff
+    frameType := FrameType.sasl
+    channel := 0
+    extended := #[]
+    body := some body
+    payload := #[] }
+
+/-- Write one SASL performative and report the octets as effects. -/
+private def sendBody (engine : Engine) (body : Value) :
+    Except Refusal (Engine × List (Effect Empty)) :=
+  match sendFrame engine (saslFrame body) body with
+  | .error reason => .error reason
+  | .ok (engine, octets) => .ok (engine, octets.map (fun data => Effect.octets data))
 
 /-- Write this peer's SASL protocol header at the layer the artifact states.
 
@@ -90,15 +202,22 @@ private def sendProtocolHeader (engine : Engine) : Except Refusal (Engine × Lis
     | .error reason => .error reason
     | .ok outcome => .ok (⟨outcome.endpoint⟩, outcome.wrote)
 
+/-- Select a mechanism through the profile and write the initiation that names it. -/
+private def initiate {Profile : Type}
+    [SpecAMQP.Client.BrokerProfile.BrokerProfile Profile] (profile : Profile)
+    (engine : Engine) : Except Refusal (Engine × List (Effect Empty)) := do
+  let mechanism ← selectedMechanism profile engine
+  let body ← saslInitBody mechanism
+  sendBody engine body
+
 /-- Apply one event to the engine.
 
 A request is encoded and validated as a send, and the effects are the octets the layer
-wrote, which for `sendHeader` is the SASL protocol header. The header branch reads no
-field of the profile, which is the security layer's interface rather than an input to
-the header. Octets that arrive are validated as a receive and leave the endpoint where
-the layer put it; `channelClosed` and `tick` carry no frame, and the connection table has
-no transition for either, so they leave the endpoint and the effects alone rather than
-being turned into a frame the protocol never defined. -/
+wrote — the SASL protocol header for `sendHeader`, the `sasl-init` for `initiate`. Octets
+that arrive are validated as a receive and leave the endpoint where the layer put it;
+`channelClosed` and `tick` carry no frame, and the connection table has no transition for
+either, so they leave the endpoint and the effects alone rather than being turned into a
+frame the protocol never defined. -/
 def step {Profile : Type} [SpecAMQP.Client.BrokerProfile.BrokerProfile Profile]
     (profile : Profile) (engine : Engine)
     (event : Event Request) : Except Refusal (Engine × List (Effect Empty)) :=
@@ -108,6 +227,7 @@ def step {Profile : Type} [SpecAMQP.Client.BrokerProfile.BrokerProfile Profile]
     | .error reason => .error reason
     | .ok (engine, octets) =>
       .ok (engine, octets.map (fun data => Effect.octets data))
+  | .request .initiate => initiate profile engine
   | .octets data =>
     match SpecAMQP.Spec.Connection.step engine.endpoint false (.arriving data) with
     | .error reason => .error reason
