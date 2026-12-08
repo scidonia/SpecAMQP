@@ -21,9 +21,10 @@ values, and a refusal is the function's `Except` error because no frame is writt
 ## What the caller supplies, and what this layer does not decide
 
 The delivery is the caller's: the role of the link endpoint whose deliveries the
-disposition settles, and the delivery number it names. The policy receives no
-received-message identity: `Delivery` carries only that endpoint role and the
-caller-supplied delivery number. The decision is the caller's too.
+disposition settles, the delivery number it names, and the delivery count that delivery
+carries. The policy receives no received-message identity: `Delivery` carries only that
+endpoint role, the caller-supplied delivery number, and the caller-supplied delivery
+count. The decision is the caller's too.
 
 The outcome state and the settled flag are this policy's: the accept decision maps to the
 `accepted` delivery state in the generated table, the release decision to the generated
@@ -50,6 +51,24 @@ negotiated sender- or receiver-settle mode, or run a link or session state machi
 peer's octets, a transport close, and a tick are forwarded to the disposition layer, which
 leaves them unchanged and emits nothing.
 
+## Delivery count
+
+The delivery count is a link-level quantity of the delivery, not a field of the
+disposition: the artifact's disposition table declares none, so this layer has no place
+on the wire to put it. It is not the message Header's `delivery-count` field either: this
+layer neither reads nor writes a message, let alone a Header. The count is therefore the
+caller's metadata about the delivery it settles, supplied with that delivery, and the
+policy records it so it is not dropped at the boundary.
+
+The policy keeps the delivery it most recently settled, with the count the caller supplied
+for it, and `Settlement.deliveryCount` answers for that delivery by the role and delivery
+number the caller named. A settlement naming a different delivery replaces the record: the
+policy answers about the delivery it just settled, and a client that settles for the life
+of a session would grow without bound if every settled delivery were kept. A refused
+request records nothing, because nothing was settled. The count is reported exactly as
+supplied: no outcome changes it, and this layer implements none of the delivery-count
+rules that the flow layer, the receive layer, and the delivery-state machine apply.
+
 ## At-least-once
 
 The policy is written for at-least-once delivery. An accepted delivery is declared settled
@@ -62,8 +81,10 @@ its outcome reports that the message was modified but not processed, with the op
 the frame carries the default modified state. The rejected state is the caller's
 decision: this layer supplies no rejection error. The modify decision is likewise the
 caller's: this layer supplies no `delivery-failed`, `undeliverable-here`, or
-`message-annotations` value, and the policy carries no delivery-count or lock metadata for
-it. Neither decision changes the settlement mode the policy was built with. This policy
+`message-annotations` value, and the policy carries no lock metadata for it. The delivery
+count the caller supplied with the delivery is recorded for observation, as it is for every
+decision; no outcome field is derived from it. Neither decision changes the settlement mode
+the policy was built with. This policy
 does not decide whether the message is delivered again: the receive engine, the flow
 layer, and the peer own redelivery eligibility and any later delivery, and their behavior
 is what lets the same message reach the application more than once. Settlement is not a
@@ -81,8 +102,10 @@ empty field list. The modified state's empty field list therefore omits all thre
 fields the table declares for that outcome. The frame's `doff`, type, channel, extended
 header, and empty payload are the disposition layer's, as are the octets
 `Spec.Frame.writeFrame` produces. The `batchable` hint is omitted, which is its declared
-default. The emitted notification is the disposition layer's report that the delivery
-range was disposed.
+default. The frame carries no delivery count: the table declares no such disposition field,
+and the caller's count is observable through the policy rather than through the octets.
+The emitted notification is the disposition layer's report that the delivery range was
+disposed.
 -/
 
 namespace SpecAMQP.Client.Settlement
@@ -96,17 +119,26 @@ about. It is `Client.Link`'s role vocabulary, because the disposition's `role` f
 a link endpoint. -/
 abbrev Role := SpecAMQP.Client.Link.Role
 
-/-- The delivery a settlement decision is about: the link endpoint's role and the delivery
-number the disposition names.
+/-- The delivery a settlement decision is about: the link endpoint's role, the delivery
+number the disposition names, and the delivery count the delivery carries.
 
 The delivery number is the `delivery-number` the transfer carried, which names that one
 delivery. `Client.Disposition` carries it as the disposition's `first` and `last` bound; a
-single delivery's range begins and ends at the same number. -/
+single delivery's range begins and ends at the same number.
+
+The delivery count is the caller's metadata about that delivery, and it is supplied here
+because the disposition frame declares no field for it. A caller that names no count
+carries the count's declared default of zero. -/
 structure Delivery where
   /-- The role of the link endpoint whose deliveries the disposition settles. -/
   role : Role
   /-- The delivery number the disposition settles. -/
   deliveryNumber : Nat
+  /-- The number of prior unsuccessful delivery attempts this delivery carries, as the
+  caller knows it. It is link-level metadata of the delivery, not the message Header's
+  `delivery-count` field, which this layer neither reads nor writes; the field's declared
+  default is zero, and so is the value here when the caller supplies none. -/
+  deliveryCount : Nat := 0
 deriving Repr, BEq, DecidableEq
 
 /-- The decisions the settlement policy accepts from the application. -/
@@ -147,10 +179,16 @@ private inductive SettlementKey where
   | key
 
 /-- The settlement policy's representation. Private to this module: it holds the
-disposition engine that writes the frames, and there is no other state to forge. -/
+disposition engine that writes the frames and the delivery the policy most recently
+settled, and there is no other state to forge. -/
 private structure SettlementImpl where
   /-- The disposition engine every settlement this policy writes goes through. -/
   disposition : SpecAMQP.Client.Disposition.Disposition
+  /-- The delivery the policy most recently settled, with the count the caller supplied
+  for it. Keeping the most recent delivery is what makes that count observable after the
+  step that settled it; keeping every settled delivery would grow without bound in a
+  client that settles for the life of a session. -/
+  settled : Option Delivery
 
 /-- A settlement policy on one session's channel.
 
@@ -214,9 +252,30 @@ private def modifiedState : Except Refusal Value :=
   outcomeState "modified"
 
 /-- A settlement policy on the given session's channel. The policy's disposition engine is
-built on that session, so every frame it writes carries the session's channel. -/
+built on that session, so every frame it writes carries the session's channel. It has
+settled no delivery yet, so its delivery-count observation answers nothing. -/
 def new (session : SpecAMQP.Client.Session.Session) : Settlement :=
-  wrap { disposition := SpecAMQP.Client.Disposition.Disposition.new session }
+  wrap { disposition := SpecAMQP.Client.Disposition.Disposition.new session,
+         settled := none }
+
+/-- The delivery count the caller supplied for the delivery the policy most recently
+settled, named by that delivery's role and delivery number. It is `none` before any
+settlement has been taken, and `none` for a delivery the policy did not just settle: the
+policy keeps the most recent settlement only, and the count is answered for exactly the
+delivery it belongs to.
+
+This is where the supplied count is observable at this boundary. The disposition frame
+declares no delivery-count field, so the count cannot ride the octets; it stays here,
+bound to the role and delivery number the caller supplied, and it is reported as supplied
+rather than derived from the outcome. -/
+def deliveryCount (settlement : Settlement) (role : Role) (deliveryNumber : Nat) :
+    Option Nat :=
+  match (unwrap settlement).settled with
+  | some settled =>
+      if settled.role == role && settled.deliveryNumber == deliveryNumber then
+        some settled.deliveryCount
+      else none
+  | none => none
 
 /-- The disposition event a decision produces: the caller's delivery as the disposition's
 range and the delivery state the decision selected. The settled flag is true for every
@@ -245,13 +304,21 @@ private def forward (event : Event Request) :
   | .channelClosed => .ok .channelClosed
   | .tick id => .ok (.tick id)
 
+/-- The delivery a settlement request is about, whichever decision it makes. -/
+private def deliveryOf : Request → Delivery
+  | .accept delivery => delivery
+  | .release delivery => delivery
+  | .reject delivery => delivery
+  | .modify delivery => delivery
+
 /-- Consume one settlement event on behalf of the supplied session.
 
 The session must be the one the policy was constructed on; the disposition layer checks
 that, because the policy holds that layer's engine. A request is translated into the
 disposition it settles; every other event is forwarded unchanged. A refusal therefore
 returns before an effect exists, and a taken request's effects are the disposition layer's
-ordered octets and notification. -/
+ordered octets and notification. A taken request also records the delivery it settled, so
+the caller's delivery count stays observable; a refused one records nothing. -/
 def step (session : SpecAMQP.Client.Session.Session) (settlement : Settlement)
     (event : Event Request) :
     Except Refusal (Settlement × List (Effect Notification)) := do
@@ -259,7 +326,13 @@ def step (session : SpecAMQP.Client.Session.Session) (settlement : Settlement)
   let forwarded ← forward event
   let (disposition, effects) ←
     SpecAMQP.Client.Disposition.Disposition.step session impl.disposition forwarded
-  return (wrap { disposition := disposition }, effects)
+  let settled :=
+    match event with
+    | .request request => some (deliveryOf request)
+    | .octets _ => impl.settled
+    | .channelClosed => impl.settled
+    | .tick _ => impl.settled
+  return (wrap { disposition := disposition, settled := settled }, effects)
 
 end Settlement
 

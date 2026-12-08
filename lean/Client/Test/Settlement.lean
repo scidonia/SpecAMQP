@@ -15,9 +15,12 @@ The caller creates a session on synthetic channel 17, begins it through
 `Settlement.new`, and submits one decision to `Settlement.step`: `.request (.accept
 delivery)` for receiver delivery number 29, `.request (.release delivery)` for receiver
 delivery number 31, `.request (.reject delivery)` for receiver delivery number 37, and
-`.request (.modify delivery)` for receiver delivery number 43. Everything asserted
-afterwards belongs to the caller: the one channel buffer the step emitted, parsed with
-`Spec.Frame.readFrame`, and the ordered effects the step returned.
+`.request (.modify delivery)` for receiver delivery number 43. A fifth step, with a
+receiver delivery number 47 carrying delivery count 7, is accepted for the count it
+carries. Everything asserted afterwards belongs to the caller: the one channel buffer the
+step emitted, parsed with `Spec.Frame.readFrame`, the ordered effects the step returned,
+and, for the delivery-count step, `Settlement.deliveryCount` on the policy the step
+returned.
 
 Each parsed field is bound to the request value it represents: the performative is a
 `disposition` on channel 17, the role bit is the generated `role` choice for the supplied
@@ -34,9 +37,9 @@ The release decision reports that this delivery was not and will not be acted up
 reject decision reports that the receiver rejected the message, and the modify decision
 reports that the message was modified but not processed; all are settled under the current
 default-first API. Nothing here asserts that the message becomes eligible for redelivery
-or is delivered again, and nothing asserts a delivery count, lock metadata, a settlement
-mode, or exactly-once delivery: the receive engine, the flow layer, and the peer own
-redelivery.
+or is delivered again, and nothing asserts a delivery count on the frame or in a message
+Header, lock metadata, a settlement mode, or exactly-once delivery: the receive engine,
+the flow layer, and the peer own redelivery.
 
 Nothing here reads a socket, a clock, a random source, or a file; the session and the
 frame parser run in memory.
@@ -488,9 +491,77 @@ def modifySteps : Except String (List Finding) := do
                followed by .disposed {modifyDeliveryNumber} {modifyDeliveryNumber} was \
                expected") ]
 
+/-- The delivery number the caller settles when it observes the delivery count. It differs
+from every earlier scenario's delivery number, so the count it observes cannot belong to
+another scenario's delivery. -/
+def countDeliveryNumber : Nat := 47
+
+/-- The delivery count the caller supplies with that delivery. It is not the declared
+default of zero, so a policy that dropped the supplied count could not answer with it. -/
+def suppliedDeliveryCount : Nat := 7
+
+/-- A delivery number the caller did not settle: the settled number's successor. -/
+def unsettledDeliveryNumber : Nat := 48
+
+/-- The checks a settlement caller's delivery-count observation produces: the exact ordered
+effects of the accept step, the caller's supplied count reported for the delivery that
+step settled, and the same accessor reporting no count for a delivery number and a role
+the caller did not settle. The positive check is the affirmative control for the two
+absence checks. -/
+def deliveryCountSteps : Except String (List Finding) := do
+  let session ← begunSession settlementChannel
+  let settlement := SpecAMQP.Client.Settlement.Settlement.new session
+  let delivery : Delivery :=
+    { role := settlementRole, deliveryNumber := countDeliveryNumber,
+      deliveryCount := suppliedDeliveryCount }
+  let (returned, effects) ←
+    match SpecAMQP.Client.Settlement.Settlement.step session settlement
+        (Event.request (.accept delivery)) with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the accept request was refused: {refusal.condition} {refusal.message}"
+  .ok
+    [ checked "the settlement emits the disposition frame and the disposed notification \
+        in order"
+        (match effects with
+         | [.octets _, .notification (.disposed first last)] =>
+             if first == countDeliveryNumber && last == countDeliveryNumber then
+               .ok s!"disposed {first} {last} after its octets"
+             else
+               .error s!"the disposition reports deliveries {first} to {last}, and \
+                 {countDeliveryNumber} to {countDeliveryNumber} were expected"
+         | other =>
+             .error s!"the effects are {repr other}, and one disposition frame followed \
+               by .disposed {countDeliveryNumber} {countDeliveryNumber} was expected"),
+      checked "the settlement returns the supplied count for the settled delivery"
+        (match SpecAMQP.Client.Settlement.Settlement.deliveryCount returned
+            settlementRole countDeliveryNumber with
+         | some count =>
+             if count == suppliedDeliveryCount then .ok s!"delivery count {count}"
+             else
+               .error s!"the delivery count is {count}, and {suppliedDeliveryCount} was \
+                 expected"
+         | none =>
+             .error s!"the settlement reports no count for delivery \
+               {countDeliveryNumber}, and {suppliedDeliveryCount} was expected"),
+      checked "the settlement reports no count for a delivery number it did not settle"
+        (match SpecAMQP.Client.Settlement.Settlement.deliveryCount returned
+            settlementRole unsettledDeliveryNumber with
+         | none => .ok s!"no count for delivery {unsettledDeliveryNumber}"
+         | some count =>
+             .error s!"the settlement reports count {count} for delivery \
+               {unsettledDeliveryNumber}, and none was expected"),
+      checked "the settlement reports no count for a role it did not settle"
+        (match SpecAMQP.Client.Settlement.Settlement.deliveryCount returned
+            .sender countDeliveryNumber with
+         | none => .ok s!"no count for the sender role at delivery {countDeliveryNumber}"
+         | some count =>
+             .error s!"the settlement reports count {count} for the sender role at \
+               delivery {countDeliveryNumber}, and none was expected") ]
+
 /-- Every check the module makes, in the order the report names them: the accept
 scenario's checks, then the release scenario's, then the reject scenario's, then the
-modify scenario's. -/
+modify scenario's, then the delivery-count scenario's. -/
 def allFindings : List Finding :=
   (match acceptSteps with
    | .ok findings => findings
@@ -511,6 +582,12 @@ def allFindings : List Finding :=
    | .ok findings => findings
    | .error message =>
        [failed "the modify emits the modified disposition" message])
+  ++
+  (match deliveryCountSteps with
+   | .ok findings => findings
+   | .error message =>
+       [failed "the settlement returns the supplied count for the settled delivery"
+         message])
 
 /-- Report every check, then the count, and fail the run if any check did not pass. -/
 def report (findings : List Finding) : IO UInt32 := do
