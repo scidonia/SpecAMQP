@@ -16,9 +16,8 @@ performs no escaping: the entity name is the node name.
 A topic/subscription entity is addressed by two segments, `<topic>` then
 `<subscription>`. Sending functionality maps to the topic, so a `.target` role renders
 the first segment: the topic's node name. Receiving functionality maps to the
-subscription, whose node name is `<topic>/subscriptions/<subscription>`; this profile
-does not render that source node name, so a two-segment `.source` is refused rather than
-approximated.
+subscription, so a `.source` role renders the subscription's node name,
+`<topic>/subscriptions/<subscription>`.
 
 An address of another shape is refused rather than rendered as a guess, because a wrong
 node name on the wire is a link error rather than a diagnostic. A refusal carries what
@@ -55,11 +54,13 @@ instance : BrokerProfile ServiceBusProfile where
     match address.segments, role with
     | [queue], _ => .ok queue
     | [topic, _subscription], .target => .ok topic
+    | [topic, subscription], .source =>
+      .ok s!"{topic}/subscriptions/{subscription}"
     | segments, _ =>
       .error
         { message :=
             s!"a Service Bus address of {segments.length} segment(s) has no node name for \
-              this role; a queue is one segment and a topic target is two" }
+              this role; a queue is one segment and a topic/subscription link is two" }
   selectAuthentication _ _ := .none
   annotate _ annotations := annotations
   mapOutcome _ outcome := outcome

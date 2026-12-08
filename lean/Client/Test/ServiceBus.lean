@@ -14,7 +14,9 @@ near-miss rendering cannot pass.
 The queue scenarios build a one-segment address whose sole segment is a queue name and
 expect that name for either role. The topic target scenario builds a two-segment
 `<topic>`/`<subscription>` address, as a sender does when it sends to a topic, and expects
-the first segment, the topic's node name.
+the first segment, the topic's node name. The subscription source scenario builds that
+same two-segment address, as a receiver does when it listens on a subscription, and
+expects the subscription's node path, `<topic>/subscriptions/<subscription>`.
 
 Every scenario is evaluated and reported whether it passes or fails. Nothing here reads a
 clock, a network, or a random source.
@@ -72,10 +74,10 @@ def sourceScenarioFinding : Finding :=
   queueRoleFinding "Service Bus queue source address names the queue entity"
     AddressRole.source
 
-/-- The topic name the topic target scenario builds its address from. -/
+/-- The topic name the two-segment scenarios build their addresses from. -/
 def topicName : String := "<topic>"
 
-/-- The subscription name the topic target scenario's second address segment is built
+/-- The subscription name the two-segment scenarios' second address segment is built
 from. -/
 def subscriptionName : String := "<subscription>"
 
@@ -88,6 +90,22 @@ def topicTargetScenarioFinding : Finding :=
   let expected : Except ProfileError String := .ok topicName
   let actual := BrokerProfile.renderAddress serviceBus address AddressRole.target
   { label := "Service Bus topic target address names the topic entity",
+    passed := sameResult actual expected,
+    detail :=
+      if sameResult actual expected then ""
+      else s!"rendered {renderResult actual}, expected {renderResult expected}" }
+
+/-- The subscription source scenario: a downstream receiver builds an address whose
+segments are exactly the topic then the subscription and asks the public renderer for the
+link's source. The comparison binds the two-segment input and the `.source` role to the
+complete subscription node path, so a result naming only the topic, the subscription
+alone, or a different topic fails. -/
+def subscriptionSourceScenarioFinding : Finding :=
+  let address : Address := { segments := [topicName, subscriptionName] }
+  let expected : Except ProfileError String :=
+    .ok (topicName ++ "/subscriptions/" ++ subscriptionName)
+  let actual := BrokerProfile.renderAddress serviceBus address AddressRole.source
+  { label := "Service Bus subscription source address names the subscription node",
     passed := sameResult actual expected,
     detail :=
       if sameResult actual expected then ""
@@ -107,7 +125,11 @@ def report (findings : List Finding) : IO UInt32 := do
     IO.Process.exit 1
 
 def main : IO UInt32 :=
-  report [targetScenarioFinding, sourceScenarioFinding, topicTargetScenarioFinding]
+  report
+    [ targetScenarioFinding,
+      sourceScenarioFinding,
+      topicTargetScenarioFinding,
+      subscriptionSourceScenarioFinding ]
 
 end SpecAMQP.Client.Test.ServiceBus
 
