@@ -12,7 +12,7 @@ A settlement is the receiver's answer about a delivery: the disposition performa
 the sender what state the delivery reached, and whether it is settled. This module is the
 policy between the application's decision and that frame. It takes one decision for one
 delivery, chooses the delivery state the declared surface gives that decision, and asks
-`Client.Disposition` to write the disposition that settles the delivery.
+`Client.Disposition` to write the initial disposition for the delivery.
 
 The input and output vocabulary is `Client.State`'s, as in the other client layers: a
 request arrives as `Event.request`, what the engine emits is an ordered list of `Effect`
@@ -35,17 +35,18 @@ outcome's optional `error` field omitted, and the modify decision to the generat
 and `message-annotations` fields omitted. The caller cannot pass a different state for a
 decision.
 
-The settled flag follows the receiver's settlement mode, not the outcome. The current API
-omits the attach's `rcv-settle-mode`, so the mode in use is that field's declared default,
-`first`: the receiver settles the delivery without waiting for the sender to settle it.
-Every decision therefore writes a settled disposition. Outcome and settlement are
-independent: `released` reports that this delivery was not and will not be acted upon —
-not that the delivery was left unsettled. It also does not make the message eligible for
-redelivery; this emitter neither decides that eligibility nor sends a later delivery. The
-receive engine, the flow layer, and the peer own whether the message becomes eligible
-again or is delivered anew. This module exposes no receiver-settle-mode setting and
-implements no second-mode exchange: it neither sends an unsettled initial disposition nor
-waits for the sender's settlement of the delivery.
+The initial disposition's settled flag follows the receiver's settlement mode, not the
+outcome. The attach field's declared default, `first`, writes `settled=true`: the
+receiver declares the delivery settled without waiting for the sender. Mode `second`
+writes `settled=false`; this layer does not implement the follow-up exchange. It neither
+advertises nor negotiates either mode on an attach. `Settlement.receiverSettleMode`
+reports the configured mode from the policy returned by a step.
+
+Outcome and settlement are independent: `released` reports that this delivery was not
+and will not be acted upon, regardless of the settled flag. This emitter neither
+determines redelivery eligibility nor sends a later delivery. The receive engine, the
+flow layer, and the peer own whether the message becomes eligible again or is delivered
+anew.
 
 The sender's settlement mode is a separate setting of the policy. It defaults to
 `mixed`, the attach's declared `snd-settle-mode` default, and `Settlement.senderSettleMode`
@@ -67,13 +68,12 @@ layer neither reads nor writes a message, let alone a Header. The count is there
 caller's metadata about the delivery it settles, supplied with that delivery, and the
 policy records it so it is not dropped at the boundary.
 
-The policy keeps the delivery it most recently settled, with the count the caller supplied
-for it, and `Settlement.deliveryCount` answers for that delivery by the role and delivery
-number the caller named. A settlement naming a different delivery replaces the record: the
-policy answers about the delivery it just settled, and a client that settles for the life
-of a session would grow without bound if every settled delivery were kept. A refused
-request records nothing, because nothing was settled. The count is reported exactly as
-supplied: no outcome changes it, and this layer implements none of the delivery-count
+The policy keeps the delivery it most recently wrote an outcome for, with the count the
+caller supplied for it, and `Settlement.deliveryCount` answers for that delivery by the
+role and delivery number the caller named. A disposition naming a different delivery
+replaces the record: a client that retained each delivery would grow without bound. A
+refused request records nothing, because no disposition was written. The count is
+reported exactly as supplied: no outcome changes it, and this layer implements none of
 rules that the flow layer, the receive layer, and the delivery-state machine apply.
 
 ## Lock token
@@ -87,47 +87,41 @@ not the disposition's `delivery-number`. This layer neither receives transfers n
 interprets the token; the caller supplies it with the delivery, and the policy records it
 so it is not dropped at the boundary.
 
-The policy keeps the token with the delivery it most recently settled, exactly as it keeps
-the count, and `Settlement.lockToken` answers for that delivery by the role and delivery
-number the caller named. A settlement naming a different delivery replaces the record, and
-a refused request records nothing. The token is reported exactly as supplied: no outcome
-changes it, and this policy acquires, renews, and matches no lock. A caller that supplies
-no token, and a caller that asks about a delivery the policy did not just settle, are both
-answered with no token.
+The policy keeps the token with the delivery it most recently wrote an outcome for,
+exactly as it keeps the count, and `Settlement.lockToken` answers for that delivery by
+the role and delivery number the caller named. A disposition naming a different delivery
+replaces the record, and a refused request records nothing. The token is reported exactly
+as supplied: no outcome changes it, and this policy acquires, renews, and matches no lock.
+A caller that supplies no token, and a caller that asks about a different delivery, are
+both answered with no token.
 
 ## At-least-once
 
-The policy is written for at-least-once delivery. An accepted delivery is declared settled
-and its message was processed; a released delivery is declared settled too, and its
-outcome reports that this delivery was not and will not be acted upon; a rejected delivery
-is declared settled too, and its outcome reports that the receiver rejected the message,
-with the optional `error` field omitted; a modified delivery is declared settled too, and
-its outcome reports that the message was modified but not processed, with the optional
-`delivery-failed`, `undeliverable-here`, and `message-annotations` fields omitted so that
-the frame carries the default modified state. The rejected state is the caller's
-decision: this layer supplies no rejection error. The modify decision is likewise the
-caller's: this layer supplies no `delivery-failed`, `undeliverable-here`, or
-`message-annotations` value, and it derives no lock metadata for that outcome. The
-delivery count and the lock token the caller supplied with the delivery are recorded for
-observation, as they are for every decision; no outcome field is derived from either.
-Neither decision changes the settlement mode the policy was built with. This policy
-does not decide whether the message is delivered again: the receive engine, the flow
-layer, and the peer own redelivery eligibility and any later delivery, and their behavior
-is what lets the same message reach the application more than once. Settlement is not a
-deduplication guarantee: answering one delivery does not promise that another delivery of
-the same message will be suppressed. The policy does not deduplicate deliveries and makes
-no exactly-once guarantee.
+The policy is written for at-least-once delivery. Acceptance reports that the message
+was processed; release reports that this delivery was not and will not be acted upon;
+rejection reports that the receiver rejected the message, with the optional `error`
+field omitted; modification reports that the message was modified but not processed,
+with the optional `delivery-failed`, `undeliverable-here`, and `message-annotations`
+fields omitted so that the frame carries the default modified state. The delivery count
+and lock token the caller supplied with the delivery are recorded for every decision;
+no outcome field is derived from either. No decision changes the configured settlement
+modes. This policy does not decide whether the message is delivered again: the receive
+engine, the flow layer, and the peer own redelivery eligibility and any later delivery,
+and their behavior is what lets the same message reach the application more than once.
+Settlement is not a deduplication guarantee: answering one delivery does not promise
+that another delivery of the same message will be suppressed. This policy makes no
+exactly-once guarantee.
 
 ## Frames
 
 One operation builds one disposition performative for the caller's single delivery:
-`role`, `first`, and `last` name the link endpoint and the delivery number, `settled` is
-the policy's settlement decision for the delivery, and the delivery state is the described
-outcome the decision selects — `accepted`, `released`, `rejected`, or `modified` — with an
-empty field list. The modified state's empty field list therefore omits all three optional
-fields the table declares for that outcome. The frame's `doff`, type, channel, extended
-header, and empty payload are the disposition layer's, as are the octets
-`Spec.Frame.writeFrame` produces. The `batchable` hint is omitted, which is its declared
+`role`, `first`, and `last` name the link endpoint and the delivery number, `settled`
+reflects the configured receiver settlement mode, and the delivery state is the
+described outcome the decision selects — `accepted`, `released`, `rejected`, or
+`modified` — with an empty field list. The modified state's empty field list omits all
+three optional fields the table declares for that outcome. The disposition layer
+supplies the frame's `doff`, type, channel, extended header, and empty payload and
+writes the octets with `Spec.Frame.writeFrame`. The `batchable` hint is omitted, its declared
 default. The frame carries neither the delivery count nor the lock token: the table
 declares no such disposition field, and both are observable through the policy rather than
 through the octets.
@@ -152,6 +146,12 @@ inductive SenderSettleMode where
   | unsettled
   | settled
   | mixed
+deriving Repr, BEq, DecidableEq
+
+/-- The choices of AMQP's `receiver-settle-mode` field type. -/
+inductive ReceiverSettleMode where
+  | first
+  | second
 deriving Repr, BEq, DecidableEq
 
 /-- The delivery a settlement decision is about: the link endpoint's role, the delivery
@@ -189,23 +189,22 @@ deriving Repr, BEq, DecidableEq
 
 /-- The decisions the settlement policy accepts from the application. -/
 inductive Request where
-  /-- Accept the delivery: settle it with the accepted outcome. -/
+  /-- Report the accepted outcome for the delivery. -/
   | accept (delivery : Delivery)
-  /-- Release the delivery: settle it with the released outcome, which reports that this
-  delivery was not and will not be acted upon. It does not decide whether the message is
-  delivered again; the receive engine, the flow layer, and the peer own that. -/
+  /-- Report the released outcome: this delivery was not and will not be acted upon.
+  It does not decide whether the message is delivered again; the receive engine, the
+  flow layer, and the peer own that. -/
   | release (delivery : Delivery)
-  /-- Reject the delivery: settle it with the rejected outcome, which reports that the
-  receiver rejected the message. The generated table marks that outcome's `error` field
-  optional, so it is omitted. It does not decide whether the message is delivered again;
-  the receive engine, the flow layer, and the peer own that. -/
+  /-- Report the rejected outcome: the receiver rejected the message. The generated
+  table marks that outcome's `error` field optional, so it is omitted. It does not decide
+  whether the message is delivered again; the receive engine, the flow layer, and the
+  peer own that. -/
   | reject (delivery : Delivery)
-  /-- Modify the delivery: settle it with the modified outcome, which reports that the
-  message was modified but not processed. The generated table marks that outcome's
-  `delivery-failed`, `undeliverable-here`, and `message-annotations` fields optional, so
-  this decision omits them and carries the default modified state. It does not decide
-  whether the message is delivered again; the receive engine, the flow layer, and the peer
-  own that. -/
+  /-- Report the modified outcome: the message was modified but not processed. The
+  generated table marks that outcome's `delivery-failed`, `undeliverable-here`, and
+  `message-annotations` fields optional, so this decision omits them and carries the
+  default modified state. It does not decide whether the message is delivered again;
+  the receive engine, the flow layer, and the peer own that. -/
   | modify (delivery : Delivery)
 deriving Repr, BEq
 
@@ -225,18 +224,19 @@ private inductive SettlementKey where
   | key
 
 /-- The settlement policy's representation. Private to this module: it holds the
-disposition engine that writes the frames, the configured sender settlement mode, and
-the delivery the policy most recently settled. -/
+disposition engine that writes the frames, the configured settlement modes, and the
+delivery the policy most recently wrote an outcome for. -/
 private structure SettlementImpl where
   /-- The disposition engine every settlement this policy writes goes through. -/
   disposition : SpecAMQP.Client.Disposition.Disposition
   /-- The configured sender settlement mode; it does not select the settled flag. -/
   senderSettleMode : SenderSettleMode
-  /-- The delivery the policy most recently settled, with the count and lock token the
-  caller supplied for it. Keeping the most recent delivery is what makes that metadata
-  observable after the step that settled it; keeping every settled delivery would grow
-  without bound in a client that settles for the life of a session. -/
-  settled : Option Delivery
+  /-- The configured receiver settlement mode; it selects the initial settled flag. -/
+  receiverSettleMode : ReceiverSettleMode
+  /-- The delivery the policy most recently wrote an outcome for, with the count and
+  lock token the caller supplied for it. Retaining only this delivery keeps the
+  metadata observable without retaining the session's entire history. -/
+  lastDelivery : Option Delivery
 
 /-- A settlement policy on one session's channel.
 
@@ -299,17 +299,24 @@ none of them is valid and this mapping omits all three. -/
 private def modifiedState : Except Refusal Value :=
   outcomeState "modified"
 
-/-- A settlement policy on the given session's channel with the supplied sender
-settlement mode. The mode is kept for observation, not sent to the peer. No delivery
-has been settled yet, so the delivery observations answer nothing. -/
+/-- A settlement policy on the given session's channel with both modes supplied.
+Neither mode is sent on an attach. Only the receiver mode selects the initial
+disposition's settled flag. No disposition has been written yet. -/
+def newWithSettleModes (session : SpecAMQP.Client.Session.Session)
+    (senderMode : SenderSettleMode) (receiverMode : ReceiverSettleMode) : Settlement :=
+  wrap { disposition := SpecAMQP.Client.Disposition.Disposition.new session,
+         senderSettleMode := senderMode,
+         receiverSettleMode := receiverMode,
+         lastDelivery := none }
+
+/-- A settlement policy with the supplied sender mode and the default receiver
+mode, `first`. -/
 def newWithSenderSettleMode (session : SpecAMQP.Client.Session.Session)
     (mode : SenderSettleMode) : Settlement :=
-  wrap { disposition := SpecAMQP.Client.Disposition.Disposition.new session,
-         senderSettleMode := mode,
-         settled := none }
+  newWithSettleModes session mode .first
 
 /-- A settlement policy on the given session's channel with the attach's declared
-sender-settle-mode default, `mixed`. -/
+sender and receiver settlement mode defaults, `mixed` and `first`. -/
 def new (session : SpecAMQP.Client.Session.Session) : Settlement :=
   newWithSenderSettleMode session .mixed
 
@@ -317,11 +324,15 @@ def new (session : SpecAMQP.Client.Session.Session) : Settlement :=
 def senderSettleMode (settlement : Settlement) : SenderSettleMode :=
   (unwrap settlement).senderSettleMode
 
+/-- The receiver settlement mode configured on this policy. Settlement steps retain it. -/
+def receiverSettleMode (settlement : Settlement) : ReceiverSettleMode :=
+  (unwrap settlement).receiverSettleMode
+
 /-- The delivery count the caller supplied for the delivery the policy most recently
-settled, named by that delivery's role and delivery number. It is `none` before any
-settlement has been taken, and `none` for a delivery the policy did not just settle: the
-policy keeps the most recent settlement only, and the count is answered for exactly the
-delivery it belongs to.
+wrote an outcome for, named by that delivery's role and delivery number. It is `none`
+before any disposition has been written or for a different delivery: the policy keeps
+only the most recent delivery, and the count is answered for exactly the delivery it
+belongs to.
 
 This is where the supplied count is observable at this boundary. The disposition frame
 declares no delivery-count field, so the count cannot ride the octets; it stays here,
@@ -329,18 +340,18 @@ bound to the role and delivery number the caller supplied, and it is reported as
 rather than derived from the outcome. -/
 def deliveryCount (settlement : Settlement) (role : Role) (deliveryNumber : Nat) :
     Option Nat :=
-  match (unwrap settlement).settled with
-  | some settled =>
-      if settled.role == role && settled.deliveryNumber == deliveryNumber then
-        some settled.deliveryCount
+  match (unwrap settlement).lastDelivery with
+  | some delivery =>
+      if delivery.role == role && delivery.deliveryNumber == deliveryNumber then
+        some delivery.deliveryCount
       else none
   | none => none
 
-/-- The lock token the caller supplied for the delivery the policy most recently settled,
-named by that delivery's role and delivery number. It is `none` before any settlement has
-been taken, `none` for a delivery the policy did not just settle, and `none` when the
-caller supplied no token for the settled delivery: the policy keeps the most recent
-settlement only, and the token is answered for exactly the delivery it belongs to.
+/-- The lock token the caller supplied for the delivery the policy most recently wrote
+an outcome for, named by that delivery's role and delivery number. It is `none` before
+any disposition has been written, for a different delivery, or when the caller
+supplied no token: the policy keeps only the most recent delivery, and the token is
+answered for exactly the delivery it belongs to.
 
 This is where the supplied token is observable at this boundary. The disposition frame
 declares no lock-token field, so the token cannot ride the octets; it stays here, bound to
@@ -349,35 +360,35 @@ than acquired, renewed, or matched. No refusal message carries it, so this obser
 the only place the policy reports it. -/
 def lockToken (settlement : Settlement) (role : Role) (deliveryNumber : Nat) :
     Option Octets :=
-  match (unwrap settlement).settled with
-  | some settled =>
-      if settled.role == role && settled.deliveryNumber == deliveryNumber then
-        settled.lockToken
+  match (unwrap settlement).lastDelivery with
+  | some delivery =>
+      if delivery.role == role && delivery.deliveryNumber == deliveryNumber then
+        delivery.lockToken
       else none
   | none => none
 
-/-- The disposition event a decision produces: the caller's delivery as the disposition's
-range and the delivery state the decision selected. The settled flag is true for every
-decision, because the receiver's mode is the attach's declared default `first`: the
-receiver settles the delivery without waiting for the sender. Neither the sender's mode
-nor the outcome determines this flag. -/
-private def dispositionFor (state : Except Refusal Value) (delivery : Delivery) :
-    Except Refusal (Event SpecAMQP.Client.Disposition.Request) := do
+/-- The initial disposition for a decision. Its range names the caller's delivery, its
+state is the selected outcome, and its settled flag depends only on the receiver mode. -/
+private def dispositionFor (receiverMode : ReceiverSettleMode) (state : Except Refusal Value)
+    (delivery : Delivery) : Except Refusal (Event SpecAMQP.Client.Disposition.Request) := do
   let value ← state
+  let settled := match receiverMode with
+    | .first => true
+    | .second => false
   return .request
-    (.disposition delivery.role delivery.deliveryNumber delivery.deliveryNumber true
+    (.disposition delivery.role delivery.deliveryNumber delivery.deliveryNumber settled
       (some value))
 
 /-- Translate an application event into the disposition layer's event. A settlement
 decision becomes the disposition request that answers it; the other events are the
 disposition layer's own and pass through unchanged. -/
-private def forward (event : Event Request) :
+private def forward (receiverMode : ReceiverSettleMode) (event : Event Request) :
     Except Refusal (Event SpecAMQP.Client.Disposition.Request) :=
   match event with
-  | .request (.accept delivery) => dispositionFor acceptedState delivery
-  | .request (.release delivery) => dispositionFor releasedState delivery
-  | .request (.reject delivery) => dispositionFor rejectedState delivery
-  | .request (.modify delivery) => dispositionFor modifiedState delivery
+  | .request (.accept delivery) => dispositionFor receiverMode acceptedState delivery
+  | .request (.release delivery) => dispositionFor receiverMode releasedState delivery
+  | .request (.reject delivery) => dispositionFor receiverMode rejectedState delivery
+  | .request (.modify delivery) => dispositionFor receiverMode modifiedState delivery
   | .octets data => .ok (.octets data)
   | .channelClosed => .ok .channelClosed
   | .tick id => .ok (.tick id)
@@ -392,26 +403,25 @@ private def deliveryOf : Request → Delivery
 /-- Consume one settlement event on behalf of the supplied session.
 
 The session must be the one the policy was constructed on; the disposition layer checks
-that, because the policy holds that layer's engine. A request is translated into the
-disposition it settles; every other event is forwarded unchanged. A refusal therefore
-returns before an effect exists, and a taken request's effects are the disposition layer's
-ordered octets and notification. A taken request also records the delivery it settled, so
-the caller's delivery count and lock token stay observable; a refused one records
-nothing. -/
+that, because the policy holds that layer's engine. A request is translated into its
+initial disposition; every other event is forwarded unchanged. A refusal returns before
+an effect exists, and a taken request's effects are the disposition layer's ordered
+octets and notification. A taken request records the delivery it wrote an outcome for,
+so the delivery count and lock token stay observable; a refused one records nothing. -/
 def step (session : SpecAMQP.Client.Session.Session) (settlement : Settlement)
     (event : Event Request) :
     Except Refusal (Settlement × List (Effect Notification)) := do
   let impl := unwrap settlement
-  let forwarded ← forward event
+  let forwarded ← forward impl.receiverSettleMode event
   let (disposition, effects) ←
     SpecAMQP.Client.Disposition.Disposition.step session impl.disposition forwarded
-  let settled :=
+  let lastDelivery :=
     match event with
     | .request request => some (deliveryOf request)
-    | .octets _ => impl.settled
-    | .channelClosed => impl.settled
-    | .tick _ => impl.settled
-  return (wrap { impl with disposition := disposition, settled := settled }, effects)
+    | .octets _ => impl.lastDelivery
+    | .channelClosed => impl.lastDelivery
+    | .tick _ => impl.lastDelivery
+  return (wrap { impl with disposition := disposition, lastDelivery := lastDelivery }, effects)
 
 end Settlement
 

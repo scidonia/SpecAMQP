@@ -44,10 +44,12 @@ The delivery count and the lock token are the caller's metadata, and the accesso
 report them for the delivery the policy just settled. No check asserts a delivery count on
 the frame or in a message Header, and no check asserts a lock token on the disposition
 frame or in a refusal: this test claims no acquisition, renewal, or matching of a lock
-token, no reading of it as a Service Bus token or an AMQP `delivery-tag`; the suite's only
-mode observation is the configured sender settle mode read from the returned policy, and it
-disclaims attach negotiation, sender-mode-dependent transfer and disposition-frame behavior,
-receiver-mode selection, settled-bit selection, and exactly-once delivery.
+token, no reading of it as a Service Bus token or an AMQP `delivery-tag`. The combined
+constructor cases observe the configured receiver mode on the returned policy and the
+configured sender mode after the second-mode accept. The first-mode accept emits a
+settled disposition; second-mode accept, release, reject, and modify emit their declared
+outcomes with `settled=false`. Nothing here asserts attach negotiation, sender-mode-
+dependent transfer or disposition-frame behavior, or exactly-once delivery.
 
 Nothing here reads a socket, a clock, a random source, or a file; the session and the
 frame parser run in memory.
@@ -699,10 +701,104 @@ def senderSettleModeFindings : List Finding :=
     senderSettleModeFinding "the accepted step retains the configured mixed sender settle mode"
       .mixed 63 ]
 
+/-- The receiver settlement mode a downstream caller configures. -/
+abbrev ReceiverSettleMode := SpecAMQP.Client.Settlement.ReceiverSettleMode
+
+/-- Parse the disposition range and receiver role for this caller's delivery. -/
+def modeDispositionRange (frame : SpecAMQP.Spec.Frame.Frame) (delivery : Delivery) :
+    Except String String := do
+  let role ← parsedBool frame "disposition" "role"
+  let first ← parsedNat frame "disposition" "first"
+  let last ← parsedNat frame "disposition" "last"
+  if role == roleBool delivery.role && first == delivery.deliveryNumber &&
+      last == delivery.deliveryNumber then
+    .ok s!"{roleName delivery.role} deliveries {first} to {last}"
+  else
+    .error s!"the disposition names role bit {role} and range {first} to {last}; \
+      role {roleName delivery.role} ({roleBool delivery.role}) and range \
+      {delivery.deliveryNumber} to {delivery.deliveryNumber} were expected"
+
+/-- The disposition octets must precede the notification for the same delivery. -/
+def modeDisposedEffect (effects : List (Effect SettlementNotification)) (number : Nat) :
+    Except String String :=
+  match effects with
+  | [.octets _, .notification (.disposed first last)] =>
+      if first == number && last == number then .ok s!"disposed {first} {last} after its octets"
+      else .error s!"the disposed range is {first} to {last}; {number} to {number} was expected"
+  | other =>
+      .error s!"the effects are {repr other}; disposition octets then .disposed {number} \
+        {number} were expected"
+
+/-- A caller configures both modes on a fresh session, submits one decision, and observes
+the returned policy and its initial disposition. -/
+def modeOutcomeFindings (label : String) (senderMode : SenderSettleMode)
+    (receiverMode : ReceiverSettleMode) (number : Nat)
+    (request : Delivery → SpecAMQP.Client.Settlement.Request)
+    (expectedState : Except String SpecAMQP.Spec.Codec.Value) (stateFinding : String)
+    (settled : Bool) (senderFinding : Option String := none) : List Finding :=
+  let observed := do
+    let session ← begunSession settlementChannel
+    let policy := SpecAMQP.Client.Settlement.Settlement.newWithSettleModes
+      session senderMode receiverMode
+    let delivery : Delivery := { role := settlementRole, deliveryNumber := number }
+    match SpecAMQP.Client.Settlement.Settlement.step session policy
+        (Event.request (request delivery)) with
+    | .ok (returned, effects) => .ok (delivery, returned, effects)
+    | .error refusal => .error s!"the request was refused: {refusal.condition} {refusal.message}"
+  match observed with
+  | .error message => [failed s!"{label} returns a policy and effects" message]
+  | .ok (delivery, returned, effects) =>
+      let frame := (singleFrame (buffersOf effects)).bind readOneFrame
+      let receiverFinding := match receiverMode with
+        | .first => "retains receiver mode first"
+        | .second => "returns receiver mode second"
+      let settledFinding :=
+        if settled then "settles the disposition" else "leaves disposition unsettled"
+      [ checked s!"{label} {receiverFinding}" (do
+          let mode := SpecAMQP.Client.Settlement.Settlement.receiverSettleMode returned
+          if mode == receiverMode then .ok s!"receiver settle mode {repr mode}"
+          else .error s!"the policy reports {repr mode}, and {repr receiverMode} was configured"),
+        checked s!"{label} emits one disposition frame on the caller's channel"
+          (frame.bind (fun parsed => frameShape parsed "disposition" settlementChannel)),
+        checked s!"{label} emits the receiver disposition for the requested range"
+          (frame.bind (fun parsed => modeDispositionRange parsed delivery)),
+        checked s!"{label} {stateFinding}" (do
+          let expected ← expectedState
+          let parsed ← frame
+          let state ← fieldOfFrame parsed "disposition" "state"
+          if state == expected then .ok s!"{stateTypeName state} with an empty field list"
+          else
+            .error s!"the disposition state is {stateTypeName state} ({repr state}), and \
+              {stateTypeName expected} ({repr expected}) was expected"),
+        checked s!"{label} {settledFinding}" (do
+          let parsed ← frame
+          let bit ← parsedBool parsed "disposition" "settled"
+          if bit == settled then .ok s!"settled {bit}"
+          else .error s!"the settled flag is {bit}, and {settled} was expected"),
+        checked s!"{label} reports the disposed delivery range after its octets"
+          (modeDisposedEffect effects number) ]
+      ++ (senderFinding.map (fun name => checked name (checkedSenderSettleMode returned senderMode))).toList
+
+/-- Observe first-mode accept and all four second-mode decisions, each on its own session. -/
+def receiverSettleModeFindings : List Finding :=
+  modeOutcomeFindings "the first-mode accept" .mixed .first 37 .accept
+    acceptedState "emits accepted state" true
+  ++ modeOutcomeFindings "the second-mode accept" .settled .second 41 .accept
+    acceptedState "emits accepted state" false
+    (some "the combined constructor retains sender mode settled after the second-mode accept")
+  ++ modeOutcomeFindings "the second-mode release" .settled .second 43 .release
+    releasedState "emits released state" false
+  ++ modeOutcomeFindings "the second-mode reject" .settled .second 47 .reject
+    rejectedState "emits rejected descriptor without optional fields" false
+  ++ modeOutcomeFindings "the second-mode modify" .settled .second 53 .modify
+    modifiedState "emits modified descriptor with empty fields" false
+
 /-- Every check the module makes, in the order the report names them: the accept
 scenario's checks, then the release scenario's, then the reject scenario's, then the
 modify scenario's, then the delivery-count scenario's, then the lock-token scenario's,
-then the configured sender-settle-mode choices and the default sender-settle-mode check. -/
+then the configured sender-settle-mode choices and the default sender-settle-mode check,
+then the first- and second-mode receiver observations, disposition outcomes and settled
+bits, and the second-mode accept's configured sender mode. -/
 def allFindings : List Finding :=
   (match acceptSteps with
    | .ok findings => findings
@@ -737,6 +833,7 @@ def allFindings : List Finding :=
          message])
   ++ senderSettleModeFindings
   ++ [defaultSenderSettleModeFinding]
+  ++ receiverSettleModeFindings
 
 /-- Report every check, then the count, and fail the run if any check did not pass. -/
 def report (findings : List Finding) : IO UInt32 := do
