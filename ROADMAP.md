@@ -527,7 +527,7 @@ vectors.
       "workflow": "build-first",
       "evidence": [
         "queue and topic/subscription source and target addresses are pinned",
-        "scheduled-enqueue, partition-key, lock-token, delivery-count, and enqueued-time annotations round-trip",
+        "scheduled-enqueue, partition-key, and enqueued-time message annotations round-trip; delivery-count is the Header uint; the lock-token is the transfer delivery-tag/management uuid, with C6 blocked on that shared carrier",
         "PLAIN and CBS selection is explicit; CBS is not exercised in v1"
       ],
       "commit": "client: add the Service Bus profile"
