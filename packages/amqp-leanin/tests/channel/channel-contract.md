@@ -34,6 +34,12 @@ F34 and F35 use the same fixed F21 control payload for the Given exchange.
 Only F35 uses the fixed 23-byte probe, distinct from that control, for its
 post-release operation; F34 calls `Channel.close` and has no probe.
 
+F37's payload is not a constant: its length is derived from the two capacities
+its own scenario validates — the peer-reported send cap and the reported
+receive buffer — and its content is the fixed 256-byte cycle
+`(41 * i + 11) mod 256` repeated. Its short prefix is the first 1024 bytes of
+that payload, fixed here and in `peer.py`.
+
 ## Running one scenario
 
 The caller elaborates against the built `AmqpLeanIn` modules. The `lean`
@@ -505,6 +511,38 @@ terminal condition is cleanup rather than an assertion, and this scenario makes
 no close-notify, peer byte-count, or resource-reclamation claim and asserts
 nothing about elapsed time.
 
+### F35
+
+**A public write after the opening call's runtime loop has been released
+reports `.net.closed`.**
+
+**Actor:** a compiled caller of `AmqpLeanIn.Channel`.
+
+**Given:** a fresh, independent execution of `peer.py tls-close` is ready on
+`127.0.0.1`, presenting `fixtures/trusted-leaf.pem` and
+`fixtures/trusted-leaf-key.pem` signed by `fixtures/trusted-ca.pem`, and the
+caller trusts that CA file. No default-context `LeanIn.Runtime.Listener` is
+bound in the caller; the independent `peer.py tls-close` listener remains
+active. Inside one public `Runtime.run`, the caller connects with
+`{ caFile := some "fixtures/trusted-ca.pem" }`, writes the framed control
+payload, reads the peer's fixed framed response, and returns that same
+Channel; the peer's parsed request must equal the caller's control payload.
+That `Runtime.run` call creates and releases the runtime loop it drives, so the
+returned handle outlives the loop that opened its connection. This execution
+does not reuse another scenario's Channel or teardown state.
+
+**When:** the caller invokes one public `Channel.write` with the fixed 23-byte
+probe payload `(13 * i + 9) mod 256`, distinct from the control payload, on
+that same Channel inside a later public `Runtime.run`.
+
+**Then:** the write result is exactly `.error (.net .closed)`, checked
+structurally without inspecting any diagnostic. `.ok ()`, `.tls.io`, any other
+typed error, and a setup failure that never reached the write are not a pass.
+A failed Given exchange, a Channel that was not returned, or a request
+mismatch is a setup failure that never reached the assertion. The peer is only
+needed to establish the trusted TLS channel and the fixed exchange: this
+scenario makes no close-notify, peer byte-count, or resource-reclamation claim
+and asserts nothing about elapsed time.
 
 ### F36
 
@@ -548,3 +586,128 @@ never reached the assertion. The scenario does not assert the in-flight write's
 own result, does not claim the stream was reclaimed, and makes no elapsed-time
 assertion: the peer's socket timeout and the close's own teardown bounds only
 bound setup and teardown, and nothing here reads a clock or randomizes input.
+
+### F37
+
+**A TLS I/O failure of a pending public write leaves the channel terminal, so
+the next zero-length read reports `.net.closed`.**
+
+**Actor:** a compiled caller of `AmqpLeanIn.Channel`.
+
+**Given:** `peer.py tls-reset` is ready on `127.0.0.1`, presenting
+`fixtures/trusted-leaf.pem` and `fixtures/trusted-leaf-key.pem` signed by
+`fixtures/trusted-ca.pem`, and the caller trusts that CA file. Before `listen`,
+the peer sets the listening socket's `SO_RCVBUF` to the fixed constraint 2048,
+which the accepted connection inherits. After the TLS handshake it reports that
+accepted socket's actual `SO_RCVBUF` as `RCVBUF <n>`, reports the kernel's
+send-buffer autotuning cap as `SNDCAP <n>`, reads exactly the caller's fixed
+1024-byte prefix, and reports `PREFIX <hex>` with exactly those parsed bytes;
+it then sends nothing until an `ABORT` line arrives on its standard input.
+
+The caller validates that report against the configured constraint: a missing,
+non-numeric, zero, or below-constraint `RCVBUF` is a setup failure. The peer
+reads `/proc/sys/net/ipv4/tcp_wmem` exactly once per run and reports its third
+whitespace-separated field as `SNDCAP <n>` when that field is a positive
+integer, and as `SNDCAP invalid` otherwise; the caller consumes and validates
+that report and never reads the filesystem itself. A missing, non-numeric,
+zero, or otherwise non-positive `SNDCAP` is a setup failure. The caller
+computes `recvCap = 2 * reported SO_RCVBUF`, the kernel's receive
+budget for that user-visible value, and sizes a payload strictly greater than
+`sndCap + recvCap + 1 MiB`. The payload is the fixed 256-byte cycle
+`(41 * i + 11) mod 256` repeated: the caller doubles that cycle until the
+whole buffer is strictly larger than the bound, so the length is a power of
+two fixed by the two validated capacities rather than by a constant. The
+caller binds a loopback `Runtime.Listener` before the entry, so the one
+`Runtime.run` it drives keeps its default-context loop live for the whole
+scenario.
+
+**When:** inside that one public `Runtime.run`, the caller connects with
+`{ caFile := some "fixtures/trusted-ca.pem" }`, starts the public `write` of
+that capacity-sized payload as its own task, and waits for the peer's
+`PREFIX`. It requires the parsed prefix to equal the first 1024 bytes of its
+own payload and requires the public write task's `Join` cell to be still
+unresolved. Only then does it send `ABORT` to the peer, wait for the peer's
+terminal `ABORTED` report, and await the public write result. On `ABORT` the
+peer detaches TLS without `close_notify`, applies abortive `SO_LINGER(1, 0)`
+to the raw socket, and closes it, so the connection ends with a TCP reset. The
+caller does not invoke `Channel.close` between the write and the zero-length
+read.
+
+**Then:** the public write returns exactly `.error (.tls (.io _))`, checked by
+matching both constructors. Immediately afterwards, with no `Channel.close`
+between them, the caller invokes public `Channel.readExact channel 0` on that
+same Channel, and that result is exactly `.error (.net .closed)`, again
+checked structurally: a successful empty read, any other typed error, or a
+setup failure that never reached the assertion is not a pass. A resolved write
+cell before `ABORT` is an assertion failure, not a setup skip: the validated
+capacities and the exact prefix are what keep the write pending, so a write
+that completes before the reset contradicts the scenario. A missing or
+mismatched `PREFIX`, a missing handshake or capacity report, an invalid
+capacity input, a rejected `ABORT`, or a missing terminal `ABORTED` report is
+a setup failure because the scenario's precondition or the peer outcome could
+not be observed. The scenario asserts the channel's terminal lifecycle, not
+the reset transport: it makes no claim about how many bytes the failed write
+sent, no `close_notify`, no byte-count, and no elapsed-time assertion; the
+peer's socket timeout only bounds setup and teardown, and nothing here reads a
+clock or randomizes input.
+
+### F38
+
+**A public close that wins the channel's terminal claim makes a pending
+capacity-bound public write report `.net.closed` rather than its own later
+`.tls.io`.**
+
+**Actor:** a compiled caller of `AmqpLeanIn.Channel`.
+
+**Given:** `peer.py tls-reset` is ready on `127.0.0.1`, presenting
+`fixtures/trusted-leaf.pem` and `fixtures/trusted-leaf-key.pem` signed by
+`fixtures/trusted-ca.pem`, the caller trusts that CA file, and before `listen`
+the peer sets the listening socket's `SO_RCVBUF` to the fixed constraint 2048,
+which the accepted connection inherits. After the TLS handshake the peer
+reports that accepted socket's actual `SO_RCVBUF` as `RCVBUF <n>`, reports the
+kernel's send-buffer autotuning cap as `SNDCAP <n>`, reads the caller's fixed
+1024-byte prefix, and reports `PREFIX <hex>` with exactly those parsed bytes;
+it then sends nothing until an `ABORT` line arrives on its standard input.
+
+The caller validates `RCVBUF` against the configured constraint, a missing,
+non-numeric, zero, or below-constraint value being a setup failure, and
+consumes the peer's `SNDCAP` report without reading the filesystem itself: a
+missing, non-numeric, zero, or otherwise non-positive value is a setup failure.
+The peer reads the third whitespace-separated field of
+`/proc/sys/net/ipv4/tcp_wmem` exactly once per run and reports it as
+`SNDCAP <n>` only when it is a positive integer. The caller computes
+`recvCap = 2 * reported SO_RCVBUF`, the kernel's receive budget for that
+user-visible value, and sizes the same fixed-cycle payload strictly greater
+than `sndCap + recvCap + 1 MiB`, doubling the 256-byte cycle, so the length is
+fixed by the two validated capacities rather than by a constant. It binds a
+loopback `Runtime.Listener` before the entry, so the one `Runtime.run` it drives
+keeps its default-context loop live.
+
+**When:** inside that one public `Runtime.run`, the caller connects with
+`{ caFile := some "fixtures/trusted-ca.pem" }`, starts the public `write` of
+that payload as its own task, waits for the peer's `PREFIX`, requires the parsed
+prefix to equal the first 1024 bytes of its own payload, and requires the public
+write task's `Join` cell to be still unresolved. It then invokes public
+`Channel.close` on that same Channel and awaits it before sending `ABORT` to
+the peer, so the close holds the channel's terminal claim before any send
+failure is observed or handled. Only after the close returns does it send
+`ABORT`,
+wait for the peer's terminal `ABORTED` report, and then await the in-flight
+public write's result. On `ABORT` the peer detaches TLS without `close_notify`,
+applies abortive `SO_LINGER(1, 0)` to the raw socket, and closes it, so the
+connection ends with a TCP reset. The close's own result is recorded in the
+result line as setup/control and is not asserted.
+
+**Then:** the in-flight public write returns exactly `.error (.net .closed)`,
+checked structurally: `.tls (.io _)`, any other typed error, `.ok`, or a setup
+failure that never reached the assertion is not a pass. The write failure is
+delivered after the close already took the channel terminal, so the write joins
+that teardown instead of reporting its own `.tls.io`. A missing or mismatched
+`PREFIX`, a missing handshake or capacity report, an invalid capacity input, a
+write cell already resolved before the close, a rejected `ABORT`, or a missing
+terminal `ABORTED` report is a setup failure because the scenario's
+precondition or the peer outcome could not be observed. The scenario asserts
+this one non-owner write outcome: it makes no claim about the close's own
+result, no byte-count, and no elapsed-time assertion; the peer's socket timeout
+and the close's own teardown bound only bound setup and teardown, and nothing
+here reads a clock or randomizes input.
