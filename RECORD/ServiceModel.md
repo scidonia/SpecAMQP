@@ -80,5 +80,28 @@ pump, or `start`). A direct-session client is therefore not a thin adapter: it
 needs an owned pump, a non-consuming stop/deadline read slot, bounded quiet
 close, socket-close-to-unblock, and shared single-close state - the load-bearing
 pump half of `LeanIn.Net.Tls` - revalidated against F24/F25/F29/F30. Until that
-is a contracted item, the working path stays `LeanIn.Net.Tls`; the v0.9.1 pin
-keeps it source-compatible.
+is a contracted item, the working path stays `LeanIn.Net.Tls`; the v0.9.2 pin
+keeps it source-compatible, and the v0.9.x line remains supported.
+
+### LeanIn 0.10 - runtime/transport only
+
+The next LeanIn release (draft `scidonia/leanin#97`) turns LeanIn into the
+runtime/transport package and removes TLS and the HTTP server: owner-loop
+`PinnedConn`/`PinnedClient`, `Task.Sync.Channel` and one-shot `Join`/`Promise`,
+cancellation/finalizer semantics, multiple connections per owner loop; the
+0.9.x line stays for existing HTTP/TLS consumers. That makes two of our
+assumptions mandatory:
+
+- **TLS is ours.** The F2 channel must run over LeanIn TCP plus sc-tls-lean,
+  and the F2 C7 blocker (the opaque `Tls.Stream` close erasing the loop-gone
+  cause) becomes our own sc-tls-lean close-path contract rather than an
+  upstream LeanIn fix.
+- **The loops use the pinned handles.** A1/S1/S2/A2/A3 consume
+  `PinnedClient`/`PinnedConn`, the mailbox/one-shot kit, and the cancellation
+  model instead of raw runOn plumbing.
+
+We stay on the pinned v0.9.2 while A1's wire contracts land - they are
+transport-agnostic and re-satisfy on the 0.10 stack. The migration is a planned
+F2/A1 slice once 0.10 is tagged: pin 0.10, move the channel to sc-tls-lean,
+adopt the pinned handles, and re-run C1-C7 with C7's close semantics owned by
+sc-tls-lean.
