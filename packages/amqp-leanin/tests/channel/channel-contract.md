@@ -37,10 +37,14 @@ post-release operation; F34 calls `Channel.close` and has no probe.
 ## Running one scenario
 
 The caller elaborates against the built `AmqpLeanIn` modules. The `lean`
-interpreter needs the package's shared library and each dependency's shared
-library loaded for LeanIn's native socket shim; the module build precedes the
-caller, and the package is addressed explicitly because the caller runs from
-`tests/channel`.
+interpreter needs each dependency's shared library loaded for LeanIn's native
+socket shim; the module build precedes the caller, and the package is addressed
+explicitly because the caller runs from `tests/channel`. The package's own
+shared library is not used: its link would pull the root `Client:shared`
+target, whose `Client/Test/*` consumers each define `main` and therefore fail
+with duplicate symbols, as `../client/client-contract.md` records. The
+dependency copies the shell provisions carry sources but no build output, so
+the command builds their shared libraries before the caller runs.
 The command below runs F28; use another scenario identifier with the same
 command to select a different case.
 
@@ -50,15 +54,17 @@ nix --extra-experimental-features "nix-command flakes" develop --offline \
 cd packages/amqp-leanin
 LAKE_NO_CACHE=1 lake build
 LAKE_NO_CACHE=1 lake build AmqpLeanIn.Error AmqpLeanIn.Channel
-LAKE_NO_CACHE=1 lake build AmqpLeanIn:shared
+D=../../lean/.lake/amqp-leanin/packages
+(cd "$D/LeanIn" && LAKE_NO_CACHE=1 lake build LeanIn:shared)
+(cd "$D/sc_tls" && LAKE_NO_CACHE=1 lake build Tls:shared && \
+  LAKE_NO_CACHE=1 lake build openssl:shared)
 cd tests/channel
 L=$PWD/../../../../lean/.lake/amqp-leanin/packages/LeanIn/.lake/build/lib
 S=$PWD/../../../../lean/.lake/amqp-leanin/packages/sc_tls/.lake/build/lib
-A=$PWD/../../../../lean/.lake/amqp-leanin/build/lib
 F2_CASE=F28 LAKE_NO_CACHE=1 lake --dir ../.. env lean \
   --load-dynlib="$S/libopenssl.so" --load-dynlib="$S/libtls_Tls.so" \
   --load-dynlib="$L/libnetuv.so" --load-dynlib="$L/libleanin_LeanIn.so" \
-  --load-dynlib="$A/libamqp_x2dleanin_AmqpLeanIn.so" --run driver.lean
+  --run driver.lean
 '
 ```
 

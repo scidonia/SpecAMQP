@@ -1,3 +1,4 @@
+import AmqpLeanIn.Auth
 import AmqpLeanIn.Channel
 import AmqpLeanIn.Error
 import Client.Connection
@@ -27,6 +28,12 @@ writer gate, and the mailboxes that connect them. It drives the pure engines the
 package provides — `Client.Connection`, `Client.Session`, `Client.Link`,
 `Client.Transfer`, `Client.Disposition`, `Client.Settlement` — and never reimplements
 what those engines decide.
+
+The security layer runs before all of them: `connectOnce` performs the SASL exchange the
+environment selects on the channel `Channel.connect` returned, and only after it
+establishes does the computation create the owner, reader, and writer and begin the AMQP
+header exchange. A failed exchange closes that channel and reports the typed failure; it
+does not retry.
 
 ## Ownership
 
@@ -146,12 +153,19 @@ private def linkCreditGrant : Nat := 8
 /-- What a client operation reports instead of a diagnostic string.
 
 A transport failure is the channel's typed error. `closed` is the client's own terminal
-state: the command mailbox or the receive mailbox ended. `protocol` is a refusal from an
-engine or from the driver's inbound path, carrying the same condition, reason class, and
-message the engine names. -/
+state: the command mailbox or the receive mailbox ended. `authentication` is the security
+layer's failure, naming only the SASL mechanism and the outcome the peer or the layer
+reported — never a credential. `config` is the environment's policy pair being
+incomplete or empty; it carries no value at all, so its fixed rendering is the whole
+diagnostic. `protocol` is a refusal from an engine or from the driver's inbound path,
+carrying the same condition, reason class, and message the engine names. -/
 inductive Error where
   | transport (error : AmqpLeanIn.Error)
   | closed
+  /-- The SASL dialogue did not establish: only its mechanism and outcome are carried. -/
+  | authentication (mechanism outcome : String)
+  /-- The environment's policy name/key pair is incomplete or empty. No payload. -/
+  | config
   | protocol (condition : String) (reasonClass : String) (message : String)
 
 /-- A message the peer delivered on the client's receiver link.
@@ -327,6 +341,21 @@ private def io {α : Type} (act : IO α) : LeanIn.Task.EAsync Error α :=
 private def transportError {α : Type} (work : LeanIn.Task.EAsync AmqpLeanIn.Error α) :
     LeanIn.Task.EAsync Error α :=
   ⟨fun k ctx => work.step (fun result ctx' => k (result.mapError Error.transport) ctx') ctx⟩
+
+/-- Map the security layer's failure into the client's typed error. The security layer
+carries only a mechanism and an outcome for a failed dialogue and no value for an
+incomplete configuration, so no environment value can reach a caller through this map. -/
+private def authenticationFailure : AmqpLeanIn.Auth.Failure → Error
+  | .config => .config
+  | .authentication mechanism outcome => .authentication mechanism outcome
+  | .transport error => .transport error
+
+/-- A security-layer computation with its failure carried into the client's. -/
+private def authentication {α : Type}
+    (work : LeanIn.Task.EAsync AmqpLeanIn.Auth.Failure α) :
+    LeanIn.Task.EAsync Error α :=
+  ⟨fun k ctx => work.step (fun result ctx' =>
+    k (result.mapError authenticationFailure) ctx') ctx⟩
 
 /-- Wait on a reply or completion cell. A cell that already holds its value resumes the
 waiter in-step rather than parking it. -/
@@ -1344,10 +1373,14 @@ private def resolveCommandFailure (command : Command) (failure : Error) :
   | .close reply => resolveCell reply (.error failure)
 
 /-- Whether a command failure means the connection is unusable. A refusal the client
-produced about the request is the caller's; a transport failure is the connection's. -/
+produced about the request is the caller's; a transport failure is the connection's. An
+authentication or configuration failure happens while connecting and never reaches the
+owner loop, so it is not a command failure that closes a live connection. -/
 private def fatalFailure : Error → Bool
   | .transport _ => true
   | .closed => false
+  | .authentication _ _ => false
+  | .config => false
   | .protocol _ _ _ => false
 
 /-! ## The owner loop -/
@@ -1495,6 +1528,17 @@ private def connectOnce (host : String) (port : UInt16) (options : Options) :
     ({ caFile := options.caFile, timeout := options.timeout,
        stop := options.stop, clock := options.clock } :
       AmqpLeanIn.Channel.ConnectOptions))
+  -- The security layer runs on the verified channel, before any AMQP octet and before
+  -- the owner, reader, and writer exist. A failure here is the caller's: this
+  -- computation opened the channel, so it closes it and reports the original typed
+  -- failure rather than retrying or reconnecting.
+  let socketOptions : AmqpLeanIn.Channel.OperationOptions :=
+    { timeout := options.timeout, stop := options.stop }
+  try
+    authentication (AmqpLeanIn.Auth.authenticate socket socketOptions)
+  catch failure => do
+    let _ ← attempt (transportError (AmqpLeanIn.Channel.close socket))
+    throw failure
   let events ← io (LeanIn.Task.Sync.Channel.new Event 64)
   let writes ← io (LeanIn.Task.Sync.Channel.new WriteOp 16)
   let deliveries ← io (LeanIn.Task.Sync.Channel.new (Except Error Received) 8)
