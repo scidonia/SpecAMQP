@@ -1331,7 +1331,8 @@ private def sendMessage (owner : Owner) (message : Message) :
       pure deliveryId
 
 /-- Stop accepting sends and report the ledger. A closed client reports the failure that
-closed it, or the ledger when it closed cleanly. -/
+closed it; a client the peer closed cleanly reports the ledger unless a local teardown
+failure was retained, which it reports instead. -/
 private def drainClient (owner : Owner) : LeanIn.Task.EAsync Error Accounting := do
   let state ← io owner.state.get
   match state.phase with
