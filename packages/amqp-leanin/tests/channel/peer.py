@@ -11,6 +11,11 @@ observed. Each observation is one line on stdout, flushed immediately:
   RESPONSE <hex>         the length-prefixed response's payload, as sent
   ABRUPT <length>        underlying TCP closed without TLS close_notify
   EOF
+  RCVBUF <n>             the accepted socket's SO_RCVBUF
+  SNDCAP <n>             the kernel's send-buffer autotuning cap, read once
+                         from the third field of /proc/sys/net/ipv4/tcp_wmem
+  PREFIX <hex>           the fixed short prefix read from the stream
+  ABORTED                the reset mode's raw socket was closed abortively
   CLIENT_HELLO           the complete TLS ClientHello record has arrived;
                          the server handshake flight is withheld until
                          RELEASE
@@ -37,6 +42,12 @@ Modes:
                                    receive window: reads a short prefix, reports
                                    it, stops reading until DRAIN, then reports
                                    how the connection terminates
+  tls-reset CERT KEY               verified TLS listener with a constrained
+                                   receive window: reports the accepted
+                                   socket's SO_RCVBUF and the kernel's
+                                   send-buffer cap, reads a short prefix, waits
+                                   for ABORT, then closes the raw socket
+                                   abortively and reports ABORTED
   tls-hello-gate CERT KEY          verified TLS listener that reports
                                    CLIENT_HELLO and withholds its handshake
                                    flight until RELEASE arrives on stdin
@@ -49,6 +60,7 @@ assertion depends on elapsed time, and no certificate is generated here.
 import selectors
 import socket
 import ssl
+import struct
 import sys
 
 # The caller sends a big-endian 32-bit length followed by this many payload
@@ -68,6 +80,19 @@ TRUNCATION_SOCKET_TIMEOUT = 30.0
 BACKPRESSURE_RCVBUF = 2048
 BACKPRESSURE_MAXSEG = 536
 BACKPRESSURE_PREFIX_SIZE = 1024
+
+# F37's reset boundary: the accepted stream's receive buffer is constrained
+# before listen and the accepted socket's value is reported, so the caller can
+# size its write beyond that budget plus the send-buffer cap. The prefix length
+# is fixed here and in driver.lean; the timeout only bounds setup and teardown.
+RESET_RCVBUF = 2048
+RESET_PREFIX_SIZE = 1024
+RESET_SOCKET_TIMEOUT = 60.0
+
+# The kernel's send-buffer autotuning cap, reported so the caller never reads
+# the filesystem. Its third whitespace-separated field is the maximum bytes the
+# kernel will buffer for one socket's sending path.
+SNDCAP_PATH = "/proc/sys/net/ipv4/tcp_wmem"
 
 
 def note(line):
@@ -108,6 +133,42 @@ def listen_backpressure():
     srv.listen(8)
     return srv, srv.getsockname()[1]
 
+
+def listen_reset():
+    """A listener whose accepted stream has F37's constrained receive buffer.
+
+    The receive-buffer limit is installed before `listen` so the accepted
+    socket inherits it; the caller validates the value this socket reports.
+    """
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, RESET_RCVBUF)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    return srv, srv.getsockname()[1]
+
+
+def report_sndcap():
+    """Report the kernel's send-buffer autotuning cap once, as `SNDCAP <n>`.
+
+    The third whitespace-separated field of `/proc/sys/net/ipv4/tcp_wmem` is the
+    cap the caller sizes its payload against. Reading it here keeps the
+    filesystem out of the caller, which only consumes and validates this report.
+    A missing file, a short record, or a third field that is not a positive
+    integer is reported as `SNDCAP invalid`; the caller treats either as a setup
+    failure.
+    """
+    try:
+        with open(SNDCAP_PATH, encoding="ascii") as handle:
+            fields = handle.read().split()
+        value = int(fields[2])
+    except (OSError, IndexError, ValueError):
+        note("SNDCAP invalid")
+        return
+    if value <= 0:
+        note("SNDCAP invalid")
+        return
+    note(f"SNDCAP {value}")
 
 
 def listen_localhost():
@@ -450,6 +511,81 @@ def tls_backpressure(cert_file, key_file):
             pass
 
 
+def tls_reset(cert_file, key_file):
+    """Verified TLS with a constrained receive buffer, then an abortive reset.
+
+    After the handshake the peer reports the accepted socket's `SO_RCVBUF` and
+    the kernel's send-buffer cap (read once, here), reads one fixed short
+    application prefix, and reports exactly those parsed bytes. It then sends
+    nothing until the caller writes `ABORT`, which it does only while the
+    public write is still pending. On `ABORT` the peer detaches TLS, applies
+    abortive `SO_LINGER(1, 0)` to the raw socket, and closes it, ending the
+    connection with a TCP reset and no `close_notify`; it then reports
+    `ABORTED`. The socket timeout bounds setup and teardown only.
+    """
+    srv, port = listen_reset()
+    note(f"READY {port}")
+    srv.settimeout(ACCEPT_TIMEOUT)
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        note("CONNECTION none")
+        srv.close()
+        return
+    note("CONNECTION accepted")
+    conn.settimeout(RESET_SOCKET_TIMEOUT)
+    try:
+        stream = server_context(cert_file, key_file).wrap_socket(
+            conn, server_side=True, suppress_ragged_eofs=False)
+    except Exception:
+        note("HANDSHAKE fail")
+        try:
+            conn.close()
+        except OSError:
+            pass
+        srv.close()
+        return
+    note("HANDSHAKE ok")
+    srv.close()
+    stream.settimeout(RESET_SOCKET_TIMEOUT)
+    try:
+        note(f"RCVBUF {stream.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)}")
+        report_sndcap()
+        prefix = recv_exact(stream, RESET_PREFIX_SIZE)
+    except OSError as exc:
+        note(f"PREFIX fail:{type(exc).__name__}")
+        try:
+            stream.close()
+        except OSError:
+            pass
+        return
+    if prefix is None:
+        note("PREFIX absent")
+        try:
+            stream.close()
+        except OSError:
+            pass
+        return
+    note(f"PREFIX {prefix.hex()}")
+    line = sys.stdin.readline()
+    if line.strip() != "ABORT":
+        note("ABORT invalid")
+        try:
+            stream.close()
+        except OSError:
+            pass
+        return
+    try:
+        raw = socket.socket(fileno=stream.detach())
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                       struct.pack("ii", 1, 0))
+        raw.close()
+    except OSError as exc:
+        note(f"ABORT fail:{type(exc).__name__}")
+        return
+    note("ABORTED")
+
+
 def recv_peek_waited(conn, count):
     """Wait for `count` bytes without consuming them from the socket.
 
@@ -637,6 +773,8 @@ def main(argv):
         tls_withhold(argv[2], argv[3])
     elif mode == "tls-backpressure" and len(argv) == 4:
         tls_backpressure(argv[2], argv[3])
+    elif mode == "tls-reset" and len(argv) == 4:
+        tls_reset(argv[2], argv[3])
     elif mode == "tls-hello-gate" and len(argv) == 4:
         tls_hello_gate(argv[2], argv[3])
     elif mode == "plain" and len(argv) == 2:

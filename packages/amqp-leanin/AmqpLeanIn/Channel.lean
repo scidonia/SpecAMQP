@@ -48,10 +48,20 @@ orphaned and may already have put bytes on the wire. A budget or stop that
 interrupts a read or write takes the channel out of service, and the triggering
 operation — a read or a write — reports the interruption as `.net` `deadline`
 or `cancelled` when the channel's close succeeds, or, when the close itself
-fails, as `.net` `io` naming both the trigger and the close failure. Closing is
-bounded as the package README describes: a stream that cannot become quiet
-within the bound reports an I/O close error and may be retained rather than
-reclaimed, so the channel does not promise resource reclamation on that path.
+fails, as `.net` `io` naming both the trigger and the close failure. A send
+that fails with a TLS I/O error is terminal too, though nothing interrupted it:
+when no other operation has taken the channel out of service yet, the channel's
+close begins at once, and the write reports that `.tls` `io` failure — or `.net`
+`closed` when the retained client's typed close reports its owning loop already
+released. When a close, a deadline, a stop, or a cancellation has already taken
+the channel out of service, the write joins the teardown that operation started
+— it never starts a second one — and reports `.net` `closed`, because the
+channel was already terminal; the earlier operation still reports its own
+close, deadline, or cancellation result. Either way every later read or write
+is refused.
+Closing is bounded as the package README describes: a stream that cannot become
+quiet within the bound reports an I/O close error and may be retained rather
+than reclaimed, so the channel does not promise resource reclamation on that path.
 The channel also keeps the TCP client its session was established over, and a
 stream close that fails with a primary I/O error is followed by that client's
 typed transport close: a client whose owning loop has been released is reported
@@ -394,6 +404,45 @@ private def interruptWrite {α : Type} (channel : Channel)
   awaitSend sent
   throw (terminalError primary interruption cleanup)
 
+/-- End a write whose send itself failed. A TLS I/O failure is terminal for the
+channel, but the write owns that outcome only when it takes the channel out of
+service. It claims the channel before doing any other cleanup — the `open` →
+`closing` transition and, when this caller owns it, the teardown task — then
+retires the losing wait arms and awaits the claimed teardown. A teardown this
+write owns closes the stream, following a primary I/O failure there with the
+retained TCP client: only that client's typed `.closed` outcome, the structural
+sign that its owning loop was already released, replaces the send's failure
+with `.net` `closed`, while every other teardown outcome keeps the send's own
+`.tls` `io` failure, which is what a live stream's close that fails reports. A
+write that instead finds the channel already taken out of service — by a close,
+a deadline, a stop, or a cancellation — joins that teardown, never starting
+another, and reports `.net` `closed`, because the channel was already
+terminal: the later send error must not override the earlier winner, which
+still reports its own result. Any other send failure leaves the channel as it
+was and is reported unchanged. The caller's trigger has already lost — a
+budget or stop ending the wait takes the `interruptWrite` path instead — so a
+send outcome the write owns is what it reports. -/
+private def writeFailure {α : Type} (channel : Channel)
+    (retire : LeanIn.Task.EAsync AmqpLeanIn.Error Unit)
+    (failure : AmqpLeanIn.Error) : LeanIn.Task.EAsync AmqpLeanIn.Error α := do
+  match failure with
+  | .tls (.io message) => do
+      let claim ← beginRunTeardown channel
+      let _ ← retire
+      match claim with
+      | .owner _ result =>
+          match ← awaitResult result with
+          | some .closed => throw (.net .closed)
+          | _ => throw (.tls (.io message))
+      | .waiting result => do
+          let _ ← awaitResult result
+          throw (.net .closed)
+      | .finished _ =>
+          throw (.net .closed)
+  | _ => do
+      let _ ← retire
+      throw failure
+
 /-- Which side ended the wait for one native connection phase. -/
 private inductive PhaseWake where
   | done
@@ -638,7 +687,22 @@ reports `.net` `deadline` or `.net` `cancelled` when the close succeeds, or
 `.net` `io` naming both the trigger and the close's failure when it does not,
 and every later read or write reports `.net` `closed`. An interrupted send may
 already have put bytes on the wire; the trigger is not a claim that nothing was
-sent and not a `close_notify`. -/
+sent and not a `close_notify`.
+
+A send that fails with a TLS I/O error is terminal too, though nothing
+interrupted it. When this write is the first to take the channel out of
+service, the teardown is the channel's single close, begun before the write
+does any other cleanup: it closes the stream, follows a primary I/O failure
+there with the retained TCP client on the transport channel, and only that
+client's typed `.closed` outcome — its owning loop was already released —
+replaces the send's failure, so the write reports `.net` `closed`, while any
+other teardown outcome leaves the send's `.tls` `io` failure standing. When a
+close, a deadline, a stop, or a cancellation has already taken the channel out
+of service, the write instead joins that teardown without starting another and
+reports `.net` `closed`: the channel was already terminal, so the later send
+error does not override the operation that took it there, which still reports
+its own result. Either way every later read or write reports `.net` `closed`.
+Any other send failure leaves the channel as it was and is reported unchanged. -/
 def write (channel : Channel) (bytes : ByteArray)
     (options : OperationOptions := {}) : LeanIn.Task.EAsync AmqpLeanIn.Error Unit := do
   if ← liftIO (isTerminalIO channel) then
@@ -665,10 +729,13 @@ def write (channel : Channel) (bytes : ByteArray)
         -- Nothing bounds the caller's wait: only the send's own outcome can end
         -- it, and it is still awaited on its own (never the caller's) token.
         -- The send's handle carries its `Except` as the value, so the wait is
-        -- the join-aware await and the stream error is rethrown unchanged.
+        -- the join-aware await; `writeFailure` classifies the send's failure.
+        -- A `.tls` `io` failure reports `.net` `closed` when the channel was
+        -- already taken out of service or the retained client's typed close
+        -- reports `.closed`; any other failure is rethrown unchanged.
         match ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await sent) with
         | .ok () => pure ()
-        | .error error => throw error
+        | .error error => writeFailure channel (pure ()) error
     | _, _ => do
         let expired :=
           match deadline? with
@@ -719,10 +786,11 @@ def write (channel : Channel) (bytes : ByteArray)
             | none => LeanIn.Task.EAsync.ofAsync waitWake
           match wake with
           | .sent result =>
-              let _ ← retire
               match result with
-              | .ok () => pure ()
-              | .error error => throw error
+              | .ok () => do
+                  let _ ← retire
+                  pure ()
+              | .error error => writeFailure channel retire error
           | .cancelled =>
               interruptWrite channel sent retire
                 "the write was cancelled" .cancelled

@@ -116,6 +116,36 @@ private def backpressureProbePayload : ByteArray := Id.run do
     out := out.push (UInt8.ofNat (((i * 37) + 19) % 256))
   out
 
+/-- F37's fixed short prefix, reported by the peer and compared with the
+caller's own leading bytes; fixed here and in `peer.py`. -/
+private def resetPrefixLength : Nat := 1024
+
+/-- F37's configured receive-buffer constraint, installed by the peer before
+`listen`; the reported accepted-socket `SO_RCVBUF` must be at least this
+value. Fixed here and in `peer.py`. -/
+private def resetConfiguredRcvbuf : Nat := 2048
+
+/-- The 1 MiB by which F37's payload must exceed the validated capacities. -/
+private def resetMinimumMargin : Nat := 1048576
+
+/-- F37's payload cycle: `(41 * i + 11) mod 256` over one 256-byte period.
+The period is coprime with 256, so repeating the cycle reproduces the whole
+fixed sequence. -/
+private def resetCycle : ByteArray := Id.run do
+  let mut out := ByteArray.empty
+  for i in [0:256] do
+    out := out.push (UInt8.ofNat (((i * 41) + 11) % 256))
+  out
+
+/-- F37's capacity-sized payload: double the fixed cycle until the buffer is
+strictly larger than `minimum`. The doubling keeps the length determined by
+the validated capacities while copying only `O(minimum)` bytes. -/
+private def resetPayload (minimum : Nat) : ByteArray := Id.run do
+  let mut out := resetCycle
+  while out.size ≤ minimum do
+    out := out ++ out
+  out
+
 private def lengthPrefix (n : Nat) : ByteArray :=
   ByteArray.mk #[
     UInt8.ofNat (n / 16777216 % 256),
@@ -629,6 +659,22 @@ private def releasedCloseProgram (channel : AmqpLeanIn.Channel.Channel) :
       sayA "F34|assertion-failed|close=expected=error(net.closed)|observed=ok"
       pure 1
 
+/-- F35: one public write on a Channel whose opening loop has been released
+reports exactly `.net.closed`. -/
+private def releasedWriteProgram (channel : AmqpLeanIn.Channel.Channel) :
+    Task.Async UInt32 := do
+  match ← capture (AmqpLeanIn.Channel.write channel probePayload {}) with
+  | .error err =>
+      if isClosed err then
+        sayA "F35|ok|probe=error(net.closed)"
+        pure 0
+      else
+        sayA s!"F35|assertion-failed|probe=expected=error(net.closed)|observed=error({errorWord err})"
+        pure 1
+  | .ok () =>
+      sayA "F35|assertion-failed|probe=expected=error(net.closed)|observed=ok"
+      pure 1
+
 /-- F29/F30: a public 64 KiB write is held in flight by the constrained peer,
 its task cell is checked unresolved, and only then is the deadline fired or the
 stop resolved. `DRAIN` releases the native sender so an unfixed implementation
@@ -917,6 +963,205 @@ private def liveCloseProgram (hooks : Runtime.Hooks)
                   sayA s!"F36|assertion-failed|close=expected=error(tls.io)|observed={closeText}|peer={closeLine?.getD "<missing>"}"
                   pure 1
 
+/-- F37: after a live channel's pending public write fails with the stream's
+own `.tls.io` following an abortive peer reset, that same channel is terminal:
+the immediately following zero-length public read reports `.net.closed`. The
+peer reports its accepted socket's receive buffer, the kernel's send-buffer
+cap, and a fixed prefix while the capacity-sized write is still pending, then
+resets after `ABORT`. No `Channel.close` runs before the zero-length read, so
+it observes only the write-failure lifecycle. The caller consumes the reported
+capacities and never reads the filesystem. -/
+private def f37Program (hooks : Runtime.Hooks)
+    (peerIn peerOut : IO.FS.Handle) (port : UInt16) : Task.Async UInt32 := do
+  match ← capture (AmqpLeanIn.Channel.connect "127.0.0.1" port
+      { caFile := some "fixtures/trusted-ca.pem" }) with
+  | .error err =>
+      sayA s!"F37|setup-failed|connect={errorWord err}"
+      pure 2
+  | .ok channel =>
+      let (rcvbufLine?, seen1) ← awaitPeerLine hooks peerOut "RCVBUF " 10 #[]
+      match rcvbufLine? with
+      | none =>
+          closeQuietly channel
+          sayA s!"F37|setup-failed|peer-did-not-report-rcvbuf|seen={showSeen seen1}"
+          pure 2
+      | some rcvbufLine =>
+          match (lineValue rcvbufLine).toNat? with
+          | none =>
+              closeQuietly channel
+              sayA s!"F37|setup-failed|rcvbuf-invalid|line={rcvbufLine}|seen={showSeen seen1}"
+              pure 2
+          | some reported =>
+              if reported == 0 || reported < resetConfiguredRcvbuf then
+                closeQuietly channel
+                sayA s!"F37|setup-failed|rcvbuf-constraint|expected=>={resetConfiguredRcvbuf}|observed={reported}"
+                pure 2
+              else do
+                let (sndcapLine?, seenS) ← awaitPeerLine hooks peerOut "SNDCAP " 10 seen1
+                match sndcapLine? with
+                | none =>
+                    closeQuietly channel
+                    sayA s!"F37|setup-failed|peer-did-not-report-sndcap|seen={showSeen seenS}"
+                    pure 2
+                | some sndcapLine =>
+                    match (lineValue sndcapLine).toNat? with
+                    | none =>
+                        closeQuietly channel
+                        sayA s!"F37|setup-failed|sndcap-invalid|line={sndcapLine}"
+                        pure 2
+                    | some sndCap =>
+                        if sndCap == 0 then
+                          closeQuietly channel
+                          sayA "F37|setup-failed|sndcap-invalid|field=0"
+                          pure 2
+                        else do
+                          let recvCap := 2 * reported
+                          let payload := resetPayload (sndCap + recvCap + resetMinimumMargin)
+                          let expectedPrefix := hexOf (payload.extract 0 resetPrefixLength)
+                          let writeHandle ← Task.Async.spawn
+                            (capture (AmqpLeanIn.Channel.write channel payload {}))
+                          let (prefixLine?, seen2) ← awaitPeerLine hooks peerOut "PREFIX " 10 seenS
+                          match prefixLine? with
+                          | none =>
+                              closeQuietly channel
+                              sayA s!"F37|setup-failed|peer-did-not-report-prefix|seen={showSeen seen2}"
+                              pure 2
+                          | some prefixLine =>
+                              if lineValue prefixLine != expectedPrefix then
+                                closeQuietly channel
+                                sayA s!"F37|setup-failed|prefix-mismatch|peer={lineValue prefixLine}|caller={expectedPrefix}"
+                                pure 2
+                              else
+                                match ← Task.Async.ofIO writeHandle.cell.value? with
+                                | some _ =>
+                                    closeQuietly channel
+                                    sayA "F37|assertion-failed|write-resolved-before-abort"
+                                    pure 1
+                                | none =>
+                                    Task.Async.ofIO do
+                                      peerIn.putStrLn "ABORT"
+                                      peerIn.flush
+                                    let (abortLine?, seen3) ← awaitPeerLine hooks peerOut "ABORTED" 10 seen2
+                                    let first ← Task.Async.await writeHandle
+                                    let probe ← capture (AmqpLeanIn.Channel.readExact channel 0 {})
+                                    closeQuietly channel
+                                    let firstOk := match first with
+                                      | .error err => isTlsIo err
+                                      | .ok () => false
+                                    let probeOk := match probe with
+                                      | .error err => isClosed err
+                                      | .ok _ => false
+                                    let firstText := writeOutcome first
+                                    let probeText := outcomeWord probe
+                                    if abortLine?.isNone then
+                                      sayA s!"F37|setup-failed|peer-did-not-report-abort|first={firstText}|probe={probeText}|seen={showSeen seen3}"
+                                      pure 2
+                                    else if firstOk && probeOk then
+                                      sayA "F37|ok|first=error(tls.io)|probe=error(net.closed)|peer=ABORTED"
+                                      pure 0
+                                    else
+                                      sayA s!"F37|assertion-failed|first=expected=error(tls.io)|observed={firstText}|probe=expected=error(net.closed)|observed={probeText}|peer=ABORTED"
+                                      pure 1
+
+/-- F38: a public close that wins the channel's terminal claim while a
+capacity-bound public write is still in flight is that write's only teardown.
+The caller awaits the public close before it sends `ABORT`, so the close owns
+the channel's terminal claim before any send failure is observed or handled;
+the losing write must report `.net.closed` rather than the `.tls.io` its own
+send failure would otherwise carry. The close's own result is control: it is
+recorded in the result line and never asserted. -/
+private def f38Program (hooks : Runtime.Hooks)
+    (peerIn peerOut : IO.FS.Handle) (port : UInt16) : Task.Async UInt32 := do
+  match ← capture (AmqpLeanIn.Channel.connect "127.0.0.1" port
+      { caFile := some "fixtures/trusted-ca.pem" }) with
+  | .error err =>
+      sayA s!"F38|setup-failed|connect={errorWord err}"
+      pure 2
+  | .ok channel =>
+      let (rcvbufLine?, seen1) ← awaitPeerLine hooks peerOut "RCVBUF " 10 #[]
+      match rcvbufLine? with
+      | none =>
+          closeQuietly channel
+          sayA s!"F38|setup-failed|peer-did-not-report-rcvbuf|seen={showSeen seen1}"
+          pure 2
+      | some rcvbufLine =>
+          match (lineValue rcvbufLine).toNat? with
+          | none =>
+              closeQuietly channel
+              sayA s!"F38|setup-failed|rcvbuf-invalid|line={rcvbufLine}|seen={showSeen seen1}"
+              pure 2
+          | some reported =>
+              if reported == 0 || reported < resetConfiguredRcvbuf then
+                closeQuietly channel
+                sayA s!"F38|setup-failed|rcvbuf-constraint|expected=>={resetConfiguredRcvbuf}|observed={reported}"
+                pure 2
+              else do
+                let (sndcapLine?, seenS) ← awaitPeerLine hooks peerOut "SNDCAP " 10 seen1
+                match sndcapLine? with
+                | none =>
+                    closeQuietly channel
+                    sayA s!"F38|setup-failed|peer-did-not-report-sndcap|seen={showSeen seenS}"
+                    pure 2
+                | some sndcapLine =>
+                    match (lineValue sndcapLine).toNat? with
+                    | none =>
+                        closeQuietly channel
+                        sayA s!"F38|setup-failed|sndcap-invalid|line={sndcapLine}"
+                        pure 2
+                    | some sndCap =>
+                        if sndCap == 0 then
+                          closeQuietly channel
+                          sayA "F38|setup-failed|sndcap-invalid|field=0"
+                          pure 2
+                        else do
+                          let recvCap := 2 * reported
+                          let payload := resetPayload (sndCap + recvCap + resetMinimumMargin)
+                          let expectedPrefix := hexOf (payload.extract 0 resetPrefixLength)
+                          let writeHandle ← Task.Async.spawn
+                            (capture (AmqpLeanIn.Channel.write channel payload {}))
+                          let (prefixLine?, seen2) ← awaitPeerLine hooks peerOut "PREFIX " 10 seenS
+                          match prefixLine? with
+                          | none =>
+                              closeQuietly channel
+                              sayA s!"F38|setup-failed|peer-did-not-report-prefix|seen={showSeen seen2}"
+                              pure 2
+                          | some prefixLine =>
+                              if lineValue prefixLine != expectedPrefix then
+                                closeQuietly channel
+                                sayA s!"F38|setup-failed|prefix-mismatch|peer={lineValue prefixLine}|caller={expectedPrefix}"
+                                pure 2
+                              else
+                                match ← Task.Async.ofIO writeHandle.cell.value? with
+                                | some _ =>
+                                    closeQuietly channel
+                                    sayA "F38|setup-failed|write-resolved-before-close"
+                                    pure 2
+                                | none => do
+                                    -- The close is awaited before `ABORT` is
+                                    -- written, so it owns the terminal claim
+                                    -- before any send failure is observed or
+                                    -- handled.
+                                    let closeResult ← capture (AmqpLeanIn.Channel.close channel)
+                                    Task.Async.ofIO do
+                                      peerIn.putStrLn "ABORT"
+                                      peerIn.flush
+                                    let (abortLine?, seen3) ← awaitPeerLine hooks peerOut "ABORTED" 10 seen2
+                                    let writeResult ← Task.Async.await writeHandle
+                                    let closeText := writeOutcome closeResult
+                                    let writeText := writeOutcome writeResult
+                                    let writeOk := match writeResult with
+                                      | .error err => isClosed err
+                                      | .ok () => false
+                                    if abortLine?.isNone then
+                                      sayA s!"F38|setup-failed|peer-did-not-report-abort|write={writeText}|close={closeText}|seen={showSeen seen3}"
+                                      pure 2
+                                    else if writeOk then
+                                      sayA s!"F38|ok|write=error(net.closed)|close={closeText}|peer=ABORTED"
+                                      pure 0
+                                    else
+                                      sayA s!"F38|assertion-failed|write=expected=error(net.closed)|observed={writeText}|close={closeText}|peer=ABORTED"
+                                      pure 1
+
 private def spawnPeer (args : Array String) : IO (IO.Process.Child
     { stdin := .piped, stdout := .piped, stderr := .inherit }) :=
   IO.Process.spawn {
@@ -1008,7 +1253,8 @@ private def runReleased (e : Exe) (id : String) : IO UInt32 := do
           return 2
       | some channel =>
           let rc ←
-            Runtime.run e (releasedCloseProgram channel)
+            if id == "F34" then Runtime.run e (releasedCloseProgram channel)
+            else Runtime.run e (releasedWriteProgram channel)
           Runtime.Io.stop
           child.kill
           let _ ← child.wait
@@ -1147,6 +1393,31 @@ private def runLiveClose (e : Exe) : IO UInt32 := do
       let _ ← child.wait
       return rc
 
+private def runReset (e : Exe) (id : String)
+    (program : Runtime.Hooks → IO.FS.Handle → IO.FS.Handle → UInt16 →
+      Task.Async UInt32) : IO UInt32 := do
+  let child ← spawnPeer #["peer.py", "tls-reset",
+    "fixtures/trusted-leaf.pem", "fixtures/trusted-leaf-key.pem"]
+  let ready ← child.stdout.getLine
+  match parseReady ready with
+  | none =>
+      IO.println s!"{id}|setup-failed|peer-not-ready|line={ready}"
+      child.kill
+      let _ ← child.wait
+      return 2
+  | some port =>
+      let hooks ← Runtime.Hooks.new
+      -- A listener bound before `Runtime.run` keeps that entry on the
+      -- default-context `blockOnIo` driver, so the loop stays live through the
+      -- pending write, the peer's reset, and the terminal operation that
+      -- follows it.
+      let _listener ← Runtime.Listener.bind (Runtime.loopback 0)
+      let rc ← Runtime.run e (program hooks child.stdin child.stdout port)
+      Runtime.Io.stop
+      child.kill
+      let _ ← child.wait
+      return rc
+
 private def runConnectStop (e : Exe) : IO UInt32 := do
   let child ← spawnPeer #["peer.py", "tls-hello-gate",
     "fixtures/trusted-leaf.pem", "fixtures/trusted-leaf-key.pem"]
@@ -1186,7 +1457,10 @@ private def runCase (case : String) : IO UInt32 := do
     | "F32" => runPlainOption e "F32"
     | "F33" => runConnectStop e
     | "F34" => runReleased e "F34"
+    | "F35" => runReleased e "F35"
     | "F36" => runLiveClose e
+    | "F37" => runReset e "F37" f37Program
+    | "F38" => runReset e "F38" f38Program
     | other => do
         IO.eprintln s!"driver|setup-failed|unknown-case|{other}"
         pure 2
