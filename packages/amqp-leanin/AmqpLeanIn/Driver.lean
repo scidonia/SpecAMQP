@@ -1133,8 +1133,8 @@ later receive to report rather than a plain close.
 `readerFailure` says where the failure came from. Only the reader's own failure is the
 read-side loss the stored cause describes: it is retained when it is the first failure
 and the client is not already cleanly closed. A command failure, and an inbound frame
-the owner could not process — including a teardown failure while answering a clean
-peer close — still closes the client but never records the cause. -/
+the owner could not process, still close the client but never record the cause. A clean
+peer close is finalized by `handlePeerClose` and is not a failure at all. -/
 private def markFailure (owner : Owner) (failure : Error) (readerFailure : Bool) :
     LeanIn.Task.Async Unit := do
   let state ← LeanIn.Task.Async.ofIO owner.state.get

@@ -40,7 +40,10 @@ delivery-number, delivery-tag, message-format, the octets of every Data section,
 and the count of non-Data sections it parsed from the caller's Transfer;
 `INBOUND` carries the payload it sent; `DISPOSITION_SENT` carries the role,
 inclusive range, and settled flag; `SASL_INIT` carries the mechanism and the
-initial-response octet count, never the credential bytes; `CONNECT <n>` is the nth session whose
+initial-response octet count, never the credential bytes; `ATTACH <name>
+<handle> <role>` carries one client Attach the peer parsed; `TRANSFER_COUNT
+<data-hex> <n>` carries the number of parsed Transfers the run has seen for one
+Data payload; `CONNECT <n>` is the nth session whose
 Open/Begin/Attach it parsed; `ATTEMPT <n>` is the nth accepted TLS connection.
 An unreadable message is reported as `OUTBOUND parse-fail` rather than guessed
 at, and the caller compares parsed numbers and decoded byte sequences, so a
@@ -52,9 +55,10 @@ replies once an attempt or a parsed session appears beyond the supplied
 baseline, or once the caller's liveness window elapses; its reply names which
 of the two happened. `RESET` sends a real TCP reset on the first session,
 `FILL <n>` sends `n` distinct inbound deliveries on the first session and waits
-until it has parsed their settled Dispositions, and `REOPEN` reopens the peer's
-exhausted session window and sends one inbound barrier. The peer contains no
-assertion.
+until it has parsed their settled Dispositions, `REOPEN` reopens the peer's
+exhausted session window and sends one inbound barrier, and `COUNT <data-hex>`
+reports how many parsed Transfers carried exactly that Data payload across the
+run. The peer contains no assertion.
 
 ## The clock boundary
 
@@ -407,3 +411,85 @@ retry timer is a setup failure.
 attempt.
 
 Run it with `S2_CASE=S2C2e`.
+
+## S2C3
+
+**Both links reattach on the replacement connection.**
+
+**Actor:** a Lean caller holding one opaque supervisor handle.
+
+**Given:** `peer.py s2-c3` is ready with the fixed TLS fixtures and positive
+sender credit. It parses and reports the name, handle, and role of every client
+Attach on every session, and any Transfer the caller writes after recovery.
+
+**When:** the caller connects, starts one `receive` on that handle, and the peer
+performs a real loopback transport reset of the initial session. The caller
+advances the harness clock to a 99 ms marker and then to the 100 ms retry
+deadline.
+
+**Then:** the initial session's parsed Attach records are exactly the sender
+named `send` and the receiver named `receive`; that session is the affirmative
+control for the same Attach detector. After the reset, at 99 ms the peer still
+reports one parsed connection and one attempt; at exactly 100 ms the replacement
+session is parsed with both of those Attach records, the pending `receive` on
+the same handle returns the peer's distinct `S2:C3:replacement` message, and a
+subsequent `send` returns the delivery-number of the peer's parsed Transfer for
+`S2:C3:request`. A missing or misbound replacement Attach, a wrong receive
+payload, or a returned id that is not the parsed Transfer's delivery-number is
+the assertion failing. A connect failure, a missing reset report, or a peer
+that does not parse the replacement handshake is a setup failure.
+
+**Why:** the replacement connection must carry both links, and the same public
+handle must be able to receive and send on them after recovery.
+
+Run it with `S2_CASE=S2C3`.
+
+**Reconstruction red.** The uncut implementation attaches both links inside
+`Client.connect`, so this scenario passes before any change: that pass is
+vacuous. The red is observed on an external reconstruction of
+`e3ed0924972e6641bb3fd7efeaf298257b52abc3` whose second `Client.connect`
+handshake, for `S2_CASE=S2C3` only, performs the local sender-link engine
+transition without writing the outgoing sender Attach. That reconstruction
+selects the peer's staged handshake mode with `S2_C3_STAGED=1`; the mode parses
+and reports the one surviving outgoing Attach, then sends both peer Attach
+replies, sender credit, and the replacement message without waiting for the
+suppressed sender Attach. The staged peer contains no assertion: the caller's
+replacement Attach check is what fails. The ordinary mode is used for every
+uncut run, and the staged mode is never used to judge an implementation.
+
+## S2C4
+
+**A peer-settled delivery stays accounted for and is not replayed.**
+
+**Actor:** a Lean caller holding one opaque supervisor handle.
+
+**Given:** `peer.py s2-c4` is ready with the fixed TLS fixtures and positive
+sender credit. It parses and reports the first outgoing Transfer, counts every
+parsed Transfer carrying a given Data payload across the whole run, and answers
+`COUNT <data-hex>` with `TRANSFER_COUNT <data-hex> <n>`.
+
+**When:** the caller sends one unique `S2:C4:request` and the peer parses its
+Transfer, binds the parsed delivery-number and tag, and sends a receiver
+Disposition with `settled=true` for that delivery followed by a distinct
+`S2:C4:barrier` message. The caller receives the barrier and reads
+`accounting`; the peer resets only after that pre-drop read, and the caller
+advances the clock through the one-hundred-millisecond retry deadline.
+
+**Then:** the pre-drop ledger holds the peer-settled entry in `settled`, with
+the delivery-number `send` returned and the tag the peer parsed, and not in
+`outstanding`. After the replacement is parsed, the pending `receive` returns
+the distinct `S2:C4:replacement` message on the same handle, and the public
+`accounting` still holds that original entry, matching its delivery-number and
+peer-parsed tag, in `settled` and not in `outstanding`. The peer's parsed
+Transfer count for `S2:C4:request` is exactly one; the original parsed Transfer
+is the affirmative control for that same-detector absence check, and no
+unsettled-delivery replay guarantee is claimed. An empty or overwritten settled
+ledger, the entry left outstanding, or a second parsed Transfer is the
+assertion failing. A connect failure, a missing settlement report, a barrier
+that is not delivered, or a missing replacement is a setup failure.
+
+**Why:** a peer-confirmed settlement must remain visible in the supervisor's
+settled accounting across a read-side reconnect, without the supervisor
+emitting that delivery a second time.
+
+Run it with `S2_CASE=S2C4`.

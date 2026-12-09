@@ -97,19 +97,48 @@ root after another operation already replaced that connection is answered with t
 replacement rather than starting a second chain. -/
 private abbrev Connected := Nat × AmqpLeanIn.Client.Client
 
-/-- The accounting the supervisor reports when it has no live client to ask. -/
-private def emptyAccounting : AmqpLeanIn.Client.Accounting :=
-  { settled := [], outstanding := [] }
+/-- Insert one settled entry into a delivery-number-ordered list. An entry that shares a
+number with one already placed is inserted before it, so entries keep the order they
+were accumulated in where their numbers coincide. -/
+private def insertSettled (entry : AmqpLeanIn.Client.AccountingEntry) :
+    List AmqpLeanIn.Client.AccountingEntry → List AmqpLeanIn.Client.AccountingEntry
+  | [] => [entry]
+  | head :: tail =>
+      if entry.deliveryId ≤ head.deliveryId then entry :: head :: tail
+      else head :: insertSettled entry tail
+
+/-- Order a settled ledger by delivery-number so a report does not depend on the order
+the entries were accumulated in. Two connections' numbers may coincide because a
+replacement connection's numbers restart, and the insertion sort is stable, so those
+entries keep their relative accumulation order. Immutable lists are short here, and an
+insertion sort keeps the definition structural. -/
+private def sortedSettled : List AmqpLeanIn.Client.AccountingEntry →
+    List AmqpLeanIn.Client.AccountingEntry
+  | [] => []
+  | head :: tail => insertSettled head (sortedSettled tail)
+
+/-- The accounting the supervisor reports when it has no live connection to ask: every
+peer-confirmed delivery it has observed, and nothing outstanding, because no connection
+is current to hold any. -/
+private def settledAccounting (settled : List AmqpLeanIn.Client.AccountingEntry) :
+    AmqpLeanIn.Client.Accounting :=
+  { settled := sortedSettled settled, outstanding := [] }
 
 /-- State the root owns, read under one lock so an operation and the root can observe it
-without holding the lock across a wait. `current` is the live connection, `retained` is
-the last ledger snapshot taken before a failed client was closed, `failures` counts the
-consecutive transient failures of the active recovery chain, `stopped` is set once the
-supervisor may not start another attempt, and the backoff fields name the pending retry
-delay so `close` can retire it. -/
+without holding the lock across a wait. `current` is the live connection, `settled` is
+the peer-confirmed deliveries accumulated across every connection, `settledSeen` records
+which delivery-numbers each connection has already contributed so repeated reports merge
+idempotently, `failures` counts the consecutive transient failures of the active recovery
+chain, `stopped` is set once the supervisor may not start another attempt, and the
+backoff fields name the pending retry delay so `close` can retire it. -/
 private structure Shared where
   current : Option Connected := none
-  retained : Option AmqpLeanIn.Client.Accounting := none
+  /-- Peer-confirmed deliveries accumulated across every connection, in report order. -/
+  settled : List AmqpLeanIn.Client.AccountingEntry := []
+  /-- Per connection generation, the delivery-numbers already merged from its reports.
+  A connection's delivery-numbers restart, so a number identifies an entry only within
+  the generation that reported it. -/
+  settledSeen : List (Nat × List Nat) := []
   failures : Nat := 0
   generation : Nat := 0
   stopped : Bool := false
@@ -191,10 +220,35 @@ private def newStop : IO (LeanIn.Task.Task Unit) := do
 private def currentOf (shared : Std.Mutex Shared) : IO (Option Connected) :=
   shared.atomically do pure (← get).current
 
-/-- Read the last ledger snapshot taken before a failed client was closed. -/
-private def retainedOf (shared : Std.Mutex Shared) :
-    IO (Option AmqpLeanIn.Client.Accounting) :=
-  shared.atomically do pure (← get).retained
+/-- Read the settled history the root has accumulated. -/
+private def settledOf (shared : Std.Mutex Shared) :
+    IO (List AmqpLeanIn.Client.AccountingEntry) :=
+  shared.atomically do pure (← get).settled
+
+/-- The delivery-numbers one generation has already contributed to the settled history. -/
+private def seenOf (seen : List (Nat × List Nat)) (generation : Nat) : List Nat :=
+  match seen.find? (fun row => row.1 == generation) with
+  | some row => row.2
+  | none => []
+
+/-- Merge one generation's reported settled entries into the accumulated history and
+return the history as it now stands. An entry whose delivery-number that generation has
+already contributed is skipped, so reporting one connection's ledger twice records it
+once; comparison stays within the generation that reported a number, so a replacement
+connection whose delivery-numbers restart is still recorded. -/
+private def mergeSettled (shared : Std.Mutex Shared) (generation : Nat)
+    (reported : List AmqpLeanIn.Client.AccountingEntry) :
+    IO (List AmqpLeanIn.Client.AccountingEntry) :=
+  shared.atomically do
+    let state ← get
+    let seen := seenOf state.settledSeen generation
+    let fresh := reported.filter (fun entry => !seen.contains entry.deliveryId)
+    let row := (generation, seen ++ fresh.map (fun entry => entry.deliveryId))
+    let settled := state.settled ++ fresh
+    set { state with
+      settled := settled
+      settledSeen := row :: state.settledSeen.filter (fun other => other.1 != generation) }
+    pure settled
 
 /-- Whether the supervisor may not start another attempt. Both signals are checked: the
 state flag is set by `close` before it touches the stop handle, and the stop cell is what
@@ -290,16 +344,16 @@ private def failPending (ctx : Root) : LeanIn.Task.Async Unit := do
 
 /-- Finish the supervisor: answer any queued commands, close the current client through
 the client's own close path, and report the ledger. When no client is current — a
-terminal refusal during recovery, or a stop between attempts — the retained snapshot is
-the ledger. -/
+terminal refusal during recovery, or a stop between attempts — the accumulated settled
+ledger is reported, with nothing outstanding because no connection is current. -/
 private def finalize (ctx : Root) : LeanIn.Task.EAsync Failure AmqpLeanIn.Client.Accounting := do
   LeanIn.Task.EAsync.ofAsync (ε := Failure) (failPending ctx)
   let snapshot ← ioE (ctx.shared.atomically do
     let state ← get
     set { state with current := none, stopped := true }
-    pure (state.current, state.retained))
+    pure (state.current, state.settled))
   match snapshot with
-  | (none, retained) => pure (retained.getD emptyAccounting)
+  | (none, settled) => pure (settledAccounting settled)
   | (some (_, client), _) => AmqpLeanIn.Client.close client
 
 /-- One connection attempt in the active recovery chain. `failures` is the number of
@@ -352,11 +406,12 @@ private partial def retryChain (ctx : Root) (failures : Nat) :
           throw failure
 
 /-- Recover the connection a caller observed failing, or return the connection that has
-already replaced it. The failed client's accounting is read before it is closed, so the
-ledger the peer settled is retained even though the failed client's own close reports
-the stored failure instead of a ledger. Closing that client is teardown, not recovery
-evidence: its failure is deliberately not propagated, and the replacement attempt's own
-outcome decides what the caller sees. -/
+already replaced it. The failed client's accounting is read before it is closed and its
+settled entries are merged into the accumulated history, so a delivery the peer settled
+on that connection is still reported after another connection replaces it, even though
+the failed client's own close reports the stored failure instead of a ledger. Closing
+that client is teardown, not recovery evidence: its failure is deliberately not
+propagated, and the replacement attempt's own outcome decides what the caller sees. -/
 private def recover (ctx : Root) (generation : Nat) :
     LeanIn.Task.EAsync Failure Connected := do
   let stopped ← ioE (isStopped ctx)
@@ -375,9 +430,8 @@ private def recover (ctx : Root) (generation : Nat) :
           catch _ => pure none
         match accounting? with
         | some accounting =>
-            ioE (ctx.shared.atomically do
-              let state ← get
-              set { state with retained := some accounting })
+            let _ ← ioE (mergeSettled ctx.shared live accounting.settled)
+            pure ()
         | none => pure ()
         let _ ← (try
             let _ ← AmqpLeanIn.Client.close client
@@ -520,13 +574,23 @@ def receive (supervisor : Supervisor) :
     LeanIn.Task.EAsync Failure AmqpLeanIn.Client.Received :=
   receiveLoop supervisor
 
-/-- Report the current connection's ledger. When the live client cannot answer because
-its connection failed, the last ledger snapshot taken before a failed client was closed
-is reported instead; with neither, the client's failure is propagated. -/
+/-- Report the ledger of the current connection together with every connection before it.
+
+`settled` accumulates what peer dispositions confirmed on every connection the supervisor
+has observed, so a delivery settled before a reconnect is still reported after it, and it
+is reported ascending by delivery-number. Numbers restart per connection, so two entries
+may share one; those keep the order they were accumulated in.
+`outstanding` is the current connection's alone. Reporting one connection's ledger twice
+records its entries once, because a connection's delivery-numbers identify its reports; a
+replacement connection's numbers restart, so they are merged as new entries rather than
+mistaken for the earlier connection's.
+
+When the live client cannot answer because its connection failed, the accumulated settled
+ledger is reported with nothing outstanding; any other failure is propagated. -/
 def accounting (supervisor : Supervisor) :
     LeanIn.Task.EAsync Failure AmqpLeanIn.Client.Accounting := do
   let impl := implOf supervisor
-  let (_, client) ← currentConnection supervisor
+  let (generation, client) ← currentConnection supervisor
   let outcome : Except Failure AmqpLeanIn.Client.Accounting ←
     try
       let accounting ← AmqpLeanIn.Client.accounting client
@@ -534,17 +598,13 @@ def accounting (supervisor : Supervisor) :
     catch failure => pure (.error failure)
   match outcome with
   | .ok accounting =>
-      ioE (impl.shared.atomically do
-        let state ← get
-        set { state with retained := some accounting })
-      pure accounting
+      let settled ← ioE (mergeSettled impl.shared generation accounting.settled)
+      pure { settled := sortedSettled settled, outstanding := accounting.outstanding }
   | .error failure =>
       match failure with
       | .transport _ | .closed =>
-          let retained ← ioE (retainedOf impl.shared)
-          match retained with
-          | some accounting => pure accounting
-          | none => throw failure
+          let settled ← ioE (settledOf impl.shared)
+          pure (settledAccounting settled)
       | _ => throw failure
 
 /-- Stop the supervisor under the same handle: mark supervision terminal, make an attempt
@@ -552,7 +612,7 @@ in flight observe its stop at the next phase boundary, retire a pending retry de
 a root parked on its command mailbox, and await the root's own teardown. The root answers
 any queued operation with the terminal close, closes the current client through the
 client's own close path, and reports the ledger; a root that had no current client
-reports the retained snapshot. -/
+reports the accumulated settled ledger with nothing outstanding. -/
 def close (supervisor : Supervisor) :
     LeanIn.Task.EAsync Failure AmqpLeanIn.Client.Accounting := do
   let impl := implOf supervisor

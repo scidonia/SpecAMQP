@@ -37,6 +37,8 @@ is one *parsed connection*. Reports:
               <outgoing-window> <delivery-count> <link-credit>
   STATS conns=<n> attempts=<n>
   WAIT observed=<conn|event|timeout> conns=<n> attempts=<n>
+  TRANSFER_COUNT <data-hex> <n>       parsed Transfers carrying that payload,
+                                      across every connection of the run
   RESET_DONE
   TEARDOWN eof
   CONNECTION <n> PEER error:<Type>
@@ -56,6 +58,8 @@ Commands read from standard input, one per line:
                            wait until an attempt or a parsed connection beyond
                            the supplied baseline appears, or ms elapses, and
                            report the counters
+  COUNT <data-hex>         report how many parsed Transfers carried exactly
+                           that Data payload, across every connection
 
 Modes, selected by the first argument:
 
@@ -77,6 +81,17 @@ Modes, selected by the first argument:
   s2-c2d   one session whose peer session window is exhausted; REOPEN reopens
            it and sends a barrier; later Transfers are reported
   s2-c2e   one session and a reset; any later connection is parsed
+  s2-c3    one session, then a reset on RESET; the replacement completes and
+           sends S2:C3:replacement, and its parsed Transfers are reported
+  s2-c3-staged
+           s2-c3, except that the replacement handshake reads and reports only
+           the one outgoing Attach a suppressed sender-link write leaves, then
+           sends both peer Attach replies and credit without waiting for the
+           sender Attach. It is selected only for the reconstruction red.
+  s2-c4    the first outgoing Transfer is parsed and reported, answered with a
+           settled receiver Disposition and one inbound barrier; RESET then
+           sends a real reset; the replacement sends S2:C4:replacement, and
+           every parsed Transfer is counted per payload across connections
 
 No timeout here is an assertion. Socket and accept timeouts bound liveness, so
 a peer that cannot complete its part reports a setup event instead of hanging
@@ -129,6 +144,9 @@ C2A_RECOVERED = b"S2:C2a:recovered"
 C2B_THIRD = b"S2:C2b:third"
 C2C_THIRD = b"S2:C2c:third"
 C2D_BARRIER = b"S2:C2d:barrier"
+C3_REPLACEMENT = b"S2:C3:replacement"
+C4_BARRIER = b"S2:C4:barrier"
+C4_REPLACEMENT = b"S2:C4:replacement"
 
 # s2-c2a drops this many replacement attempts after their protocol header, so
 # the next accepted attempt is the one that completes the handshake.
@@ -180,6 +198,8 @@ class Peer:
         self.counters = Counters()
         self.first_queue = queue.Queue()
         self.dispatch_queue = queue.Queue()
+        self.transfer_lock = threading.Lock()
+        self.transfer_counts = {}
         self.context = A1.server_context(cert_file, key_file)
         self.listener, self.port = A1.listen_v4()
 
@@ -205,6 +225,8 @@ class Peer:
             elif name == "WAIT" and len(parts) == 4:
                 self.dispatch_queue.put(
                     ("WAIT", (int(parts[1]), int(parts[2]), int(parts[3]))))
+            elif name == "COUNT" and len(parts) == 2:
+                self.dispatch_queue.put(("COUNT", parts[1]))
             elif name == "FILL" and len(parts) == 2:
                 self.first_queue.put(("FILL", parts[1]))
             elif name in ("RESET", "REOPEN"):
@@ -231,6 +253,10 @@ class Peer:
                             else "timeout")
                 note(f"WAIT observed={observed} conns={conns} "
                      f"attempts={attempts}")
+            elif name == "COUNT":
+                with self.transfer_lock:
+                    count = self.transfer_counts.get(payload, 0)
+                note(f"TRANSFER_COUNT {payload} {count}")
 
     def _accept_loop(self):
         self.listener.settimeout(0.2)
@@ -270,7 +296,9 @@ class Peer:
                 return
             incoming_window = (0 if self.mode == "s2-c2d" and attempt == 1
                                else SESSION_INCOMING_WINDOW)
-            if not self._handshake(stream, attempt, incoming_window):
+            attaches = (1 if self.mode == "s2-c3-staged" and attempt != 1
+                        else 2)
+            if not self._handshake(stream, attempt, incoming_window, attaches):
                 return
             SERVERS[self.mode](self, stream, attempt)
         except (ssl.SSLError, OSError, ValueError) as exc:
@@ -278,7 +306,7 @@ class Peer:
         finally:
             self._close_quietly(stream)
 
-    def _handshake(self, stream, attempt, incoming_window):
+    def _handshake(self, stream, attempt, incoming_window, expects_attaches=2):
         head = A1.recv_exact(stream, 8)
         if head != PROTOCOL_HEADER:
             note(f"ATTEMPT {attempt} PROTOCOL-FAIL "
@@ -299,7 +327,7 @@ class Peer:
         note("BEGIN ok")
         stream.sendall(A1.frame(0, A1.begin_body(
             0, SESSION_INCOMING_WINDOW, SESSION_OUTGOING_WINDOW)))
-        for _ in range(2):
+        for _ in range(expects_attaches):
             attached = A1.read_frame(stream)
             if attached is None or attached[2] != "attach":
                 note("ATTACH fail")
@@ -562,6 +590,66 @@ class Peer:
                 note("RESET_DONE")
                 return
 
+    def _c3_serve(self, stream, attempt):
+        if attempt == 1:
+            while True:
+                kind, value = self._poll(stream, True)
+                if kind == "eof":
+                    return
+                if kind == "command" and value[0] == "RESET":
+                    self._reset(stream)
+                    note("RESET_DONE")
+                    return
+            return
+        self._send_inbound(stream, C3_REPLACEMENT, 0)
+        while True:
+            kind, value = self._poll(stream, False)
+            if kind == "eof":
+                return
+            if kind == "frame" and value[2] == "transfer":
+                A1.report_transfer(value)
+
+    def _count_transfer(self, received):
+        parsed = A1.report_transfer(received)
+        if parsed is None:
+            return None
+        data = parsed[2]
+        key = data.hex()
+        with self.transfer_lock:
+            self.transfer_counts[key] = self.transfer_counts.get(key, 0) + 1
+        return parsed
+
+    def _c4_serve(self, stream, attempt):
+        if attempt == 1:
+            settled = False
+            while True:
+                kind, value = self._poll(stream, True)
+                if kind == "eof":
+                    return
+                if kind == "command" and value[0] == "RESET":
+                    self._reset(stream)
+                    note("RESET_DONE")
+                    return
+                if (not settled and kind == "frame"
+                        and value[2] == "transfer"):
+                    parsed = self._count_transfer(value)
+                    if parsed is None:
+                        continue
+                    delivery_id = parsed[0]
+                    A1.send_outcome_disposition(
+                        stream, delivery_id, delivery_id, True,
+                        A1.accepted_state(), "accepted")
+                    self._send_inbound(stream, C4_BARRIER, 0)
+                    settled = True
+            return
+        self._send_inbound(stream, C4_REPLACEMENT, 0)
+        while True:
+            kind, value = self._poll(stream, False)
+            if kind == "eof":
+                return
+            if kind == "frame" and value[2] == "transfer":
+                self._count_transfer(value)
+
     def _c2b_serve(self, stream, attempt):
         if attempt == 1:
             self._c2e_serve(stream, attempt)
@@ -592,6 +680,9 @@ SERVERS = {
     "s2-c2c": Peer._c2c_serve,
     "s2-c2d": Peer._c2d_serve,
     "s2-c2e": Peer._c2e_serve,
+    "s2-c3": Peer._c3_serve,
+    "s2-c3-staged": Peer._c3_serve,
+    "s2-c4": Peer._c4_serve,
 }
 
 

@@ -160,6 +160,13 @@ private def c2aRecovered : SpecAMQP.Harness.Octets :=
 private def c2dBlocked : SpecAMQP.Harness.Octets := "S2:C2d:blocked".toUTF8.data
 private def c2dSecond : SpecAMQP.Harness.Octets := "S2:C2d:second".toUTF8.data
 private def c2dBarrier : SpecAMQP.Harness.Octets := "S2:C2d:barrier".toUTF8.data
+private def c3Request : SpecAMQP.Harness.Octets := "S2:C3:request".toUTF8.data
+private def c3Replacement : SpecAMQP.Harness.Octets :=
+  "S2:C3:replacement".toUTF8.data
+private def c4Request : SpecAMQP.Harness.Octets := "S2:C4:request".toUTF8.data
+private def c4Barrier : SpecAMQP.Harness.Octets := "S2:C4:barrier".toUTF8.data
+private def c4Replacement : SpecAMQP.Harness.Octets :=
+  "S2:C4:replacement".toUTF8.data
 
 private def fillPayload (index : Nat) : SpecAMQP.Harness.Octets :=
   s!"S2:C1a:fill-{index}".toUTF8.data
@@ -262,6 +269,53 @@ private def peerStats? (line : Option String) : Option PeerStats :=
       some { conns := (fieldNat "conns" reply).getD 0
              attempts := (fieldNat "attempts" reply).getD 0 }
   | none => none
+
+/-- The lines after the first occurrence of `marker`, so a session's Attach
+records can be read separately from the sessions before it. -/
+private partial def afterFirstMarker (marker : String) (lines : List String) :
+    List String :=
+  match lines with
+  | [] => []
+  | line :: rest => if line == marker then rest else afterFirstMarker marker rest
+
+private def linesAfterFirst (marker : String) (lines : Array String) : Array String :=
+  (afterFirstMarker marker lines.toList).toArray
+
+/-- The client Attach records the peer parsed, as name/role pairs. The peer
+reports the name and role bool of each client Attach it read. -/
+private def attachRecords (lines : Array String) : List (String × String) :=
+  lines.toList.filterMap fun line =>
+    match lineFields line with
+    | ["ATTACH", name, _handle, role] => some (name, role)
+    | _ => none
+
+/-- The two client links the contract requires: the sender named `send` and the
+receiver named `receive`. -/
+private def expectedAttach (record : String × String) : Bool :=
+  record == ("send", "False") || record == ("receive", "True")
+
+private def attachSessionOk (lines : Array String) : Bool :=
+  let records := attachRecords lines
+  records.length == 2 && records.all expectedAttach
+
+private def attachText (lines : Array String) : String :=
+  let records := attachRecords lines
+  if records.isEmpty then "none"
+  else String.intercalate "," (records.map fun record => s!"{record.1}:{record.2}")
+
+/-- Whether a ledger entry is the delivery the caller sent, matching both the
+delivery-number the client returned and the tag the peer parsed from the wire. -/
+private def entryMatches (deliveryId : Nat) (tag : SpecAMQP.Harness.Octets)
+    (entry : AmqpLeanIn.Client.AccountingEntry) : Bool :=
+  entry.deliveryId == deliveryId && entry.deliveryTag == tag
+
+private def entriesText (entries : List AmqpLeanIn.Client.AccountingEntry) : String :=
+  if entries.isEmpty then "none"
+  else String.intercalate "," (entries.map fun entry =>
+    s!"{entry.deliveryId}:{hexOf entry.deliveryTag}")
+
+private def accountingText (accounting : AmqpLeanIn.Client.Accounting) : String :=
+  s!"settled={entriesText accounting.settled}/outstanding={entriesText accounting.outstanding}"
 
 /-- One scheduling turn: a no-op enqueued behind the work already queued and
 awaited. It is a carrier flush, not a clock, so the absence checks that use it
@@ -1411,6 +1465,389 @@ private def c2eProgram (e : Exe) (hooks : Runtime.Hooks) (peer peerIn : IO.FS.Ha
                 sayA s!"S2C2e|setup-failed|close-state-not-observable-at-the-virtual-marker|clock={now1}|pending={pending}"
                 pure 2
 
+/-! ## S2C3 — both links reattach on the replacement connection -/
+
+private def c3Program (e : Exe) (hooks : Runtime.Hooks) (peer peerIn : IO.FS.Handle)
+    (port : UInt16) (hc : Runtime.HarnessClock) : Task.Async UInt32 := do
+  let options : AmqpLeanIn.Supervisor.Options :=
+    { caFile := some caFile, clock := hc }
+  match ← capture (AmqpLeanIn.Supervisor.connect "127.0.0.1" port options) with
+  | .error err =>
+      sayA s!"S2C3|setup-failed|connect=error({clientErrorWord err})"
+      pure 2
+  | .ok supervisor =>
+      let (initial?, seen0) ← awaitPeerLine hooks peer "CONNECT 1" 80 #[]
+      match initial? with
+      | none =>
+          closeSupervisor supervisor
+          sayA s!"S2C3|setup-failed|peer-did-not-parse-the-initial-session|seen={showSeen seen0}"
+          pure 2
+      | some _ =>
+          if !attachSessionOk seen0 then do
+            closeSupervisor supervisor
+            sayA s!"S2C3|assertion-failed|initial-attaches=send:False,receive:True|observed={attachText seen0}"
+            pure 1
+          else do
+            let gate ← newGate
+            let recvTask ← Task.Async.spawn do
+              let push ← Task.Async.push
+              Task.Join.resolve gate.cell push ()
+              capture (AmqpLeanIn.Supervisor.receive supervisor)
+            let _ ← Task.Async.await gate
+            let (reset?, seen1) ← peerCommand hooks peer peerIn
+              "RESET" "RESET_DONE" 60 seen0
+            match reset? with
+            | none =>
+                closeSupervisor supervisor
+                sayA s!"S2C3|setup-failed|peer-did-not-reset|seen={showSeen seen1}"
+                pure 2
+            | some _ =>
+                let armDeadline ← Task.Async.ofIO IO.monoNanosNow
+                let (armed, _) ← awaitPending hooks hc (armDeadline + 5000000000)
+                if !armed then do
+                  closeSupervisor supervisor
+                  sayA "S2C3|setup-failed|no-retry-timer-was-armed"
+                  pure 2
+                else do
+                  let base ← harnessNow hc
+                  scheduleMarker hc 99
+                  let _ ← advanceExternal hooks hc
+                  let now99 ← harnessNow hc
+                  let (stats99?, seen2) ← probePeer hooks peer peerIn seen1
+                  let beforeStats := peerStats? stats99?
+                  let _ ← advanceExternal hooks hc
+                  let now100 ← harnessNow hc
+                  let lineDeadline ← Task.Async.ofIO IO.monoNanosNow
+                  let lineTask ← Task.Async.spawn
+                    (awaitPeerLine hooks peer "CONNECT 2" 80 seen2)
+                  let (conn2?, _) ← awaitTaskWithin hooks lineTask
+                    (lineDeadline + 5000000000)
+                  match conn2? with
+                  | none =>
+                      closeSupervisor supervisor
+                      sayA "S2C3|setup-failed|no-parsed-replacement-session"
+                      pure 2
+                  | some (none, seen3) =>
+                      closeSupervisor supervisor
+                      sayA s!"S2C3|setup-failed|peer-stopped-before-the-replacement|seen={showSeen seen3}"
+                      pure 2
+                  | some (some _, seen3) =>
+                      let replacementLines := linesAfterFirst "CONNECT 1" seen3
+                      let recvDeadline ← Task.Async.ofIO IO.monoNanosNow
+                      let (recvResult?, recvTimedOut) ← awaitTaskWithin hooks recvTask
+                        (recvDeadline + 5000000000)
+                      let absentBefore : Bool :=
+                        now99 == base + ms 99 &&
+                          (match beforeStats with
+                           | some s => s.conns == 1 && s.attempts == 1
+                           | none => false)
+                      let deadlineReached : Bool := now100 == base + ms 100
+                      if beforeStats.isNone then do
+                        closeSupervisor supervisor
+                        sayA s!"S2C3|setup-failed|probe-after-the-99ms-marker|seen={showSeen seen2}"
+                        pure 2
+                      else if !absentBefore then do
+                        closeSupervisor supervisor
+                        sayA s!"S2C3|assertion-failed|replacement-before-deadline|clock={now99}|expected={base + ms 99}|peer={beforeStats.map (fun s => s!"{s.conns}/{s.attempts}") |>.getD "none"}"
+                        pure 1
+                      else if !deadlineReached then do
+                        closeSupervisor supervisor
+                        sayA s!"S2C3|assertion-failed|deadline|clock={now100}|expected={base + ms 100}"
+                        pure 1
+                      else match recvResult? with
+                      | none =>
+                          closeSupervisor supervisor
+                          sayA s!"S2C3|setup-failed|replacement-receive-not-observable|timeout={recvTimedOut}"
+                          pure 2
+                      | some (.error err) =>
+                          closeSupervisor supervisor
+                          sayA s!"S2C3|assertion-failed|receive=expected=ok(S2:C3:replacement)|observed=error({clientErrorWord err})"
+                          pure 1
+                      | some (.ok received) =>
+                          if received.message.sections != [dataSection c3Replacement] then do
+                            closeSupervisor supervisor
+                            sayA s!"S2C3|assertion-failed|replacement-message|caller={sectionsText received.message.sections}|peer=data({hexOf c3Replacement})"
+                            pure 1
+                          else do
+                            let sendResult ← capture
+                              (AmqpLeanIn.Supervisor.send supervisor
+                                (dataMessage c3Request))
+                            match sendResult with
+                            | .error err =>
+                                closeSupervisor supervisor
+                                sayA s!"S2C3|assertion-failed|send=ok|observed=error({clientErrorWord err})"
+                                pure 1
+                            | .ok sentId =>
+                                let (outbound?, seen4) ←
+                                  awaitPeerLine hooks peer "OUTBOUND " 60 seen3
+                                closeSupervisor supervisor
+                                match outbound? with
+                                | none =>
+                                    sayA s!"S2C3|assertion-failed|peer-did-not-report-the-send|seen={showSeen seen4}"
+                                    pure 1
+                                | some line =>
+                                    match lineFields line with
+                                    | _ :: id :: _tag :: format :: data :: others :: _ =>
+                                        match id.toNat? with
+                                        | none =>
+                                            sayA s!"S2C3|assertion-failed|peer-delivery-id-unparsable|line={line}"
+                                            pure 1
+                                        | some peerId =>
+                                            if peerId != sentId then do
+                                              sayA s!"S2C3|assertion-failed|delivery-id|peer={peerId}|caller={sentId}"
+                                              pure 1
+                                            else if format != "0" then do
+                                              sayA s!"S2C3|assertion-failed|message-format|peer={format}|expected=0"
+                                              pure 1
+                                            else if data != hexOf c3Request then do
+                                              sayA s!"S2C3|assertion-failed|message|peer={data}|caller={hexOf c3Request}"
+                                              pure 1
+                                            else if others != "0" then do
+                                              sayA s!"S2C3|assertion-failed|message-shape|peer-other-sections={others}|expected=0"
+                                              pure 1
+                                            else if !attachSessionOk replacementLines then do
+                                              sayA s!"S2C3|assertion-failed|replacement-attaches=send:False,receive:True|observed={attachText replacementLines}"
+                                              pure 1
+                                            else do
+                                              sayA s!"S2C3|ok|replacement-at={now100 - base}|response=data({hexOf c3Replacement})|sent={peerId}|attaches={attachText replacementLines}"
+                                              pure 0
+                                    | _ =>
+                                        sayA s!"S2C3|assertion-failed|peer-line-shape|line={line}"
+                                        pure 1
+
+/-! ## S2C4 — a peer-settled delivery stays accounted for and is not replayed -/
+
+private def c4Program (e : Exe) (hooks : Runtime.Hooks) (peer peerIn : IO.FS.Handle)
+    (port : UInt16) (hc : Runtime.HarnessClock) : Task.Async UInt32 := do
+  let options : AmqpLeanIn.Supervisor.Options :=
+    { caFile := some caFile, clock := hc }
+  match ← capture (AmqpLeanIn.Supervisor.connect "127.0.0.1" port options) with
+  | .error err =>
+      sayA s!"S2C4|setup-failed|connect=error({clientErrorWord err})"
+      pure 2
+  | .ok supervisor =>
+      let sendResult ← capture
+        (AmqpLeanIn.Supervisor.send supervisor (dataMessage c4Request))
+      match sendResult with
+      | .error err =>
+          closeSupervisor supervisor
+          sayA s!"S2C4|assertion-failed|send=ok|observed=error({clientErrorWord err})"
+          pure 1
+      | .ok sentId =>
+          let (outbound?, seen0) ← awaitPeerLine hooks peer "OUTBOUND " 80 #[]
+          match outbound? with
+          | none =>
+              closeSupervisor supervisor
+              sayA s!"S2C4|setup-failed|peer-did-not-report-the-first-transfer|seen={showSeen seen0}"
+              pure 2
+          | some line =>
+              match lineFields line with
+              | _ :: id :: tagHex :: format :: data :: others :: _ =>
+                  match id.toNat?, octetsOfHex tagHex with
+                  | some peerId, some peerTag =>
+                      if peerId != sentId || format != "0"
+                          || data != hexOf c4Request || others != "0" then do
+                        closeSupervisor supervisor
+                        sayA s!"S2C4|assertion-failed|first-transfer-binding|peer={peerId}/{format}/{data}/{others}|caller={sentId}/{hexOf c4Request}"
+                        pure 1
+                      else do
+                        let (disposition?, seen1) ← awaitPeerLine hooks peer
+                          "DISPOSITION_SENT " 60 seen0
+                        match disposition? with
+                        | none =>
+                            closeSupervisor supervisor
+                            sayA s!"S2C4|setup-failed|peer-did-not-settle-the-delivery|seen={showSeen seen1}"
+                            pure 2
+                        | some dispositionLine =>
+                            match lineFields dispositionLine with
+                            | ["DISPOSITION_SENT", role, first, last, settled, _state] =>
+                                if role != "receiver" || first.toNat? != some sentId
+                                    || last.toNat? != some sentId
+                                    || settled != "True" then do
+                                  closeSupervisor supervisor
+                                  sayA s!"S2C4|setup-failed|peer-settlement|line={dispositionLine}"
+                                  pure 2
+                                else do
+                                  let barrierResult ← capture
+                                    (AmqpLeanIn.Supervisor.receive supervisor)
+                                  match barrierResult with
+                                  | .error err =>
+                                      closeSupervisor supervisor
+                                      sayA s!"S2C4|setup-failed|barrier=error({clientErrorWord err})"
+                                      pure 2
+                                  | .ok barrier =>
+                                      if barrier.message.sections
+                                          != [dataSection c4Barrier] then do
+                                        closeSupervisor supervisor
+                                        sayA s!"S2C4|setup-failed|barrier={sectionsText barrier.message.sections}"
+                                        pure 2
+                                      else do
+                                        let preResult ← capture
+                                          (AmqpLeanIn.Supervisor.accounting supervisor)
+                                        match preResult with
+                                        | .error err =>
+                                            closeSupervisor supervisor
+                                            sayA s!"S2C4|setup-failed|pre-drop-accounting=error({clientErrorWord err})"
+                                            pure 2
+                                        | .ok pre =>
+                                            let preSettled :=
+                                              pre.settled.any (entryMatches sentId peerTag)
+                                            let preOutstanding :=
+                                              pre.outstanding.any (entryMatches sentId peerTag)
+                                            if !preSettled || preOutstanding then do
+                                              closeSupervisor supervisor
+                                              sayA s!"S2C4|setup-failed|pre-drop-settlement|observed={accountingText pre}"
+                                              pure 2
+                                            else do
+                                              let gate ← newGate
+                                              let recvTask ← Task.Async.spawn do
+                                                let push ← Task.Async.push
+                                                Task.Join.resolve gate.cell push ()
+                                                capture (AmqpLeanIn.Supervisor.receive supervisor)
+                                              let _ ← Task.Async.await gate
+                                              let (reset?, seen2) ← peerCommand hooks peer peerIn
+                                                "RESET" "RESET_DONE" 60 seen1
+                                              match reset? with
+                                              | none =>
+                                                  closeSupervisor supervisor
+                                                  sayA s!"S2C4|setup-failed|peer-did-not-reset|seen={showSeen seen2}"
+                                                  pure 2
+                                              | some _ =>
+                                                  let armDeadline ← Task.Async.ofIO IO.monoNanosNow
+                                                  let (armed, _) ← awaitPending hooks hc
+                                                    (armDeadline + 5000000000)
+                                                  if !armed then do
+                                                    closeSupervisor supervisor
+                                                    sayA "S2C4|setup-failed|no-retry-timer-was-armed"
+                                                    pure 2
+                                                  else do
+                                                    let base ← harnessNow hc
+                                                    scheduleMarker hc 99
+                                                    let _ ← advanceExternal hooks hc
+                                                    let now99 ← harnessNow hc
+                                                    let (stats99?, seen3) ←
+                                                      probePeer hooks peer peerIn seen2
+                                                    let beforeStats := peerStats? stats99?
+                                                    let _ ← advanceExternal hooks hc
+                                                    let now100 ← harnessNow hc
+                                                    let (after?, seen4) ← waitPeer hooks peer
+                                                      peerIn 1 1 3000 seen3
+                                                    let recvDeadline ← Task.Async.ofIO IO.monoNanosNow
+                                                    let (recvResult?, recvTimedOut) ←
+                                                      awaitTaskWithin hooks recvTask
+                                                        (recvDeadline + 5000000000)
+                                                    let (parsed?, seen5) ←
+                                                      probePeer hooks peer peerIn seen4
+                                                    let parsedStats := peerStats? parsed?
+                                                    let absentBefore : Bool :=
+                                                      now99 == base + ms 99 &&
+                                                        (match beforeStats with
+                                                         | some s => s.conns == 1 && s.attempts == 1
+                                                         | none => false)
+                                                    let deadlineReached : Bool :=
+                                                      now100 == base + ms 100
+                                                    let replacementParsed : Bool :=
+                                                      deadlineReached &&
+                                                        (match parsedStats with
+                                                         | some s => s.conns >= 2
+                                                         | none => false)
+                                                    if beforeStats.isNone then do
+                                                      closeSupervisor supervisor
+                                                      sayA s!"S2C4|setup-failed|probe-after-the-99ms-marker|seen={showSeen seen3}"
+                                                      pure 2
+                                                    else if !absentBefore then do
+                                                      closeSupervisor supervisor
+                                                      sayA s!"S2C4|assertion-failed|replacement-before-deadline|clock={now99}|expected={base + ms 99}|peer={beforeStats.map (fun s => s!"{s.conns}/{s.attempts}") |>.getD "none"}"
+                                                      pure 1
+                                                    else if !deadlineReached then do
+                                                      closeSupervisor supervisor
+                                                      sayA s!"S2C4|assertion-failed|deadline|clock={now100}|expected={base + ms 100}"
+                                                      pure 1
+                                                    else if !replacementParsed then do
+                                                      closeSupervisor supervisor
+                                                      sayA s!"S2C4|setup-failed|no-replacement-parsed-at-the-deadline|clock={now100}|probe={parsedStats.map (fun s => s!"{s.conns}/{s.attempts}") |>.getD "none"}|wait={after?.map (fun w => s!"{w.observed}/{w.conns}/{w.attempts}") |>.getD "none"}"
+                                                      pure 2
+                                                    else match recvResult? with
+                                                    | none =>
+                                                        closeSupervisor supervisor
+                                                        sayA s!"S2C4|setup-failed|replacement-receive-not-observable|timeout={recvTimedOut}"
+                                                        pure 2
+                                                    | some (.error err) =>
+                                                        closeSupervisor supervisor
+                                                        sayA s!"S2C4|assertion-failed|receive=expected=ok(S2:C4:replacement)|observed=error({clientErrorWord err})"
+                                                        pure 1
+                                                    | some (.ok received) =>
+                                                        if received.message.sections
+                                                            != [dataSection c4Replacement] then do
+                                                          closeSupervisor supervisor
+                                                          sayA s!"S2C4|assertion-failed|replacement-message|caller={sectionsText received.message.sections}|peer=data({hexOf c4Replacement})"
+                                                          pure 1
+                                                        else do
+                                                          let postResult ← capture
+                                                            (AmqpLeanIn.Supervisor.accounting supervisor)
+                                                          match postResult with
+                                                          | .error err =>
+                                                              closeSupervisor supervisor
+                                                              sayA s!"S2C4|assertion-failed|accounting=expected=entry-in-settled|observed=error({clientErrorWord err})"
+                                                              pure 1
+                                                          | .ok post =>
+                                                              let inSettled :=
+                                                                post.settled.any
+                                                                  (entryMatches sentId peerTag)
+                                                              let inOutstanding :=
+                                                                post.outstanding.any
+                                                                  (entryMatches sentId peerTag)
+                                                              if !inSettled || inOutstanding then do
+                                                                closeSupervisor supervisor
+                                                                sayA s!"S2C4|assertion-failed|settled-across-reconnect|expected=delivery-id={sentId},tag={hexOf peerTag}|observed={accountingText post}"
+                                                                pure 1
+                                                              else do
+                                                                let (count?, seen6) ← peerCommand
+                                                                  hooks peer peerIn
+                                                                  s!"COUNT {hexOf c4Request}"
+                                                                  "TRANSFER_COUNT " 60 seen5
+                                                                match count? with
+                                                                | none =>
+                                                                    closeSupervisor supervisor
+                                                                    sayA s!"S2C4|setup-failed|peer-did-not-report-the-transfer-count|seen={showSeen seen6}"
+                                                                    pure 2
+                                                                | some countLine =>
+                                                                    match lineFields countLine with
+                                                                    | ["TRANSFER_COUNT", countedHex, count] =>
+                                                                        match count.toNat? with
+                                                                        | none =>
+                                                                            closeSupervisor supervisor
+                                                                            sayA s!"S2C4|setup-failed|peer-transfer-count-unparsable|line={countLine}"
+                                                                            pure 2
+                                                                        | some transfers =>
+                                                                            if countedHex != hexOf c4Request then do
+                                                                              closeSupervisor supervisor
+                                                                              sayA s!"S2C4|setup-failed|peer-transfer-count-payload|line={countLine}"
+                                                                              pure 2
+                                                                            else if transfers != 1 then do
+                                                                              closeSupervisor supervisor
+                                                                              sayA s!"S2C4|assertion-failed|replayed-settled-delivery|transfers={transfers}|expected=1"
+                                                                              pure 1
+                                                                            else do
+                                                                              sayA s!"S2C4|ok|sent={sentId}|replacement-at={now100 - base}|settled={entriesText post.settled}|transfers={transfers}"
+                                                                              pure 0
+                                                                    | _ =>
+                                                                        closeSupervisor supervisor
+                                                                        sayA s!"S2C4|setup-failed|peer-count-line-shape|line={countLine}"
+                                                                        pure 2
+                            | _ =>
+                                closeSupervisor supervisor
+                                sayA s!"S2C4|setup-failed|peer-disposition-shape|line={dispositionLine}"
+                                pure 2
+                  | _, _ =>
+                      closeSupervisor supervisor
+                      sayA s!"S2C4|setup-failed|peer-delivery-binding-unparsable|line={line}"
+                      pure 2
+              | _ =>
+                  closeSupervisor supervisor
+                  sayA s!"S2C4|setup-failed|peer-line-shape|line={line}"
+                  pure 2
+
 /-! ## Process wiring -/
 
 private def spawnPeer (args : Array String) : IO (IO.Process.Child
@@ -1481,6 +1918,19 @@ private def runCase (case : String) : IO UInt32 := do
   else if case == "S2C2e" then
     runPeer e "S2C2e" "s2-c2e"
       (fun hooks peer peerIn port hc => c2eProgram e hooks peer peerIn port hc)
+  else if case == "S2C3" then do
+    -- The staged peer mode exists only for the reconstruction red: the
+    -- uncut implementation's replacement writes both Attach frames, so the
+    -- ordinary mode is what a real run uses.
+    let mode ←
+      match ← IO.getEnv "S2_C3_STAGED" with
+      | some value => pure (if value == "1" then "s2-c3-staged" else "s2-c3")
+      | none => pure "s2-c3"
+    runPeer e "S2C3" mode
+      (fun hooks peer peerIn port hc => c3Program e hooks peer peerIn port hc)
+  else if case == "S2C4" then
+    runPeer e "S2C4" "s2-c4"
+      (fun hooks peer peerIn port hc => c4Program e hooks peer peerIn port hc)
   else do
     IO.eprintln s!"driver|setup-failed|unknown-case|{case}"
     pure 2
