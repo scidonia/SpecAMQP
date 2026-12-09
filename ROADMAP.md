@@ -612,7 +612,7 @@ vectors.
       "evidence": [
         "a dropped loopback connection is re-established within the stated bound",
         "links are re-attached and no settled delivery is replayed",
-        "keepalive and bounded recovery run on an injected harness clock"
+        "supervisor-root liveness and bounded recovery (100 ms exponential backoff capped at 1 s) run on an injected harness clock"
       ],
       "commit": "leanin: add the connection supervisor"
     },
