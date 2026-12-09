@@ -245,6 +245,35 @@ peer that does not complete its Close is a setup failure.
 
 Run it with `S2_CASE=S2C1b`.
 
+## S2C1c
+
+**A close after a clean peer close reports the retained teardown failure.**
+
+**Actor:** a Lean caller holding one opaque `AmqpLeanIn.Supervisor` value.
+
+**Given:** `peer.py s2-c1b` is ready with the same TLS fixtures and positive
+sender credit. The peer does not send a TLS shutdown after its AMQP Close, so a
+failure in the caller's local teardown after the parsed close is available to
+the client's owner.
+
+**When:** the caller connects, starts one `receive` on the handle, the peer
+sends a parsed clean AMQP Close, `receive` returns the terminal `.closed`, a
+test-owned marker advances the injected clock past the first retry interval, and
+the caller then invokes the public `Supervisor.close` on the same handle.
+
+**Then:** after the marker the peer still reports exactly the initial parsed
+connection, and `close` returns the typed teardown failure
+`.transport (.tls (.io _))` rather than accounting. The initial parsed session
+is the affirmative control for the absence detector. A replacement connection,
+a receive other than exactly `.closed`, or a `close` that reports accounting or
+any other failure is the assertion failing. A connect failure or a peer that
+does not complete its Close is a setup failure.
+
+**Why:** a local teardown failure after a clean peer close must surface at the
+public close instead of being discarded into a successful ledger.
+
+Run it with `S2_CASE=S2C1c`.
+
 ## S2C2a
 
 **Consecutive transient failures use the capped schedule.**

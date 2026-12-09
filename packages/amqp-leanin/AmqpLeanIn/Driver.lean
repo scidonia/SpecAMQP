@@ -1134,7 +1134,7 @@ later receive to report rather than a plain close.
 read-side loss the stored cause describes: it is retained when it is the first failure
 and the client is not already cleanly closed. A command failure, and an inbound frame
 the owner could not process, still close the client but never record the cause. A clean
-peer close is finalized by `handlePeerClose` and is not a failure at all. -/
+peer close is finalized by `handlePeerClose` instead. -/
 private def markFailure (owner : Owner) (failure : Error) (readerFailure : Bool) :
     LeanIn.Task.Async Unit := do
   let state ← LeanIn.Task.Async.ofIO owner.state.get
@@ -1165,21 +1165,34 @@ private def markFailure (owner : Owner) (failure : Error) (readerFailure : Bool)
 /-- Answer a peer close: write the answering close when the table asks for one, close
 the channel through the writer, and close the receive mailbox.
 
-A parsed clean peer close is terminal. A failure in these local cleanup steps — the
-answering write, or the channel teardown — happens after the peer has already closed
-the connection, so it is not a new connection failure: it is not reported to
-`markFailure`, and the client still closes cleanly. -/
+A parsed clean peer close is terminal and records no connection cause: a failure in
+these local cleanup steps — the answering write, or the channel teardown — happens
+after the peer has already closed the connection, so it is not reported to
+`markFailure`, and a receive still reports a plain close. The first such failure is kept
+in the owner's state, though, so a later `close` reports that typed failure instead of
+accounting. -/
 private def handlePeerClose (owner : Owner) : LeanIn.Task.EAsync Error Unit := do
   let state ← io owner.state.get
   match state.phase with
   | .closed => pure ()
   | _ => do
-      if state.connection.endpoint.state == .closeRcvd then
-        let _ ← attempt (stepConnectionRequest owner .close)
-        pure ()
-      else pure ()
-      let _ ← attempt (closeThroughWriter owner)
+      let answered ←
+        if state.connection.endpoint.state == .closeRcvd then
+          attempt (stepConnectionRequest owner .close)
+        else pure (none : Option Error)
+      let teardown ← attempt (closeThroughWriter owner)
       markClosed owner true
+      let first :=
+        match answered with
+        | some failure => some failure
+        | none => teardown
+      match first with
+      | none => pure ()
+      | some failure => do
+          let current ← io owner.state.get
+          match current.failure with
+          | some _ => pure ()
+          | none => io (owner.state.set { current with failure := some failure })
 
 /-- Refuse an inbound session frame that does not arrive on the channel this session's
 received begin mapped. This mirrors `Client.Link.checkIncomingChannel`: a frame for
@@ -1346,9 +1359,10 @@ private def closeClient (owner : Owner) : LeanIn.Task.EAsync Error Accounting :=
   let state ← io owner.state.get
   match state.phase with
   | .closed => do
-      -- A failed client still closes through the writer before reporting. Its cleanup
-      -- failure is deliberately secondary: the original stored failure is what the
-      -- caller must see.
+      -- A client whose outcome is already decided still closes through the writer
+      -- before reporting. Its cleanup failure is deliberately secondary: the stored
+      -- failure — a fatal one, or a teardown failure a peer close retained — is what
+      -- the caller must see.
       let _ ← attempt (closeThroughWriter owner)
       io (LeanIn.Task.Sync.Channel.close owner.deliveries)
       match state.failure with
