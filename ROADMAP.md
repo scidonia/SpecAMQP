@@ -827,3 +827,15 @@ vectors.
   ]
 }
 ```
+
+# Future work (not on the DAG)
+
+## LeanIn 0.10 migration (planned, far-future)
+
+LeanIn 0.10 (draft PR #97) makes LeanIn the runtime/transport package and removes TLS and the HTTP server, adding owner-loop `PinnedClient`/`PinnedConn`, `Task.Sync.Channel`/`Join`/`Promise`, cancellation/finalizer semantics, and multiple connections per owner loop; the 0.9.x line remains for existing HTTP/TLS consumers. It is not on the current DAG's critical path and nothing here is blocked on it: the pinned v0.9.2 keeps the landed F2 C1-C6, A1, A2, S2 and S1 evidence valid, and the remaining DAG items run on it.
+
+- F2's C7 (write-failure terminalization to `.net.closed`) is the one 0.10-shaped gap; the 0.9.2 workaround is the retained `Tcp.Client` typed close with a `.closed`-only remap, attempted before the migration.
+- A3's shared-carrier C6 is a client-layer management/CBS question, not a LeanIn transport feature; v1 may keep CBS unexercised.
+- Adopting the pinned handles/mailbox/cancellation is a later slice, not a blocker.
+
+The migration becomes a dedicated F2/A1 slice only after 0.10 is tagged.
