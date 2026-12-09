@@ -409,9 +409,20 @@ private partial def retryChain (ctx : Root) (failures : Nat) :
 already replaced it. The failed client's accounting is read before it is closed and its
 settled entries are merged into the accumulated history, so a delivery the peer settled
 on that connection is still reported after another connection replaces it, even though
-the failed client's own close reports the stored failure instead of a ledger. Closing
-that client is teardown, not recovery evidence: its failure is deliberately not
-propagated, and the replacement attempt's own outcome decides what the caller sees. -/
+the failed client's own close reports the stored failure instead of a ledger.
+
+An accounting failure is not an empty ledger. The failed client answers its accounting
+from the state it retained through the failure, so an error means the pre-close ledger
+could not be obtained and the settled history would silently lose whatever that
+connection had confirmed. That failure is propagated to the caller, and no entry is
+merged and no retry chain begins.
+
+Closing the failed client is teardown, not recovery evidence. When its ledger has been
+read, the close is attempted before the replacement connects; the client's documented
+behavior is to run the teardown and then report the connection failure it already
+stored, so a thrown close failure is that report and not a skipped close. It is
+deliberately not propagated, and the replacement attempt's own outcome decides what the
+caller sees. -/
 private def recover (ctx : Root) (generation : Nat) :
     LeanIn.Task.EAsync Failure Connected := do
   let stopped ← ioE (isStopped ctx)
@@ -423,16 +434,8 @@ private def recover (ctx : Root) (generation : Nat) :
       if live != generation then
         pure (live, client)
       else do
-        let accounting? : Option AmqpLeanIn.Client.Accounting ←
-          try
-            let accounting ← AmqpLeanIn.Client.accounting client
-            pure (some accounting)
-          catch _ => pure none
-        match accounting? with
-        | some accounting =>
-            let _ ← ioE (mergeSettled ctx.shared live accounting.settled)
-            pure ()
-        | none => pure ()
+        let accounting ← AmqpLeanIn.Client.accounting client
+        let _ ← ioE (mergeSettled ctx.shared live accounting.settled)
         let _ ← (try
             let _ ← AmqpLeanIn.Client.close client
             pure ()
