@@ -52,14 +52,20 @@ C2's two messages differ in both length and pattern: A is 4096 bytes of
 The caller is interpreted against the built `AmqpLeanIn` modules. The package's
 default build compiles those modules; the `lean` interpreter then needs the
 native dependency libraries loaded for LeanIn's socket shim and for the TLS
-stack. The command below runs C1; set `A1_CASE` to another scenario identifier
-to select it.
+stack. The dependency copies the shell provisions carry sources but no build
+output, so the command builds each dependency's shared library before the
+caller runs. The command below runs C1; set `A1_CASE` to another scenario
+identifier to select it.
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline \
   --no-update-lock-file .#leanin --command bash -euc '
 cd packages/amqp-leanin
 LAKE_NO_CACHE=1 lake build
+D=../../lean/.lake/amqp-leanin/packages
+(cd "$D/LeanIn" && LAKE_NO_CACHE=1 lake build LeanIn:shared)
+(cd "$D/sc_tls" && LAKE_NO_CACHE=1 lake build Tls:shared && \
+  LAKE_NO_CACHE=1 lake build openssl:shared)
 cd tests/client
 L=$PWD/../../../../lean/.lake/amqp-leanin/packages/LeanIn/.lake/build/lib
 S=$PWD/../../../../lean/.lake/amqp-leanin/packages/sc_tls/.lake/build/lib

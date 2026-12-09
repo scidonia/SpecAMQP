@@ -49,6 +49,35 @@ import the `LeanIn` umbrella or the HTTP library; verified TLS uses `LeanIn.Net.
 default target is its Lean library; the native-link executable is a separate
 target.
 
+## Authentication
+
+Authentication is not a client option. The process environment is the only
+credential ingress, and exactly two variables are read:
+
+| variable | meaning |
+|---|---|
+| `AMQP_LEANIN_POLICY_NAME` | the shared access policy's name |
+| `AMQP_LEANIN_POLICY_KEY` | the policy's key, exactly as the issuer supplies it — base64 text for Service Bus — carried as PLAIN's password rather than decoded |
+
+With neither variable set the client keeps its existing no-auth path. With both
+set and non-empty it authenticates with SASL PLAIN, whose `sasl-init` carries
+the RFC 4616 §2 message: an empty authorization identity, NUL, the policy name,
+NUL, and the key text, all UTF-8. Any other pair — one variable set and the
+other absent, either value empty, or both empty — fails closed before the client
+writes a single application byte, as the payload-free
+`AmqpLeanIn.Client.Error.config`. There is no local configuration file and no
+caller-supplied credential. A peer that does not offer PLAIN ends the dialogue
+as the typed `Error.authentication`, which carries only the mechanism and the
+outcome the peer or the SASL layer reported.
+
+The exchange runs on the channel `AmqpLeanIn.Channel.connect` returned, after
+that constructor verified the peer's certificate against the configured trust
+anchors and the requested host identity, and before the AMQP header exchange; a
+peer that does not verify is refused before any SASL byte. The client has no
+logger, and credential values are excluded from its errors and from the public
+SASL request rendering. Supply the pair through the process environment: no
+credential value belongs in a tracked file.
+
 ## TLS teardown
 
 LeanIn bounds TLS teardown. If a stream cannot become quiet within that bound,

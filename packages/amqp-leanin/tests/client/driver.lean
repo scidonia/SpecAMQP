@@ -57,6 +57,8 @@ private def errorWord : AmqpLeanIn.Error → String
 private def clientErrorWord : AmqpLeanIn.Client.Error → String
   | .transport error => s!"transport({errorWord error})"
   | .closed => "closed"
+  | .authentication mechanism outcome => s!"authentication({mechanism},{outcome})"
+  | .config => "config"
   | .protocol condition reasonClass _ => s!"protocol({condition},{reasonClass})"
 
 /-- The client's typed failure in full, including a protocol refusal's diagnostic
@@ -65,6 +67,8 @@ this rendered form rather than a projection that would drop the message. -/
 private def clientErrorText : AmqpLeanIn.Client.Error → String
   | .transport error => s!"transport({errorWord error})"
   | .closed => "closed"
+  | .authentication mechanism outcome => s!"authentication({mechanism},{outcome})"
+  | .config => "sasl plain credentials incomplete"
   | .protocol condition reasonClass message =>
       s!"protocol({condition},{reasonClass},{message})"
 

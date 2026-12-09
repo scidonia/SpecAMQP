@@ -13,7 +13,10 @@ This module is the public boundary of the LeanIn-backed AMQP 1.0 client. It impo
   fixed: one session on channel 0, a sender link named `send`, a receiver link named
   `receive`, session windows of 64, and one receiver link-credit grant of 8.
 * `Error` — a typed failure: `transport` carries the channel's own error, `closed` is the
-  terminal client state, and `protocol` carries an engine or inbound-path refusal.
+  terminal client state, `authentication` carries only the SASL mechanism and outcome of
+  a dialogue that did not establish, `config` reports an incomplete or empty environment
+  policy pair without carrying any of its values, and `protocol` carries an engine or
+  inbound-path refusal.
 * `Received` — a decoded message and the delivery-number its transfer carried.
 * `Accounting` — two ascending-by-delivery-number lists of `AccountingEntry`
   (`deliveryId`, the exact `deliveryTag`, and the peer's `outcome` state when one was
