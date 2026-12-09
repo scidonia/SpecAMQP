@@ -67,7 +67,12 @@ outbound AMQP.
 - `Runtime.run` (the blocking top-level driver) must not be nested inside a step;
   a handler's same-loop work uses `runOn`, which is the supported nested entry.
 - One time base per loop; harness-clock contracts need one clock per loop and an
-  external advance thread.
+  external advance thread. The carrier loop's timer wheel retains its live time base
+  for LeanIn/TLS transport timers; supervisor retry/liveness waits use one injected
+  HarnessClock-derived `Runtime.Clock` per supervisor root, scheduled off-wheel and
+  advanced externally, and that clock is never installed on the carrier wheel. So
+  the carrier wheel still has one time base while tests deterministically advance
+  the supervisor's off-wheel waits.
 - The pin bump itself is pin-only for the existing demo; the F2 package and its
   contracts are unchanged.
 
