@@ -60,9 +60,10 @@ proved is the point of that track's record.
   land, the client's state, broker-profile vocabulary and emitters. It imports `lean/Spec/` and
   not the proof tree, is unproved, and is planned and evidenced in `ROADMAP.md`; it is not part
   of the specification and not covered by the endpoint conformance proof.
-- `packages/amqp-leanin/` — the LeanIn adapter package: the F1 skeleton is present; its
-  TCP/TLS channel, runtime, mailboxes, and service host land by F2/A1 and remain unproved
-  IO code. It is a separate Lake package and not part of the root `lake build`.
+- `packages/amqp-leanin/` — the LeanIn adapter package: the TCP/TLS channel, the client
+  driver, and the SASL PLAIN authentication slice have landed and remain unproved IO
+  code; the typed close landed and the write-failure terminalization and the service
+  host are pending. It is a separate Lake package and not part of the root `lake build`.
 - `scripts/` — generators, the ledger, the fetch/verify script, the endpoint drivers, and
   `loopback/`'s two-process transport evidence and shim.
 - `tests/contracts/` — the observable contracts; `fixtures/` holds planted

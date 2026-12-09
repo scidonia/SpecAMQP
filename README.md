@@ -29,6 +29,7 @@ Conformance is defined as a state machine over a fixed interface alphabet, so an
 | `lean/Generated/` | the standard's declared surface — descriptors, encodings, types, fields, choices — as generated Lean data |
 | `lean/Spec/` | the handwritten semantics: executable, total, and independent of every consumer |
 | `lean/Client/` | the client engine's pure layer; unproved runtime code, planned and evidenced in `ROADMAP.md` |
+| `packages/amqp-leanin/` | the LeanIn adapter package: the TCP/TLS channel, client driver, and SASL PLAIN authentication; unproved runtime code |
 | `lean/Ref/` | a second, independently written reading of the same artifacts, sharing no definition with `lean/Spec/`; where the two disagree on a vector, one of them has misread the standard |
 | `lean/Impl/` | the shipped endpoint: its protocol core, proved to conform, and `Transport.lean`, its socket boundary — the one module there that is not proved |
 | `lean/Shell/` | the shipped process: the recv/feed/write loop and the socket lifecycle |
