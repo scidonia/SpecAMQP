@@ -88,3 +88,73 @@ exposes no client handle for retry. The F2 Channel separately retains its own
 from that fallback becomes `.net.closed`; otherwise the TLS close failure is
 reported. The Channel does not promise resource reclamation on this path.
 
+## Connection supervisor
+
+`AmqpLeanIn.Supervisor` is the owning layer above `AmqpLeanIn.Client`, reached
+by importing `AmqpLeanIn.Supervisor`; the package's root module does not
+re-export it. It holds one long-lived root on the caller's carrier loop behind
+one opaque handle. The operations are `connect`, `send`, `receive`,
+`accounting`, and `close`; each is a `Task.EAsync AmqpLeanIn.Client.Error`
+computation, run with `Runtime.runOn` against the carrier loop and executor that
+also drive the connection's own tasks. There is no public recovery operation
+and no second handle: the root replaces a failed connection itself, and the
+handle the caller holds is not reissued.
+
+`Options` carries the CA bundle and the per-attempt budget every connection
+attempt uses, plus the `LeanIn.Runtime.HarnessClock` that drives the retry
+schedule. `connect` completes the first AMQP handshake and then starts the
+root, so a refusal there is returned as the client's typed failure and no
+supervisor exists.
+
+Recovery is entered only from a read-side transport failure surfaced by
+`receive`. A failed `send` is reported to its caller and starts no chain; a
+clean peer close remains the terminal `.closed`; an authentication or
+configuration refusal ends supervision with that failure instead of being
+retried. A reconnect is a fresh `Client.connect`, so the handshake runs again
+and both links attach on the replacement connection; the failed client is never
+reused. A filled deliveries mailbox does not hide the loss either: the queued
+deliveries drain first, and the `receive` that follows reports the original
+transport failure rather than a close, so a real read-side loss is not mistaken
+for a clean end.
+
+Retry delays run on one `Runtime.Clock` derived from that `HarnessClock`, driven
+from outside the carrier loop: its deadlines are registered with
+`HarnessClock.scheduleId`, retired with `HarnessClock.cancelTimer`, and never
+installed on the carrier's own timer wheel. The delay after the first read-side
+failure is 100 ms; a reconnect that fails transiently doubles it up to a 1 s cap
+(`min(100 ms × 2^(n−1), 1 s)` for the nth consecutive failure), and a successful
+connection resets it. There is no total recovery deadline — an explicit `close`
+is what ends a chain whose peer stays unavailable. `Client.Options.clock` is
+left unset on every attempt, so the carrier loop keeps its live time base for
+the client's connect, sender-credit wait, read and write deadlines, and the TLS
+teardown of a failure-triggered close. This is a retry-timer bound, not a
+connection bound: no AMQP idle-timeout or heartbeat field or frame is added.
+
+`accounting` reports every peer-settled delivery the supervisor has observed
+across its connections, ascending by delivery-number, together with the current
+connection's outstanding deliveries. A replacement connection's delivery-numbers
+restart, so two settled entries may share a number and keep the order they were
+accumulated in. A delivery settled before a reconnect stays reported after it
+and is not sent again; no exactly-once claim is made for a delivery the peer had
+not settled. When the live client can no longer answer, because its connection
+failed or closed, the accumulated settled ledger is reported with nothing
+outstanding.
+
+`close` marks supervision terminal, retires a pending retry, makes an attempt in
+flight stop at its next phase boundary, closes the current client through the
+client's own close path, and reports the ledger. A teardown failure is reported
+to the caller rather than discarded into a ledger.
+
+The route's evidence is the loopback contract suite in
+`packages/amqp-leanin/tests/supervisor/`: `supervisor-contract.md` states the
+scenarios, `driver.lean` is the Lean caller, and `peer.py` is a Python TLS/AMQP
+listener that binds only loopback, reports the frames it parsed, and asserts
+nothing. Each scenario drives the public boundary with an injected clock and
+compares the peer's parsed frames with the caller's own values; no scenario
+asserts elapsed host time. One scenario runs at a time, selected by `S2_CASE` —
+`S2C1`, `S2C1a`, `S2C1b`, `S2C1c`, `S2C2a` through `S2C2e`, `S2C3`, `S2C4` — on
+the invocation in that contract's "Running one scenario" section, which builds
+the package and its native dependency libraries in the `leanin` shell. Exit
+status 0 is the scenario holding, 1 its own assertion failing, and 2 a setup
+failure that never reached the assertion.
+

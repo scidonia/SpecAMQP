@@ -239,6 +239,9 @@ private structure ClientImpl where
   events : LeanIn.Task.Sync.Channel Event
   /-- The messages the owner has decoded for public receive. -/
   deliveries : LeanIn.Task.Sync.Channel (Except Error Received)
+  /-- The first transport cause the owner recorded for this connection. A receive that
+  finds the drained and closed mailbox reports it instead of a plain close. -/
+  transportCause : IO.Ref (Option Error)
   /-- The owner computation, awaited by a public close after its command is answered so
   the caller observes termination rather than a still-running owner. -/
   ownerTask : LeanIn.Task.Task Unit
@@ -328,6 +331,8 @@ private structure Owner where
   events : LeanIn.Task.Sync.Channel Event
   writes : LeanIn.Task.Sync.Channel WriteOp
   deliveries : LeanIn.Task.Sync.Channel (Except Error Received)
+  /-- The first transport cause the owner recorded for this connection. -/
+  transportCause : IO.Ref (Option Error)
   state : IO.Ref State
 
 /-! ## Sequencing helpers -/
@@ -368,6 +373,16 @@ private def resolveCell {α : Type} (cell : LeanIn.Task.Join (Except Error α))
     (result : Except Error α) : LeanIn.Task.EAsync Error Unit := do
   let push ← LeanIn.Task.EAsync.ofAsync (ε := Error) LeanIn.Task.Async.push
   io (LeanIn.Task.Join.resolve cell push result)
+
+/-- Run one teardown step and report the failure it hit rather than aborting the rest of
+the teardown. The first such failure is what close reports. -/
+private def attempt (step : LeanIn.Task.EAsync Error Unit) :
+    LeanIn.Task.EAsync Error (Option Error) := do
+  try
+    step
+    pure (none : Option Error)
+  catch failure =>
+    pure (some failure)
 
 /-- The failure a caller sees for an engine refusal or a driver-level protocol failure. -/
 private def protocolError (condition reasonClass message : String) : Error :=
@@ -1112,8 +1127,16 @@ private def markClosed (owner : Owner) (ok : Bool) : LeanIn.Task.EAsync Error Un
 
 /-- Record a failure and close the receive mailbox, keeping the first failure observed.
 The error itself is offered to a waiting receiver, but only when the mailbox has room;
-a full mailbox is closed instead and a later receive reports the terminal close. -/
-private def markFailure (owner : Owner) (failure : Error) : LeanIn.Task.Async Unit := do
+a full mailbox is closed instead, so the first transport cause is also retained for a
+later receive to report rather than a plain close.
+
+`readerFailure` says where the failure came from. Only the reader's own failure is the
+read-side loss the stored cause describes: it is retained when it is the first failure
+and the client is not already cleanly closed. A command failure, and an inbound frame
+the owner could not process, still close the client but never record the cause. A clean
+peer close is finalized by `handlePeerClose` instead. -/
+private def markFailure (owner : Owner) (failure : Error) (readerFailure : Bool) :
+    LeanIn.Task.Async Unit := do
   let state ← LeanIn.Task.Async.ofIO owner.state.get
   match state.phase, state.closedOk with
   | .closed, true => pure ()
@@ -1123,6 +1146,16 @@ private def markFailure (owner : Owner) (failure : Error) : LeanIn.Task.Async Un
         | some existing => pure (some existing)
         | none => pure (some failure)
       LeanIn.Task.Async.ofIO (owner.state.set { state with phase := .closed, failure := kept })
+      -- A protocol, authentication, or configuration failure, and a clean close, never
+      -- records a cause, and neither does a failure that is not the reader's. The cell
+      -- is written before the mailbox closes, so a receive that sees the closed mailbox
+      -- also sees the cause.
+      match failure with
+      | .transport _ =>
+          if readerFailure && state.failure.isNone then
+            LeanIn.Task.Async.ofIO (owner.transportCause.set (some failure))
+          else pure ()
+      | _ => pure ()
       let reported := kept.getD failure
       let push ← LeanIn.Task.Async.push
       let _ ← LeanIn.Task.Async.ofIO
@@ -1130,17 +1163,36 @@ private def markFailure (owner : Owner) (failure : Error) : LeanIn.Task.Async Un
       LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close owner.deliveries)
 
 /-- Answer a peer close: write the answering close when the table asks for one, close
-the channel through the writer, and close the receive mailbox. -/
+the channel through the writer, and close the receive mailbox.
+
+A parsed clean peer close is terminal and records no connection cause: a failure in
+these local cleanup steps — the answering write, or the channel teardown — happens
+after the peer has already closed the connection, so it is not reported to
+`markFailure`, and a receive still reports a plain close. The first such failure is kept
+in the owner's state, though, so a later `close` reports that typed failure instead of
+accounting. -/
 private def handlePeerClose (owner : Owner) : LeanIn.Task.EAsync Error Unit := do
   let state ← io owner.state.get
   match state.phase with
   | .closed => pure ()
   | _ => do
-      if state.connection.endpoint.state == .closeRcvd then
-        stepConnectionRequest owner .close
-      else pure ()
-      closeThroughWriter owner
+      let answered ←
+        if state.connection.endpoint.state == .closeRcvd then
+          attempt (stepConnectionRequest owner .close)
+        else pure (none : Option Error)
+      let teardown ← attempt (closeThroughWriter owner)
       markClosed owner true
+      let first :=
+        match answered with
+        | some failure => some failure
+        | none => teardown
+      match first with
+      | none => pure ()
+      | some failure => do
+          let current ← io owner.state.get
+          match current.failure with
+          | some _ => pure ()
+          | none => io (owner.state.set { current with failure := some failure })
 
 /-- Refuse an inbound session frame that does not arrive on the channel this session's
 received begin mapped. This mirrors `Client.Link.checkIncomingChannel`: a frame for
@@ -1279,7 +1331,8 @@ private def sendMessage (owner : Owner) (message : Message) :
       pure deliveryId
 
 /-- Stop accepting sends and report the ledger. A closed client reports the failure that
-closed it, or the ledger when it closed cleanly. -/
+closed it; a client the peer closed cleanly reports the ledger unless a local teardown
+failure was retained, which it reports instead. -/
 private def drainClient (owner : Owner) : LeanIn.Task.EAsync Error Accounting := do
   let state ← io owner.state.get
   match state.phase with
@@ -1291,16 +1344,6 @@ private def drainClient (owner : Owner) : LeanIn.Task.EAsync Error Accounting :=
       io (owner.state.set { state with phase := .draining })
       pure (accountingOf state)
   | .connecting | .draining => pure (accountingOf state)
-
-/-- Run one teardown step and report the failure it hit rather than aborting the rest of
-the teardown. The first such failure is what close reports. -/
-private def attempt (step : LeanIn.Task.EAsync Error Unit) :
-    LeanIn.Task.EAsync Error (Option Error) := do
-  try
-    step
-    pure (none : Option Error)
-  catch failure =>
-    pure (some failure)
 
 /-- The first failure in teardown order. -/
 private def firstFailure : List (Option Error) → Option Error
@@ -1317,9 +1360,10 @@ private def closeClient (owner : Owner) : LeanIn.Task.EAsync Error Accounting :=
   let state ← io owner.state.get
   match state.phase with
   | .closed => do
-      -- A failed client still closes through the writer before reporting. Its cleanup
-      -- failure is deliberately secondary: the original stored failure is what the
-      -- caller must see.
+      -- A client whose outcome is already decided still closes through the writer
+      -- before reporting. Its cleanup failure is deliberately secondary: the stored
+      -- failure — a fatal one, or a teardown failure a peer close retained — is what
+      -- the caller must see.
       let _ ← attempt (closeThroughWriter owner)
       io (LeanIn.Task.Sync.Channel.close owner.deliveries)
       match state.failure with
@@ -1411,7 +1455,9 @@ private partial def ownerLoop (owner : Owner) : LeanIn.Task.Async Unit := do
           match result with
           | .ok () => pure ()
           | .error failure => do
-              if fatalFailure failure then markFailure owner failure else pure ()
+              if fatalFailure failure then
+                markFailure owner failure false
+              else pure ()
               let _ ← resolveCommandFailure command failure
               pure ()
           match command with
@@ -1425,10 +1471,10 @@ private partial def ownerLoop (owner : Owner) : LeanIn.Task.Async Unit := do
           let result : Except Error Unit ← processFrame owner bytes
           match result with
           | .ok () => pure ()
-          | .error failure => markFailure owner failure
+          | .error failure => markFailure owner failure false
           ownerLoop owner
       | .failed failure => do
-          markFailure owner failure
+          markFailure owner failure true
           ownerLoop owner
 
 /-! ## The handshake -/
@@ -1542,6 +1588,7 @@ private def connectOnce (host : String) (port : UInt16) (options : Options) :
   let events ← io (LeanIn.Task.Sync.Channel.new Event 64)
   let writes ← io (LeanIn.Task.Sync.Channel.new WriteOp 16)
   let deliveries ← io (LeanIn.Task.Sync.Channel.new (Except Error Received) 8)
+  let transportCause ← io (IO.mkRef (none : Option Error))
   let session ←
     match SpecAMQP.Client.Session.Session.new sessionChannel with
     | .ok session => pure session
@@ -1571,7 +1618,7 @@ private def connectOnce (host : String) (port : UInt16) (options : Options) :
       windows := SpecAMQP.Spec.Session.Windows.afterSendingBegin
         SpecAMQP.Spec.Session.Windows.start 0 sessionWindow sessionWindow }
   let state ← io (IO.mkRef initial)
-  let owner : Owner := { socket, events, writes, deliveries, state }
+  let owner : Owner := { socket, events, writes, deliveries, transportCause, state }
   let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (writerLoop owner))
   let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (readerLoop owner))
   try
@@ -1580,8 +1627,7 @@ private def connectOnce (host : String) (port : UInt16) (options : Options) :
     let _ ← attempt (closeThroughWriter owner)
     throw failure
   let ownerTask ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (ownerLoop owner))
-  pure (fun _ => ({ events := events, deliveries := deliveries, ownerTask := ownerTask } :
-    ClientImpl))
+  pure (fun _ => ({ events, deliveries, transportCause, ownerTask } : ClientImpl))
 
 /-! ## The public client -/
 
@@ -1631,7 +1677,9 @@ def send (client : Client) (message : Message) : LeanIn.Task.EAsync Error Nat :=
 
 /-- Wait for one message the peer delivered on the client's receiver link. The owner
 posts an unsettled inbound delivery to the receive mailbox and then answers it with a
-settled disposition, so the exchange the caller sees is complete. -/
+settled disposition, so the exchange the caller sees is complete. A receive that finds
+the mailbox drained and closed reports the retained transport cause when the connection
+failed with one, and a plain close otherwise. -/
 def receive (client : Client) : LeanIn.Task.EAsync Error Received := do
   let impl := client ClientKey.key
   let received ← LeanIn.Task.EAsync.ofAsync
@@ -1639,7 +1687,11 @@ def receive (client : Client) : LeanIn.Task.EAsync Error Received := do
   match received with
   | .value (.ok message) => pure message
   | .value (.error failure) => throw failure
-  | .closed => throw Error.closed
+  | .closed =>
+      let cause ← io impl.transportCause.get
+      match cause with
+      | some failure => throw failure
+      | none => throw Error.closed
   | .empty =>
       throw (protocolError internalErrorCondition "unsupported"
         "a blocking receive reported an empty open mailbox")
