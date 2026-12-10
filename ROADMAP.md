@@ -830,12 +830,15 @@ vectors.
 
 # Future work (not on the DAG)
 
-## LeanIn 0.10 migration (planned, far-future)
+## LeanIn 0.10 migration (shipped; pinned-handle adoption planned)
 
-LeanIn 0.10 (draft PR #97) makes LeanIn the runtime/transport package and removes TLS and the HTTP server, adding owner-loop `PinnedClient`/`PinnedConn`, `Task.Sync.Channel`/`Join`/`Promise`, cancellation/finalizer semantics, and multiple connections per owner loop; the 0.9.x line remains for existing HTTP/TLS consumers. It is not on the current DAG's critical path and nothing here is blocked on it: the pinned v0.9.2 keeps the landed F2 C1-C6, A1, A2, S2 and S1 evidence valid, and the remaining DAG items run on it.
+LeanIn 0.10.0 (2026-12-10) is the runtime/transport release: owner-only `PinnedClient` with a stable executor token and lossless `Transport.recv?` stop/deadline, owner-route cancellation and handler affinity, mailbox `Channel` docs, TCP `PinnedConn` and outbound `PinnedClient` owner-loop bound, and the thread-per-core track (#35/#36-#43) landed; breaking: the WebSocket client is removed. 0.10.1 fixes the group-serving handler-error surfacing (`serveGroupCarriers`/`serveGroupCarriersShared` return the typed error, unbounded routes stop accepting before a second reply, abort-stop failures surfaced with public reachability an open finding) with no public serving/loop API change. TLS and HTTP removal is **0.11.0** (draft PR #106), not 0.10.
 
-- F2's C7 (write-failure terminalization to `.net.closed`) is the one 0.10-shaped gap; the 0.9.2 workaround is the retained `Tcp.Client` typed close with a `.closed`-only remap, attempted before the migration.
+The collector now pins LeanIn at `e3a1837f...` (v0.10.1), and the `AmqpLeanIn` package builds on it (68 jobs). The pinned v0.9.2 evidence (F2 C1-C6/C7, A1, A2, S2, S1) stays valid as history for those bytes; from here the planned migration is:
+
+- Adopt `PinnedClient`/`PinnedConn`, `Task.Sync.Channel`/`Join`/`Promise`, and the cancellation/finalizer semantics in A1, S1, and S2, replacing the `runOn` plumbing, with red-first contracts on the revised bytes.
+- F2's TLS-to-`sc-tls-lean` migration waits for 0.11.0's TLS removal (#106); the 0.10.1 channel's TLS is still LeanIn's.
+- 0.10.1 closes #85/#104 on the 0.10 line; #79 (serving-loop exposure), #105 (`Pinned.sleep` wakeable), #88/#68 (cross-carrier `cancelShared`) and the model/contract backlog remain 0.11 work.
 - A3's shared-carrier C6 is a client-layer management/CBS question, not a LeanIn transport feature; v1 may keep CBS unexercised.
-- Adopting the pinned handles/mailbox/cancellation is a later slice, not a blocker.
 
-The migration becomes a dedicated F2/A1 slice only after 0.10 is tagged.
+The pinned-handle adoption is a dedicated F2/A1/S1/S2 migration slice, not a blocker for the remaining DAG items.
