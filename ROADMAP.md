@@ -842,3 +842,11 @@ The collector now pins LeanIn at `e3a1837f...` (v0.10.1), and the `AmqpLeanIn` p
 - A3's shared-carrier C6 is a client-layer management/CBS question, not a LeanIn transport feature; v1 may keep CBS unexercised.
 
 The pinned-handle adoption is a dedicated F2/A1/S1/S2 migration slice, not a blocker for the remaining DAG items.
+
+## LeanIn 0.11 and 0.12 (shipped; combined migration after S1)
+
+LeanIn 0.11.0 removed HTTP and TLS from LeanIn; the 0.10.x line remains for consumers that need them. Downstream engines now own HTTP and TLS, including certificate lookup and policy, so F2/A1's TLS migration to `sc-tls-lean` is the response to that removal rather than a LeanIn feature gap.
+
+LeanIn 0.12.0 (2026-12-11) is the dependent-unblocking release: real release/acquire owner atomics on the carrier records (#103, audited, no API change); cross-executor `Pinned.cancel`/`Pinned.await` now compare the target executor token and not only the worker number, `cancelShared` keeps its target-captured foreign push, and the deferred `await` continuation uses the foreign-safe route (#68/#88/#111, contracts PCX1-PCX3); multi-carrier caller-owned `serveShared` places admitted bodies and accepted `Conn` completions on the caller's worker-0 lane (#118, with the global `runOn` caller-lane placement withdrawn); and the service-placement answer (#117) is best-effort placement with `Service.newLocal` providing continuation affinity only, synchronous `Handler.io` blocking its carrier, and cancellation settling accounting without interrupting IO so `drain` may return before the IO finishes. Proof credibility (#114-#116) and Windows (#60) remain deferred, and there are no further public removals beyond 0.11's HTTP/TLS.
+
+This repository keeps `e3a1837f...` (0.10.1) while the S1 item is mid-freeze: the S1 bundle and its eight pins are frozen on 0.10.1, and a repin would invalidate the pins, the audit, and the probe evidence. `Pinned.*` and `serveShared` are not used by `AmqpLeanIn` today, so the cross-executor cancellation fix and the serving-placement change are not current-code changes. The planned migration is one combined 0.12 slice after S1 closes: repin, move F2/A1's TLS to `sc-tls-lean` (0.11's removal), check the serving surface against 0.12's `serveShared` placement, and record the service-placement and drain-before-IO-completion limits for A1.
