@@ -639,7 +639,7 @@ vectors.
       "evidence": [
         "a multi-source loopback peers every source with bounded concurrency",
         "a handler failure releases or rejects according to policy and never accepts",
-        "drain stops credit, waits for in-flight handlers, and settles them within the bound"
+        "drain stops credit and waits for in-flight handlers to complete, then settles them; there is no product deadline or duration, and the only bound is a harness liveness watchdog, not a contract guarantee"
       ],
       "commit": "leanin: add the service host"
     },
