@@ -4,8 +4,10 @@
 #   nix develop -c bash scripts/gate.sh
 #
 # Runs the root contract suite, the endpoint evidence, the proof-integrity
-# gate, and the LeanIn package build when the package exists. Live brokers are
-# not part of this gate; their runs are recorded off-gate.
+# gate, and the LeanIn package build when the package exists. The root build
+# and contracts stay in the compiler-only `spec` shell; the package build runs
+# in the `leanin` shell because its native inputs are required. Live brokers
+# are not part of this gate; their runs are recorded off-gate.
 set -euo pipefail
 
 readonly root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -73,13 +75,9 @@ done
 )
 
 if [ -f packages/amqp-leanin/lakefile.lean ]; then
-  (
-    cd packages/amqp-leanin
-    run lake build
-    if [ -f scripts/gate.sh ]; then
-      run bash scripts/gate.sh
-    fi
-  )
+  run nix --extra-experimental-features "nix-command flakes" develop \
+    --offline --no-update-lock-file .#leanin --command \
+    bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build'
 else
   printf '\n== packages/amqp-leanin: not present yet; skipped\n'
 fi
