@@ -17,16 +17,25 @@ Reports:
   ATTACH <name> <handle> <role>     client Attach in arrival order;
                                     role false = sender, true = receiver
   CONNECT <n>                       nth parsed AMQP session
-  INBOUND <delivery-id> <tag-hex> <payload-hex>
+  INBOUND <delivery-id> <tag-hex> <payload-hex> [conn=<n>]
   OUTBOUND <delivery-id> <tag-hex> <message-format> <data-hex> <other-sections>
-  FLOW_SENT <handle> <delivery-count> <link-credit> <drain>
+  DISPOSITION_SENT role=<role> first=<first> last=<last> settled=<settled> state=<state> [conn=<n>]
+                                    a Disposition the peer wrote to the caller
+  BARRIER <index> count=<n> entries=<entry|entry|...>
+                                    in sv7 the caller's receiver dispositions
+                                    parsed before the indexed barrier Transfer,
+                                    each entry role:first:last:settled:state or -
+  FLOW_SENT <handle> <delivery-count> <link-credit> <drain> [conn=<n>]
                                     a client Flow; drain is true, false, or -
-  P1_DISPOSITION role=<role> first=<first> last=<last> settled=<settled> state=<state>
+  P1_DISPOSITION role=<role> first=<first> last=<last> settled=<settled> state=<state> [conn=<n>]
                                     a client Disposition; state is accepted,
                                     released, rejected, or the canonical marker
   CLOSE_RECEIVED conn=<n> dispositions=<n> flows=<n>
                                     the per-connection counts when a client Close
                                     is parsed; conn is its CONNECT number
+  SYNCED conn=<n> dispositions=<n> flows=<n>
+                                    the per-connection counts after draining
+                                    already-flushed frames, in reply to SYNC
   RESET_DONE conn=<n> dispositions=<n> flows=<n>
                                     the per-connection counts when RESET drops
                                     the active connection; conn is its CONNECT
@@ -34,12 +43,26 @@ Reports:
   STATS attempts=<n> conns=<n> dispositions=<n> flows=<n>
                                     the run totals in reply to PROBE
 
+In the tagged session modes sv2, sv3, sv4, sv5, sv6, and sv7 every
+per-connection report carries ` conn=<n>`, and ATTACH lines carry the same
+suffix; the other modes keep the untagged report forms above. In sv7 each
+parsed client Transfer is reported as OUTBOUND, settled accepted as
+DISPOSITION_SENT, and followed by the BARRIER snapshot of receiver
+dispositions parsed before that barrier.
+
 Commands read from standard input, one per line:
 
   SEND <delivery-id> <payload-hex>
                                     write one unsettled inbound delivery on the
                                     session and report INBOUND
+  SEND <session> <payload-hex>      in sv1, sv12, sv2, sv3, sv4, sv5, sv6,
+                                    and sv7 write one unsettled inbound
+                                    delivery on that session with the next
+                                    assigned delivery id
   PROBE                             report the current counters as STATS
+  SYNC <session>                    in sv2, sv3, sv4, sv5, sv6, and sv7 parse
+                                    every frame already flushed to that session
+                                    and report per-connection counts as SYNCED
   RESET                             drop the active connection and report
                                     RESET_DONE with its parsed counts
 
@@ -55,6 +78,18 @@ Modes, selected by the first argument:
   sv12    one session for the prepare-hook scenario; a parsed outbound
           Transfer is settled with an accepted disposition and the session
           serves inbound deliveries requested by session number
+  sv2     two tagged sessions for the host-wide concurrency bound scenario;
+          session 1 maps to source A and session 2 to source B
+  sv3     one tagged session for the host receiver credit window scenario
+  sv4     two tagged sessions for the per-link ordering and cross-link
+          parallelism scenario; session 1 maps to source A and session 2 to
+          source B
+  sv5     one tagged session for the release failure-disposition scenario
+  sv6     one tagged session for the reject failure-disposition scenario
+  sv7     one tagged session for the deferred-settlement handoff scenario;
+          every parsed outbound Transfer is settled accepted and reported with
+          a BARRIER snapshot of the caller's receiver dispositions parsed
+          before that barrier
 """
 
 import importlib.util
@@ -92,6 +127,9 @@ PEER_SENDER_INITIAL_DELIVERY_COUNT = A1.SENDER_INITIAL_DELIVERY_COUNT
 SESSION_INCOMING_WINDOW = A1.PEER_SESSION_INCOMING_WINDOW
 SESSION_OUTGOING_WINDOW = A1.PEER_SESSION_OUTGOING_WINDOW
 PEER_SENDER_CREDIT = 8
+
+SESSION_MODES = ("sv1", "sv12", "sv2", "sv3", "sv4", "sv5", "sv6", "sv7")
+TAGGED_MODES = ("sv2", "sv3", "sv4", "sv5", "sv6", "sv7")
 
 _note_lock = threading.Lock()
 
@@ -186,6 +224,7 @@ class ConnCounters:
 class Peer:
     def __init__(self, mode):
         self.mode = mode
+        self.tagged = mode in TAGGED_MODES
         self.counters = Counters()
         self.commands = queue.Queue()
         self.session_lock = threading.Lock()
@@ -212,8 +251,9 @@ class Peer:
             if not parts:
                 continue
             name = parts[0]
+            session_modes = SESSION_MODES
             if name == "SEND" and len(parts) == 3:
-                if self.mode in ("sv1", "sv12"):
+                if self.mode in session_modes:
                     try:
                         session = int(parts[1])
                         payload = bytes.fromhex(parts[2])
@@ -230,13 +270,20 @@ class Peer:
                     continue
                 self.commands.put(("SEND", (delivery_id, payload)))
             elif name == "PROBE" and len(parts) == 1:
-                if self.mode in ("sv1", "sv12"):
+                if self.mode in session_modes:
                     attempts, conns, dispositions, flows = \
                         self.counters.snapshot()
                     note(f"STATS attempts={attempts} conns={conns} "
                          f"dispositions={dispositions} flows={flows}")
                 else:
                     self.commands.put(("PROBE", None))
+            elif name == "SYNC" and len(parts) == 2 and self.tagged:
+                try:
+                    session = int(parts[1])
+                except ValueError:
+                    note(f"ERROR malformed SYNC {line.strip()}")
+                    continue
+                self._route_session_command(session, ("SYNC", None))
             elif name == "RESET" and len(parts) == 1:
                 self.commands.put(("RESET", None))
             else:
@@ -251,6 +298,14 @@ class Peer:
             delivery_id = self.session_next_ids.get(session, 0)
             self.session_next_ids[session] = delivery_id + 1
         commands.put(("SEND", (delivery_id, payload)))
+
+    def _route_session_command(self, session, command):
+        with self.session_lock:
+            commands = self.session_commands.get(session)
+        if commands is None:
+            note(f"ERROR session {session} is not connected")
+            return
+        commands.put(command)
 
     def _accept_loop(self):
         self.listener.settimeout(0.2)
@@ -276,6 +331,8 @@ class Peer:
             close_quietly(sock)
             return
         conn = A1.Conn(stream)
+        conn.receiver_dispositions = []
+        conn.barrier_index = 0
         try:
             conn_id = self._handshake(conn)
             if conn_id is None:
@@ -305,6 +362,9 @@ class Peer:
             return None
         stream.sendall(A1.frame(0, A1.begin_body(
             0, SESSION_INCOMING_WINDOW, SESSION_OUTGOING_WINDOW)))
+        tagged = self.tagged
+        conns = self.counters.connected() if tagged else None
+        suffix = f" conn={conns}" if tagged else ""
         for _ in range(2):
             attached = conn.read_frame()
             if attached is None or attached["name"] != "attach":
@@ -314,7 +374,7 @@ class Peer:
             name = A1.text_of(A1.field(fields, 1))
             handle = A1.int_of(A1.field(fields, 2))
             role = A1.bool_of(A1.field(fields, 3))
-            note(f"ATTACH {name} {handle} {'true' if role else 'false'}")
+            note(f"ATTACH {name} {handle} {'true' if role else 'false'}{suffix}")
         stream.sendall(A1.frame(0, A1.attach_body(
             "receive", PEER_SENDER_HANDLE, False,
             PEER_SENDER_INITIAL_DELIVERY_COUNT)))
@@ -323,8 +383,9 @@ class Peer:
         stream.sendall(A1.frame(0, A1.flow_body(
             0, SESSION_INCOMING_WINDOW, 0, SESSION_OUTGOING_WINDOW,
             PEER_RECEIVER_HANDLE, 0, PEER_SENDER_CREDIT)))
-        conns = self.counters.connected()
-        if self.mode in ("sv1", "sv12"):
+        if not tagged:
+            conns = self.counters.connected()
+        if self.mode in SESSION_MODES:
             with self.session_lock:
                 self.session_commands[conns] = queue.Queue()
                 self.session_next_ids[conns] = 0
@@ -335,7 +396,7 @@ class Peer:
 
     def _poll(self, conn, conn_id=None):
         commands = self.commands
-        if self.mode in ("sv1", "sv12") and conn_id is not None:
+        if self.mode in SESSION_MODES and conn_id is not None:
             with self.session_lock:
                 commands = self.session_commands.get(conn_id, self.commands)
         try:
@@ -353,15 +414,16 @@ class Peer:
             return ("eof", None)
         return ("idle", None)
 
-    def _send_inbound(self, stream, delivery_id, payload):
+    def _send_inbound(self, stream, delivery_id, payload, conn_id=None):
         tag = delivery_id.to_bytes(4, "big")
         stream.sendall(A1.frame(
             0, A1.transfer_body(
                 PEER_SENDER_HANDLE, delivery_id, tag, False),
             A1.data_message(payload)))
-        note(f"INBOUND {delivery_id} {tag.hex()} {payload.hex()}")
+        suffix = f" conn={conn_id}" if self.tagged and conn_id is not None else ""
+        note(f"INBOUND {delivery_id} {tag.hex()} {payload.hex()}{suffix}")
 
-    def _report_flow(self, conn, fr, counters):
+    def _report_flow(self, conn, fr, counters, conn_id=None):
         fields = fr["fields"]
         handle = A1.int_of(A1.field(fields, 5))
         delivery_count = A1.int_of(A1.field(fields, 6))
@@ -369,11 +431,12 @@ class Peer:
         drain = A1.bool_of(A1.field(fields, 9))
         drain_text = "-" if drain is None else ("true" if drain else "false")
         shown = lambda value: "-" if value is None else str(value)
+        suffix = f" conn={conn_id}" if self.tagged and conn_id is not None else ""
         note(f"FLOW_SENT {shown(handle)} {shown(delivery_count)} "
-             f"{shown(link_credit)} {drain_text}")
+             f"{shown(link_credit)} {drain_text}{suffix}")
         counters.flow_parsed()
 
-    def _report_disposition(self, conn, fr, counters):
+    def _report_disposition(self, conn, fr, counters, conn_id=None):
         fields = fr["fields"]
         role = A1.role_token(A1.field(fields, 1))
         first = A1.int_of(A1.field(fields, 2))
@@ -382,9 +445,32 @@ class Peer:
         state = state_word(A1.field(fields, 5))
         shown = lambda value: "-" if value is None else str(value)
         settled_text = "-" if settled is None else ("true" if settled else "false")
+        suffix = f" conn={conn_id}" if self.tagged and conn_id is not None else ""
         note(f"P1_DISPOSITION role={role} first={shown(first)} "
-             f"last={shown(last)} settled={settled_text} state={state}")
+             f"last={shown(last)} settled={settled_text} state={state}{suffix}")
         counters.disposition_parsed()
+        if role == "receiver":
+            conn.receiver_dispositions.append(
+                (role, shown(first), shown(last), settled_text, state))
+
+    def _send_barrier_disposition(self, conn, conn_id, delivery_id):
+        items = [A1.enc_bool(True), A1.enc_uint(delivery_id),
+                 A1.enc_uint(delivery_id), A1.enc_bool(True),
+                 A1.accepted_state()]
+        conn.stream.sendall(A1.frame(0, A1.disposition_body_items(items)))
+        note(f"DISPOSITION_SENT role=receiver first={delivery_id} "
+             f"last={delivery_id} settled=true state=described:36:list:0 "
+             f"conn={conn_id}")
+
+    def _report_barrier_transfer(self, conn, conn_id, parsed):
+        index = conn.barrier_index
+        dispositions = conn.receiver_dispositions
+        entries = "-" if not dispositions else "|".join(
+            f"{role}:{first}:{last}:{settled}:{state}"
+            for role, first, last, settled, state in dispositions)
+        self._send_barrier_disposition(conn, conn_id, parsed["delivery_id"])
+        note(f"BARRIER {index} count={len(dispositions)} entries={entries}")
+        conn.barrier_index = index + 1
 
     def _reset(self, stream):
         try:
@@ -397,9 +483,9 @@ class Peer:
     def _observe_frame(self, conn, conn_id, fr, counters):
         performative = fr["name"]
         if performative == "flow":
-            self._report_flow(conn, fr, counters)
+            self._report_flow(conn, fr, counters, conn_id)
         elif performative == "disposition":
-            self._report_disposition(conn, fr, counters)
+            self._report_disposition(conn, fr, counters, conn_id)
         elif performative == "transfer":
             parsed = A1.report_transfer(conn, fr)
             if self.mode == "sv12" and parsed is not None:
@@ -407,6 +493,8 @@ class Peer:
                 A1.send_peer_disposition(
                     conn, True, delivery_id, delivery_id, True,
                     A1.accepted_state())
+            elif self.mode == "sv7" and parsed is not None:
+                self._report_barrier_transfer(conn, conn_id, parsed)
         elif performative == "close":
             dispositions, flows = counters.snapshot()
             note(f"CLOSE_RECEIVED conn={conn_id} "
@@ -444,12 +532,17 @@ class Peer:
                 name, payload = value
                 if name == "SEND":
                     delivery_id, octets = payload
-                    self._send_inbound(stream, delivery_id, octets)
+                    self._send_inbound(stream, delivery_id, octets, conn_id)
                 elif name == "PROBE":
                     attempts, conns, dispositions, flows = \
                         self.counters.snapshot()
                     note(f"STATS attempts={attempts} conns={conns} "
                          f"dispositions={dispositions} flows={flows}")
+                elif name == "SYNC":
+                    self._drain_available(conn, conn_id, counters)
+                    dispositions, flows = counters.snapshot()
+                    note(f"SYNCED conn={conn_id} dispositions={dispositions} "
+                         f"flows={flows}")
                 elif name == "RESET":
                     self._drain_available(conn, conn_id, counters)
                     dispositions, flows = counters.snapshot()
@@ -462,7 +555,8 @@ class Peer:
                 return
 
 
-MODES = ("sv13", "sv13b", "sv11", "sv1", "sv12")
+MODES = ("sv13", "sv13b", "sv11", "sv1", "sv12", "sv2", "sv3", "sv4",
+         "sv5", "sv6", "sv7")
 
 
 def main(argv):

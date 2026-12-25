@@ -216,20 +216,37 @@ private def parseBoolToken (s : String) : Option Bool :=
   else if s == "false" then some false
   else none
 
-private def parseInboundLine (line : String) :
-    Option (Nat × ByteArray × ByteArray) :=
+private def parseConnToken (s : String) : Option Nat :=
+  match parseKV s with
+  | some ("conn", v) => v.toNat?
+  | _ => none
+
+private def parseInboundLineTagged (line : String) :
+    Option (Option Nat × Nat × ByteArray × ByteArray) :=
   match afterWord "INBOUND" line with
   | some [idS, tagS, dataS] => do
       let id ← idS.toNat?
       let tag ← hexDecode tagS
       let data ← hexDecode dataS
-      pure (id, tag, data)
+      pure (none, id, tag, data)
+  | some [idS, tagS, dataS, connTok] => do
+      let id ← idS.toNat?
+      let tag ← hexDecode tagS
+      let data ← hexDecode dataS
+      pure (parseConnToken connTok, id, tag, data)
   | _ => none
+
+private def parseInboundLine (line : String) :
+    Option (Nat × ByteArray × ByteArray) :=
+  match parseInboundLineTagged line with
+  | some (_, id, tag, data) => some (id, tag, data)
+  | none => none
 
 private structure AttachInfo where
   name : String
   handle : Nat
   role : Bool
+  conn : Option Nat := none
 
 private def parseAttachLine (line : String) : Option AttachInfo :=
   match afterWord "ATTACH" line with
@@ -237,6 +254,11 @@ private def parseAttachLine (line : String) : Option AttachInfo :=
       let handle ← hs.toNat?
       let role ← parseBoolToken roleS
       pure { name := name, handle := handle, role := role }
+  | some [name, hs, roleS, connTok] => do
+      let handle ← hs.toNat?
+      let role ← parseBoolToken roleS
+      pure { name := name, handle := handle, role := role,
+             conn := parseConnToken connTok }
   | _ => none
 
 private structure FlowInfo where
@@ -244,21 +266,27 @@ private structure FlowInfo where
   deliveryCount : Nat
   linkCredit : Nat
   drain : Option Bool
+  conn : Option Nat := none
+
+private def parseFlowFields (hS dcS lcS drainS : String) (conn : Option Nat) :
+    Option FlowInfo := do
+  let handle ← hS.toNat?
+  let deliveryCount ← dcS.toNat?
+  let linkCredit ← lcS.toNat?
+  let drain ←
+    match drainS with
+    | "-" => some none
+    | "true" => some (some true)
+    | "false" => some (some false)
+    | _ => none
+  pure { handle := handle, deliveryCount := deliveryCount,
+         linkCredit := linkCredit, drain := drain, conn := conn }
 
 private def parseFlowSentLine (line : String) : Option FlowInfo :=
   match afterWord "FLOW_SENT" line with
-  | some [hS, dcS, lcS, drainS] => do
-      let handle ← hS.toNat?
-      let deliveryCount ← dcS.toNat?
-      let linkCredit ← lcS.toNat?
-      let drain ←
-        match drainS with
-        | "-" => some none
-        | "true" => some (some true)
-        | "false" => some (some false)
-        | _ => none
-      pure { handle := handle, deliveryCount := deliveryCount,
-             linkCredit := linkCredit, drain := drain }
+  | some [hS, dcS, lcS, drainS] => parseFlowFields hS dcS lcS drainS none
+  | some [hS, dcS, lcS, drainS, connTok] =>
+      parseFlowFields hS dcS lcS drainS (parseConnToken connTok)
   | _ => none
 
 private structure DispInfo where
@@ -267,6 +295,8 @@ private structure DispInfo where
   last : Nat
   settled : Bool
   state : String
+  conn : Option Nat := none
+deriving Repr
 
 private def parseDispositionLine (line : String) : Option DispInfo :=
   let kvs := kvsAfter "P1_DISPOSITION" line
@@ -277,7 +307,8 @@ private def parseDispositionLine (line : String) : Option DispInfo :=
       let last ← lastS.toNat?
       let settled ← parseBoolToken settledS
       pure { role := role, first := first, last := last,
-             settled := settled, state := state }
+             settled := settled, state := state,
+             conn := (kv? kvs "conn").bind String.toNat? }
   | _, _, _, _, _ => none
 
 private structure CloseCounts where
@@ -301,6 +332,9 @@ private def parseCloseReceivedLine (line : String) : Option CloseCounts :=
 private def parseResetDoneLine (line : String) : Option CloseCounts :=
   parseConnCounts "RESET_DONE" line
 
+private def parseSyncedLine (line : String) : Option CloseCounts :=
+  parseConnCounts "SYNCED" line
+
 private def parseDispositionFor (word : String) (line : String) : Option DispInfo :=
   let kvs := kvsAfter word line
   match kv? kvs "role", kv? kvs "first", kv? kvs "last",
@@ -310,7 +344,8 @@ private def parseDispositionFor (word : String) (line : String) : Option DispInf
       let last ← lastS.toNat?
       let settled ← parseBoolToken settledS
       pure { role := role, first := first, last := last,
-             settled := settled, state := state }
+             settled := settled, state := state,
+             conn := (kv? kvs "conn").bind String.toNat? }
   | _, _, _, _, _ => none
 
 private def parseDispositionSentLine (line : String) : Option DispInfo :=
@@ -326,6 +361,42 @@ private def parseOutboundLine (line : String) :
       let data ← hexDecode dataS
       let others ← othersS.toNat?
       pure (id, tag, fmt, data, others)
+  | _ => none
+
+private structure BarrierInfo where
+  index : Nat
+  count : Nat
+  entries : List DispInfo
+
+private def parseBarrierEntry (s : String) : Option DispInfo :=
+  match s.splitOn ":" with
+  | [role, firstS, lastS, settledS, state] => do
+      let first ← firstS.toNat?
+      let last ← lastS.toNat?
+      let settled ← parseBoolToken settledS
+      pure { role := role, first := first, last := last,
+             settled := settled, state := state }
+  | _ => none
+
+private def parseBarrierLine (line : String) : Option BarrierInfo :=
+  match afterWord "BARRIER" line with
+  | some [idxS, countTok, entriesTok] => do
+      let index ← idxS.toNat?
+      let countV ←
+        match parseKV countTok with
+        | some ("count", v) => some v
+        | _ => none
+      let count ← countV.toNat?
+      let entriesV ←
+        match parseKV entriesTok with
+        | some ("entries", v) => some v
+        | _ => none
+      let entries ←
+        if entriesV == "-" then
+          pure ([] : List DispInfo)
+        else
+          (entriesV.splitOn "|").mapM parseBarrierEntry
+      pure { index := index, count := count, entries := entries }
   | _ => none
 
 private def parseConnectLine (line : String) : Option Nat :=
@@ -687,17 +758,194 @@ private def requireFlow (f : FlowInfo) (handle deliveryCount linkCredit : Nat)
   require (f.drain == drain)
     s!"{what}: Flow drain flag {repr f.drain} differs from {repr drain}"
 
-/-! ## Host helpers for SV1 and SV12 -/
+private def requireFlowOnConn (f : FlowInfo) (conn handle deliveryCount
+    linkCredit : Nat) (drain : Option Bool) (what : String) : EA Unit := do
+  require (f.conn == some conn)
+    s!"{what}: Flow conn {repr f.conn} differs from session {conn}"
+  requireFlow f handle deliveryCount linkCredit drain what
 
-private def captureHost {α : Type} (a : LeanIn.Task.EAsync HError α) :
-    EA (Except HError α) :=
-  LeanIn.Task.EAsync.ofAsync a
+private def channelRelease {α : Type} (ch : LeanIn.Task.Sync.Channel α)
+    (v : α) : EA Unit := do
+  let r ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.send ch v)
+  match r with
+  | .sent => pure ()
+  | other => failSetup s!"release channel send returned {repr other}"
+
+private def channelRecv {α : Type} (ch : LeanIn.Task.Sync.Channel α) : EA α := do
+  let r ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv ch)
+  match r with
+  | .value v => pure v
+  | .closed => failSetup "channel recv returned closed"
+  | .empty => failSetup "channel recv returned empty"
+
+private def expectInboundTagged (p : Peer) (conn id : Nat) (tag payload : ByteArray)
+    (what : String) : EA Unit := do
+  let line ← peerLine p "INBOUND"
+  let (inConn, inId, inTag, inData) ←
+    optionSetup (parseInboundLineTagged line) s!"{what}: malformed INBOUND line: {line}"
+  requireSetup (inConn == some conn && inId == id && inTag == tag && inData == payload)
+    s!"{what}: peer INBOUND fixture differs: {line}"
+
+private structure SessionInit where
+  conn : Nat
+  receiverHandle : Nat
+  initialFlow : FlowInfo
+
+private partial def awaitSessionInitsGo (p : Peer) (target : Nat)
+    (handles : List (Nat × Nat)) (flows : List (Nat × FlowInfo)) :
+    EA (List SessionInit) := do
+  let conns := (flows.map (fun pair => pair.1)).eraseDups
+  if conns.length >= target then
+    flows.mapM (fun pair =>
+      match handles.find? (fun h => h.1 == pair.1) with
+      | some (conn, handle) =>
+          pure { conn := conn, receiverHandle := handle, initialFlow := pair.2 }
+      | none => failSetup s!"session {pair.1} reported a Flow without a receiver ATTACH")
+  else do
+    let line ← peerLine p "session initialization"
+    if line.startsWith "ATTACH " then
+      let a ← optionSetup (parseAttachLine line) s!"malformed ATTACH line: {line}"
+      let conn ← optionSetup a.conn s!"tagged ATTACH line lacks conn: {line}"
+      if a.role then
+        awaitSessionInitsGo p target
+          ((conn, a.handle) :: handles.filter (fun h => h.1 != conn)) flows
+      else
+        awaitSessionInitsGo p target handles flows
+    else if line.startsWith "CONNECT " then
+      awaitSessionInitsGo p target handles flows
+    else if line.startsWith "FLOW_SENT " then
+      let f ← optionSetup (parseFlowSentLine line) s!"malformed FLOW_SENT line: {line}"
+      let conn ← optionSetup f.conn s!"tagged FLOW_SENT line lacks conn: {line}"
+      awaitSessionInitsGo p target handles
+        ((conn, f) :: flows.filter (fun pair => pair.1 != conn))
+    else
+      failSetup s!"expected session initialization line, got '{line.take 160}'"
+
+private def awaitSessionInits (p : Peer) (target : Nat) : EA (List SessionInit) :=
+  awaitSessionInitsGo p target [] []
+
+private structure ExpectedSettlement where
+  conn : Nat
+  deliveryId : Nat
+  deliveryCount : Nat
+  linkCredit : Nat
+  handle : Nat
+
+private structure SettlementProgress where
+  expected : ExpectedSettlement
+  gotDisp : Bool := false
+  gotFlow : Bool := false
+
+private def settlementDone (ps : List SettlementProgress) : Bool :=
+  ps.all (fun p => p.gotDisp && p.gotFlow)
+
+private partial def markDisposition (ps : List SettlementProgress)
+    (d : DispInfo) (what : String) : EA (List SettlementProgress) := do
+  let conn ← optionSetup d.conn s!"{what}: disposition line lacks conn"
+  let rec go (xs : List SettlementProgress) : EA (List SettlementProgress) :=
+    match xs with
+    | [] =>
+        failAssert s!"{what}: disposition for unannounced session {conn}: role={d.role} first={d.first} last={d.last}"
+    | p :: rest =>
+        if p.expected.conn == conn then do
+          require (!p.gotDisp)
+            s!"{what}: duplicate disposition for session {conn} delivery {p.expected.deliveryId}"
+          require (d.role == "receiver" && d.first == p.expected.deliveryId &&
+              d.last == p.expected.deliveryId && d.settled && d.state == "accepted")
+            s!"{what}: accepted disposition differs for session {conn} delivery {p.expected.deliveryId}: role={d.role} first={d.first} last={d.last} settled={d.settled} state={d.state}"
+          pure ({ p with gotDisp := true } :: rest)
+        else do
+          let rest' ← go rest
+          pure (p :: rest')
+  go ps
+
+private partial def markFlow (ps : List SettlementProgress)
+    (f : FlowInfo) (what : String) : EA (List SettlementProgress) := do
+  let conn ← optionSetup f.conn s!"{what}: Flow line lacks conn"
+  let rec go (xs : List SettlementProgress) : EA (List SettlementProgress) :=
+    match xs with
+    | [] =>
+        failAssert s!"{what}: Flow for unannounced session {conn}: handle={f.handle} delivery-count={f.deliveryCount} link-credit={f.linkCredit}"
+    | p :: rest =>
+        if p.expected.conn == conn then do
+          require (!p.gotFlow)
+            s!"{what}: duplicate Flow for session {conn} delivery {p.expected.deliveryId}"
+          require (f.handle == p.expected.handle &&
+              f.deliveryCount == p.expected.deliveryCount &&
+              f.linkCredit == p.expected.linkCredit && f.drain != some true)
+            s!"{what}: replenishing Flow differs for session {conn} delivery {p.expected.deliveryId}: handle={f.handle} delivery-count={f.deliveryCount} link-credit={f.linkCredit} drain={repr f.drain}, expected handle={p.expected.handle} delivery-count={p.expected.deliveryCount} link-credit={p.expected.linkCredit} not-draining"
+          pure ({ p with gotFlow := true } :: rest)
+        else do
+          let rest' ← go rest
+          pure (p :: rest')
+  go ps
+
+private partial def awaitSettlementsGo (p : Peer) (ps : List SettlementProgress)
+    (what : String) : EA Unit := do
+  if settlementDone ps then pure ()
+  else do
+    let line ← peerLine p what
+    if line.startsWith "P1_DISPOSITION " then
+      let d ← optionSetup (parseDispositionLine line)
+        s!"{what}: malformed P1_DISPOSITION line: {line}"
+      let ps' ← markDisposition ps d what
+      awaitSettlementsGo p ps' what
+    else if line.startsWith "FLOW_SENT " then
+      let f ← optionSetup (parseFlowSentLine line)
+        s!"{what}: malformed FLOW_SENT line: {line}"
+      let ps' ← markFlow ps f what
+      awaitSettlementsGo p ps' what
+    else
+      failAssert s!"{what}: expected a disposition or Flow line, got '{line.take 160}'"
+
+private def awaitSettlements (p : Peer) (expected : List ExpectedSettlement)
+    (what : String) : EA Unit :=
+  awaitSettlementsGo p (expected.map (fun e => ({ expected := e } : SettlementProgress))) what
+
+private partial def awaitClosesGo (p : Peer)
+    (remaining : List (Nat × Nat × Nat)) (what : String) : EA Unit := do
+  match remaining with
+  | [] => pure ()
+  | _ =>
+      let line ← peerLine p what
+      if line.startsWith "CLOSE_RECEIVED " then
+        let c ← optionSetup (parseCloseReceivedLine line)
+          s!"{what}: malformed CLOSE_RECEIVED line: {line}"
+        match remaining.find? (fun r => r.1 == c.conn) with
+        | some (_, expD, expF) =>
+            require (c.dispositions == expD)
+              s!"{what}: CLOSE_RECEIVED conn {c.conn} dispositions={c.dispositions} differs from {expD}"
+            require (c.flows == expF)
+              s!"{what}: CLOSE_RECEIVED conn {c.conn} flows={c.flows} differs from {expF}"
+            awaitClosesGo p (remaining.filter (fun r => r.1 != c.conn)) what
+        | none =>
+            failAssert s!"{what}: unexpected CLOSE_RECEIVED for conn {c.conn}: {line}"
+      else if line.startsWith "P1_DISPOSITION " || line.startsWith "FLOW_SENT " then
+        failAssert s!"{what}: unexpected extra frame after settlement: {line}"
+      else
+        failSetup s!"{what}: expected CLOSE_RECEIVED, got '{line.take 160}'"
+
+private def awaitCloses (p : Peer) (expected : List (Nat × Nat × Nat))
+    (what : String) : EA Unit :=
+  awaitClosesGo p expected what
 
 private def expectHostOk {α : Type} (res : Except HError α)
     (what : String) : EA α :=
   match res with
   | .ok v => pure v
   | .error err => failAssert s!"{what} returned {repr err}"
+
+private def expectCloseRows (res : Except HError (List HAccountingRow))
+    (names : List String) (what : String) : EA Unit := do
+  let rows ← expectHostOk res what
+  require (rows.map (fun r => r.source) == names)
+    s!"{what}: rows are {repr (rows.map (fun r => r.source))}, expected {repr names}"
+
+/-! ## Host helpers for SV1 and SV12 -/
+
+private def captureHost {α : Type} (a : LeanIn.Task.EAsync HError α) :
+    EA (Except HError α) :=
+  LeanIn.Task.EAsync.ofAsync a
 
 private def captureIn {ε₁ ε₂ α : Type} (a : LeanIn.Task.EAsync ε₁ α) :
     LeanIn.Task.EAsync ε₂ (Except ε₁ α) :=
@@ -837,6 +1085,915 @@ private def scenarioSV1 (_e : Exec) (p : Peer) : EA Unit := do
   match ← captureHost (AmqpLeanIn.Host.close host) with
   | .ok _ => pure ()
   | .error err => failSetup s!"SV1 Host.close failed: {repr err}"
+
+/-! ## SV2 — host-wide concurrency is bounded and handlers run on worker carriers -/
+
+private structure S2Slot where
+  prepareTid : Option UInt64 := none
+  prepareCount : Nat := 0
+  entrySeen : Bool := false
+  exited : Bool := false
+  handlerTid : UInt64 := 0
+  payload : ByteArray := ByteArray.empty
+  entryOrder : Nat := 0
+  exitOrder : Nat := 0
+
+private structure S2State where
+  a : S2Slot := {}
+  b : S2Slot := {}
+  active : Nat := 0
+  maxActive : Nat := 0
+  nextOrder : Nat := 0
+
+private def S2State.withSlot (st : S2State) (source : String)
+    (f : S2Slot → S2Slot) : S2State :=
+  if source == "A" then { st with a := f st.a } else { st with b := f st.b }
+
+private def scenarioSV2 (_e : Exec) (p : Peer) : EA Unit := do
+  let port ← peerPort p
+  let clockA ← ioA Runtime.HarnessClock.new
+  let clockB ← ioA Runtime.HarnessClock.new
+  let mutex ← ioA (Std.Mutex.new ({} : S2State))
+  let releaseA ← ioA (LeanIn.Task.Sync.Channel.new Unit 1)
+  let releaseB ← ioA (LeanIn.Task.Sync.Channel.new Unit 1)
+  let prepFor (source : String) : SSupervisor → LeanIn.Task.EAsync ClientError Unit :=
+    fun _ => do
+      let tid ← ioClient (IO.getTID : IO UInt64)
+      ioClient (mutex.atomically do
+        let st ← get
+        set (st.withSlot source (fun s =>
+          { s with prepareTid := some tid, prepareCount := s.prepareCount + 1 }))
+        pure ())
+  let handlerFor (source : String)
+      (release : LeanIn.Task.Sync.Channel Unit) : SvcHandler := fun message => do
+    let tid ← ioClient (IO.getTID : IO UInt64)
+    let payload ←
+      match messageData? message with
+      | some data => pure data
+      | none =>
+          throw (.protocol "amqp:internal-error" "unsupported"
+            "handler message is not one Data section")
+    ioClient (mutex.atomically do
+      let st ← get
+      let order := st.nextOrder
+      let st1 := st.withSlot source (fun s =>
+        { s with entrySeen := true, handlerTid := tid, payload := payload,
+                 entryOrder := order })
+      let active := st1.active + 1
+      set { st1 with
+        active := active
+        maxActive := max st1.maxActive active
+        nextOrder := order + 1 }
+      pure ())
+    let r ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv release)
+    match r with
+    | .value () => pure ()
+    | other =>
+        throw (.protocol "amqp:internal-error" "unsupported"
+          s!"release channel closed: {repr other}")
+    ioClient (mutex.atomically do
+      let st ← get
+      let order := st.nextOrder
+      let st1 := st.withSlot source (fun s =>
+        { s with exited := true, exitOrder := order })
+      set { st1 with active := st1.active - 1, nextOrder := order + 1 }
+      pure ())
+  let sourceA : SvcSource :=
+    { name := "A", host := "localhost", port := port.toUInt16,
+      clock := clockA, handler := handlerFor "A" releaseA, prepare := prepFor "A" }
+  let sourceB : SvcSource :=
+    { name := "B", host := "localhost", port := port.toUInt16,
+      clock := clockB, handler := handlerFor "B" releaseB, prepare := prepFor "B" }
+  let opts : SvcOptions :=
+    { caFile := some "../channel/fixtures/trusted-ca.pem", concurrency := 1 }
+  let host ← expectHostOk
+    (← captureHost (AmqpLeanIn.Host.start [sourceA, sourceB] opts))
+    "SV2 Host.start"
+
+  let inits ← awaitSessionInits p 2
+  let initA ← optionSetup (inits.find? (fun i => i.conn == 1))
+    "SV2 session 1 (source A) did not initialize"
+  let initB ← optionSetup (inits.find? (fun i => i.conn == 2))
+    "SV2 session 2 (source B) did not initialize"
+  let st0 ← ioA (mutex.atomically do pure (← get))
+  let prepA ← optionSetup st0.a.prepareTid "SV2 source A prepare recorded no owner-lane TID"
+  let prepB ← optionSetup st0.b.prepareTid "SV2 source B prepare recorded no owner-lane TID"
+  require (st0.a.prepareCount == 1 && st0.b.prepareCount == 1)
+    s!"SV2 prepare counts differ: A={st0.a.prepareCount} B={st0.b.prepareCount}"
+
+  pSendLine p s!"SEND 1 {toHex msgD0}"
+  expectInboundTagged p 1 0 (be32Tag 0) msgD0 "SV2 A inbound 0"
+  waitOption 30000 "SV2 handler A entry" (mutex.atomically do
+    let st ← get
+    pure (if st.a.entrySeen then some () else none))
+
+  pSendLine p s!"SEND 2 {toHex msgD1}"
+  expectInboundTagged p 2 0 (be32Tag 0) msgD1 "SV2 B inbound 0"
+  let _ ← waitAccounting host 30000 "SV2 B delivery receipt barrier" (fun rows =>
+    match rows with
+    | [_, rowB] =>
+        rowB.source == "B" &&
+        rowB.accounting.receivedUnsettled.any
+          (fun e => entryMatches e 1 0 (be32Tag 0) none)
+    | _ => false)
+
+  let st1 ← ioA (mutex.atomically do pure (← get))
+  require (st1.a.entrySeen && !st1.a.exited)
+    s!"SV2 held source A state differs: entry={st1.a.entrySeen} exited={st1.a.exited}"
+  require (!st1.b.entrySeen)
+    "SV2 handler B entered while handler A was still held under concurrency 1"
+  require (st1.active == 1 && st1.maxActive == 1)
+    s!"SV2 active/maxActive at receipt barrier differ: active={st1.active} maxActive={st1.maxActive}"
+
+  channelRelease releaseA ()
+  waitOption 30000 "SV2 handler B entry after releasing A" (mutex.atomically do
+    let st ← get
+    pure (if st.b.entrySeen then some () else none))
+  let st2 ← ioA (mutex.atomically do pure (← get))
+  require (st2.a.exited && st2.b.entrySeen && !st2.b.exited)
+    s!"SV2 state after releasing A differs: A.exited={st2.a.exited} B.entrySeen={st2.b.entrySeen} B.exited={st2.b.exited}"
+  require (st2.a.exitOrder < st2.b.entryOrder)
+    s!"SV2 handler B entered (order {st2.b.entryOrder}) before A exited (order {st2.a.exitOrder})"
+  require (st2.active == 1 && st2.maxActive == 1)
+    s!"SV2 active/maxActive after B entry differ: active={st2.active} maxActive={st2.maxActive}"
+
+  channelRelease releaseB ()
+  waitOption 30000 "SV2 handler B exit" (mutex.atomically do
+    let st ← get
+    pure (if st.b.exited then some () else none))
+  let st3 ← ioA (mutex.atomically do pure (← get))
+  require (st3.active == 0 && st3.maxActive == 1)
+    s!"SV2 active/maxActive after completion differ: active={st3.active} maxActive={st3.maxActive}"
+  require (st3.a.handlerTid != prepA)
+    s!"SV2 handler A TID {st3.a.handlerTid} equals source A owner-lane TID {prepA}"
+  require (st3.a.handlerTid != prepB)
+    s!"SV2 handler A TID {st3.a.handlerTid} equals source B owner-lane TID {prepB}"
+  require (st3.b.handlerTid != prepB)
+    s!"SV2 handler B TID {st3.b.handlerTid} equals source B owner-lane TID {prepB}"
+  require (st3.b.handlerTid != prepA)
+    s!"SV2 handler B TID {st3.b.handlerTid} equals source A owner-lane TID {prepA}"
+  require (st3.a.payload == msgD0 && st3.b.payload == msgD1)
+    "SV2 handler payloads differ from the fixed inbound payloads"
+  require (st3.a.entryOrder < st3.a.exitOrder &&
+      st3.a.exitOrder < st3.b.entryOrder && st3.b.entryOrder < st3.b.exitOrder)
+    s!"SV2 handler order differs: A[{st3.a.entryOrder},{st3.a.exitOrder}] B[{st3.b.entryOrder},{st3.b.exitOrder}]"
+
+  awaitSettlements p [
+    { conn := 1, deliveryId := 0, deliveryCount := 1, linkCredit := 1,
+      handle := initA.receiverHandle },
+    { conn := 2, deliveryId := 0, deliveryCount := 1, linkCredit := 1,
+      handle := initB.receiverHandle }
+  ] "SV2 settlement"
+  let settledRows ← waitAccounting host 30000 "SV2 settled accounting" (fun rows =>
+    match rows with
+    | [rowA, rowB] =>
+        rowA.source == "A" && rowB.source == "B" &&
+        rowA.accounting.settled.isEmpty &&
+        rowA.accounting.outstanding.isEmpty &&
+        rowA.accounting.receivedUnsettled.isEmpty &&
+        rowB.accounting.settled.isEmpty &&
+        rowB.accounting.outstanding.isEmpty &&
+        rowB.accounting.receivedUnsettled.isEmpty
+    | _ => false)
+  match settledRows with
+  | [rowA, rowB] =>
+      require (rowA.source == "A" && rowB.source == "B")
+        s!"SV2 settled accounting row names differ: {repr ([rowA.source, rowB.source])}"
+      require (rowA.accounting.settled.isEmpty &&
+          rowA.accounting.outstanding.isEmpty &&
+          rowA.accounting.receivedUnsettled.isEmpty)
+        s!"SV2 row A ledgers are not empty after settlement: {repr rowA.accounting}"
+      require (rowB.accounting.settled.isEmpty &&
+          rowB.accounting.outstanding.isEmpty &&
+          rowB.accounting.receivedUnsettled.isEmpty)
+        s!"SV2 row B ledgers are not empty after settlement: {repr rowB.accounting}"
+  | _ => failAssert s!"SV2 expected rows A then B after settlement, got {repr (settledRows.map (fun r => r.source))}"
+
+  pSendLine p "PROBE"
+  let stats ← awaitStats p
+  require (stats.conns == 2 && stats.attempts == 2)
+    s!"SV2 peer STATS attempts={stats.attempts} conns={stats.conns}, expected two sessions"
+  expectCloseRows (← captureHost (AmqpLeanIn.Host.close host)) ["A", "B"]
+    "SV2 Host.close"
+  awaitCloses p [(1, 1, 2), (2, 1, 2)] "SV2 close"
+
+/-! ## SV3 — host receiver credit is granted by window and released only at settlement -/
+
+private structure S3Slot where
+  entryCount : Nat := 0
+  exitCount : Nat := 0
+  handlerTid : UInt64 := 0
+  payload : ByteArray := ByteArray.empty
+
+private def scenarioSV3 (_e : Exec) (p : Peer) : EA Unit := do
+  let port ← peerPort p
+  let clock ← ioA Runtime.HarnessClock.new
+  let mutex ← ioA (Std.Mutex.new ({} : S3Slot))
+  let release ← ioA (LeanIn.Task.Sync.Channel.new Unit 1)
+  let handler : SvcHandler := fun message => do
+    let tid ← ioClient (IO.getTID : IO UInt64)
+    let payload ←
+      match messageData? message with
+      | some data => pure data
+      | none =>
+          throw (.protocol "amqp:internal-error" "unsupported"
+            "handler message is not one Data section")
+    ioClient (mutex.atomically do
+      let st ← get
+      set { st with
+        entryCount := st.entryCount + 1
+        handlerTid := tid
+        payload := payload }
+      pure ())
+    let r ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv release)
+    match r with
+    | .value () => pure ()
+    | other =>
+        throw (.protocol "amqp:internal-error" "unsupported"
+          s!"release channel closed: {repr other}")
+    ioClient (mutex.atomically do
+      let st ← get
+      set { st with exitCount := st.exitCount + 1 }
+      pure ())
+  let source : SvcSource :=
+    { name := "A", host := "localhost", port := port.toUInt16,
+      clock := clock, handler := handler }
+  let opts : SvcOptions :=
+    { caFile := some "../channel/fixtures/trusted-ca.pem", concurrency := 1 }
+  let host ← expectHostOk
+    (← captureHost (AmqpLeanIn.Host.start [source] opts))
+    "SV3 Host.start"
+
+  let receiverHandle ← expectAttaches p
+  expectPeerExact p "CONNECT 1"
+  let initial ← expectFlowSent p "SV3 initial Flow"
+  requireFlowOnConn initial 1 receiverHandle 0 1 none "SV3 initial Flow"
+
+  pSendLine p s!"SEND 1 {toHex msgD0}"
+  expectInboundTagged p 1 0 (be32Tag 0) msgD0 "SV3 inbound 0"
+  waitOption 30000 "SV3 handler entry 0" (mutex.atomically do
+    let st ← get
+    pure (if st.entryCount >= 1 then some () else none))
+  let _ ← waitAccounting host 30000 "SV3 delivery 0 received" (fun rows =>
+    match rows with
+    | [row] =>
+        row.source == "A" &&
+        row.accounting.receivedUnsettled.any
+          (fun e => entryMatches e 1 0 (be32Tag 0) none)
+    | _ => false)
+
+  pSendLine p "SYNC 1"
+  let syncLine ← peerLine p "SYNCED"
+  if !syncLine.startsWith "SYNCED " then
+    failAssert s!"SV3: receiver frame observed while handler held: '{syncLine.take 160}'"
+  let syncCounts ← optionSetup (parseSyncedLine syncLine)
+    s!"SV3 malformed SYNCED line: {syncLine}"
+  require (syncCounts.conn == 1 && syncCounts.dispositions == 0 &&
+      syncCounts.flows == 1)
+    s!"SV3 before release: conn={syncCounts.conn} dispositions={syncCounts.dispositions} flows={syncCounts.flows}, expected conn 1, no disposition, and only the initial Flow"
+
+  channelRelease release ()
+  waitOption 30000 "SV3 handler exit 0" (mutex.atomically do
+    let st ← get
+    pure (if st.exitCount >= 1 then some () else none))
+  awaitSettlements p
+    [{ conn := 1, deliveryId := 0, deliveryCount := 1, linkCredit := 1,
+       handle := receiverHandle }]
+    "SV3 settlement 0"
+
+  pSendLine p s!"SEND 1 {toHex msgD1}"
+  expectInboundTagged p 1 1 (be32Tag 1) msgD1 "SV3 inbound 1"
+  waitOption 30000 "SV3 handler entry 1" (mutex.atomically do
+    let st ← get
+    pure (if st.entryCount >= 2 then some () else none))
+  channelRelease release ()
+  waitOption 30000 "SV3 handler exit 1" (mutex.atomically do
+    let st ← get
+    pure (if st.exitCount >= 2 then some () else none))
+  awaitSettlements p
+    [{ conn := 1, deliveryId := 1, deliveryCount := 2, linkCredit := 1,
+       handle := receiverHandle }]
+    "SV3 settlement 1"
+
+  expectCloseRows (← captureHost (AmqpLeanIn.Host.close host)) ["A"]
+    "SV3 Host.close"
+  awaitCloses p [(1, 2, 3)] "SV3 close"
+
+/-! ## SV4 — one in-flight delivery per link with parallelism across links -/
+
+private structure S4Record where
+  tid : UInt64
+  payload : ByteArray
+  entryOrder : Nat
+  exitOrder : Option Nat := none
+
+private structure S4State where
+  prepareTidA : Option UInt64 := none
+  prepareTidB : Option UInt64 := none
+  prepareCountA : Nat := 0
+  prepareCountB : Nat := 0
+  recordsA : List S4Record := []
+  recordsB : List S4Record := []
+  active : Nat := 0
+  maxActive : Nat := 0
+  nextOrder : Nat := 0
+
+private def closeFirstExit (order : Nat) (xs : List S4Record) : List S4Record :=
+  match xs with
+  | [] => []
+  | r :: rest =>
+      if r.exitOrder.isNone then { r with exitOrder := some order } :: rest
+      else r :: closeFirstExit order rest
+
+private def scenarioSV4 (_e : Exec) (p : Peer) : EA Unit := do
+  let port ← peerPort p
+  let clockA ← ioA Runtime.HarnessClock.new
+  let clockB ← ioA Runtime.HarnessClock.new
+  let mutex ← ioA (Std.Mutex.new ({} : S4State))
+  let releaseA ← ioA (LeanIn.Task.Sync.Channel.new Unit 1)
+  let releaseB ← ioA (LeanIn.Task.Sync.Channel.new Unit 1)
+  let prepFor (source : String) : SSupervisor → LeanIn.Task.EAsync ClientError Unit :=
+    fun _ => do
+      let tid ← ioClient (IO.getTID : IO UInt64)
+      ioClient (mutex.atomically do
+        let st ← get
+        if source == "A" then
+          set { st with
+            prepareTidA := some tid
+            prepareCountA := st.prepareCountA + 1 }
+        else
+          set { st with
+            prepareTidB := some tid
+            prepareCountB := st.prepareCountB + 1 }
+        pure ())
+  let handlerFor (source : String)
+      (release : LeanIn.Task.Sync.Channel Unit) : SvcHandler := fun message => do
+    let tid ← ioClient (IO.getTID : IO UInt64)
+    let payload ←
+      match messageData? message with
+      | some data => pure data
+      | none =>
+          throw (.protocol "amqp:internal-error" "unsupported"
+            "handler message is not one Data section")
+    ioClient (mutex.atomically do
+      let st ← get
+      let order := st.nextOrder
+      let entry : S4Record :=
+        { tid := tid, payload := payload, entryOrder := order }
+      let st1 :=
+        if source == "A" then { st with recordsA := st.recordsA ++ [entry] }
+        else { st with recordsB := st.recordsB ++ [entry] }
+      let active := st1.active + 1
+      set { st1 with
+        active := active
+        maxActive := max st1.maxActive active
+        nextOrder := order + 1 }
+      pure ())
+    let r ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv release)
+    match r with
+    | .value () => pure ()
+    | other =>
+        throw (.protocol "amqp:internal-error" "unsupported"
+          s!"release channel closed: {repr other}")
+    ioClient (mutex.atomically do
+      let st ← get
+      let order := st.nextOrder
+      let st1 :=
+        if source == "A" then { st with recordsA := closeFirstExit order st.recordsA }
+        else { st with recordsB := closeFirstExit order st.recordsB }
+      set { st1 with active := st1.active - 1, nextOrder := order + 1 }
+      pure ())
+  let sourceA : SvcSource :=
+    { name := "A", host := "localhost", port := port.toUInt16,
+      clock := clockA, handler := handlerFor "A" releaseA, prepare := prepFor "A" }
+  let sourceB : SvcSource :=
+    { name := "B", host := "localhost", port := port.toUInt16,
+      clock := clockB, handler := handlerFor "B" releaseB, prepare := prepFor "B" }
+  let opts : SvcOptions :=
+    { caFile := some "../channel/fixtures/trusted-ca.pem", concurrency := 2 }
+  let host ← expectHostOk
+    (← captureHost (AmqpLeanIn.Host.start [sourceA, sourceB] opts))
+    "SV4 Host.start"
+
+  let inits ← awaitSessionInits p 2
+  let initA ← optionSetup (inits.find? (fun i => i.conn == 1))
+    "SV4 session 1 (source A) did not initialize"
+  let initB ← optionSetup (inits.find? (fun i => i.conn == 2))
+    "SV4 session 2 (source B) did not initialize"
+  let stPrep ← ioA (mutex.atomically do pure (← get))
+  let prepA ← optionSetup stPrep.prepareTidA
+    "SV4 source A prepare recorded no owner-lane TID"
+  let prepB ← optionSetup stPrep.prepareTidB
+    "SV4 source B prepare recorded no owner-lane TID"
+  require (stPrep.prepareCountA == 1 && stPrep.prepareCountB == 1)
+    s!"SV4 prepare counts differ: A={stPrep.prepareCountA} B={stPrep.prepareCountB}"
+
+  pSendLine p s!"SEND 1 {toHex msgD0}"
+  expectInboundTagged p 1 0 (be32Tag 0) msgD0 "SV4 A inbound 0"
+  pSendLine p s!"SEND 2 {toHex msgD1}"
+  expectInboundTagged p 2 0 (be32Tag 0) msgD1 "SV4 B inbound 0"
+  waitOption 30000 "SV4 A0 and B0 handler entries" (mutex.atomically do
+    let st ← get
+    pure (if st.recordsA.length >= 1 && st.recordsB.length >= 1 then some () else none))
+
+  let st1 ← ioA (mutex.atomically do pure (← get))
+  let a0 ← optionSetup st1.recordsA.head? "SV4 missing A0 handler record"
+  let b0 ← optionSetup st1.recordsB.head? "SV4 missing B0 handler record"
+  require (a0.exitOrder.isNone && b0.exitOrder.isNone)
+    "SV4 a handler exited before both held entries were released"
+  require (st1.active == 2 && st1.maxActive == 2)
+    s!"SV4 cross-link overlap differs: active={st1.active} maxActive={st1.maxActive}, expected 2 and 2"
+  require (a0.tid != b0.tid)
+    s!"SV4 A0 and B0 handlers share worker TID {a0.tid}"
+  require (a0.tid != prepA)
+    s!"SV4 A0 handler TID {a0.tid} equals source A owner-lane TID {prepA}"
+  require (b0.tid != prepB)
+    s!"SV4 B0 handler TID {b0.tid} equals source B owner-lane TID {prepB}"
+  require (a0.payload == msgD0 && b0.payload == msgD1)
+    "SV4 A0/B0 handler payloads differ from the fixed inbound payloads"
+
+  channelRelease releaseA ()
+  channelRelease releaseB ()
+  waitOption 30000 "SV4 A0 and B0 handler exits" (mutex.atomically do
+    let st ← get
+    let aExited :=
+      match st.recordsA.head? with
+      | some r => r.exitOrder.isSome
+      | none => false
+    let bExited :=
+      match st.recordsB.head? with
+      | some r => r.exitOrder.isSome
+      | none => false
+    pure (if aExited && bExited then some () else none))
+  awaitSettlements p [
+    { conn := 1, deliveryId := 0, deliveryCount := 1, linkCredit := 1,
+      handle := initA.receiverHandle },
+    { conn := 2, deliveryId := 0, deliveryCount := 1, linkCredit := 1,
+      handle := initB.receiverHandle }
+  ] "SV4 settlement A0/B0"
+
+  pSendLine p s!"SEND 1 {toHex msgD2}"
+  expectInboundTagged p 1 1 (be32Tag 1) msgD2 "SV4 A inbound 1"
+  waitOption 30000 "SV4 A1 handler entry" (mutex.atomically do
+    let st ← get
+    pure (if st.recordsA.length >= 2 then some () else none))
+  let st3 ← ioA (mutex.atomically do pure (← get))
+  let a0Mid ← optionSetup st3.recordsA.head? "SV4 missing A0 handler record"
+  let a1 ← match st3.recordsA with
+    | [_, second] => pure second
+    | _ => failAssert s!"SV4 expected two A handler records, got {st3.recordsA.length}"
+  let a0MidExit ← optionSetup a0Mid.exitOrder "SV4 A0 did not exit before A1 entry"
+  require (a1.exitOrder.isNone)
+    "SV4 A1 exited before release"
+  require (a1.entryOrder > a0MidExit)
+    s!"SV4 A1 entered (order {a1.entryOrder}) before A0 exited (order {a0MidExit})"
+  require (st3.active == 1 && st3.maxActive == 2)
+    s!"SV4 active/maxActive at A1 entry differ: active={st3.active} maxActive={st3.maxActive}"
+  require (a1.tid != prepA)
+    s!"SV4 A1 handler TID {a1.tid} equals source A owner-lane TID {prepA}"
+  require (a1.payload == msgD2)
+    "SV4 A1 handler payload differs from the fixed inbound payload"
+
+  channelRelease releaseA ()
+  waitOption 30000 "SV4 A1 handler exit" (mutex.atomically do
+    let st ← get
+    let a1Exited :=
+      match st.recordsA with
+      | [_, r] => r.exitOrder.isSome
+      | _ => false
+    pure (if a1Exited then some () else none))
+  awaitSettlements p
+    [{ conn := 1, deliveryId := 1, deliveryCount := 2, linkCredit := 1,
+       handle := initA.receiverHandle }]
+    "SV4 settlement A1"
+
+  let st4 ← ioA (mutex.atomically do pure (← get))
+  let a0f ← optionSetup st4.recordsA.head? "SV4 missing final A0 handler record"
+  let b0f ← optionSetup st4.recordsB.head? "SV4 missing final B0 handler record"
+  let a1f ← match st4.recordsA with
+    | [_, second] => pure second
+    | _ => failAssert s!"SV4 expected two final A handler records, got {st4.recordsA.length}"
+  let a0Exit ← optionSetup a0f.exitOrder "SV4 A0 never exited"
+  let b0Exit ← optionSetup b0f.exitOrder "SV4 B0 never exited"
+  let a1Exit ← optionSetup a1f.exitOrder "SV4 A1 never exited"
+  require (st4.active == 0 && st4.maxActive == 2)
+    s!"SV4 final active/maxActive differ: active={st4.active} maxActive={st4.maxActive}"
+  require (a0f.entryOrder < b0Exit && b0f.entryOrder < a0Exit)
+    s!"SV4 A0/B0 entries and exits do not overlap: A0[{a0f.entryOrder},{a0Exit}] B0[{b0f.entryOrder},{b0Exit}]"
+  require (a0Exit < a1f.entryOrder && a1f.entryOrder < a1Exit)
+    s!"SV4 A per-link order differs: A0 exit {a0Exit}, A1 entry {a1f.entryOrder}, A1 exit {a1Exit}"
+  require (a1f.tid != prepA)
+    s!"SV4 A1 handler TID {a1f.tid} equals source A owner-lane TID {prepA}"
+
+  let settledRows ← waitAccounting host 30000 "SV4 settled accounting" (fun rows =>
+    match rows with
+    | [rowA, rowB] =>
+        rowA.source == "A" && rowB.source == "B" &&
+        rowA.accounting.settled.isEmpty &&
+        rowA.accounting.outstanding.isEmpty &&
+        rowA.accounting.receivedUnsettled.isEmpty &&
+        rowB.accounting.settled.isEmpty &&
+        rowB.accounting.outstanding.isEmpty &&
+        rowB.accounting.receivedUnsettled.isEmpty
+    | _ => false)
+  match settledRows with
+  | [rowA, rowB] =>
+      require (rowA.source == "A" && rowB.source == "B")
+        s!"SV4 settled accounting row names differ: {repr ([rowA.source, rowB.source])}"
+      require (rowA.accounting.settled.isEmpty &&
+          rowA.accounting.outstanding.isEmpty &&
+          rowA.accounting.receivedUnsettled.isEmpty)
+        s!"SV4 row A ledgers are not empty after settlement: {repr rowA.accounting}"
+      require (rowB.accounting.settled.isEmpty &&
+          rowB.accounting.outstanding.isEmpty &&
+          rowB.accounting.receivedUnsettled.isEmpty)
+        s!"SV4 row B ledgers are not empty after settlement: {repr rowB.accounting}"
+  | _ => failAssert s!"SV4 expected rows A then B after settlement, got {repr (settledRows.map (fun r => r.source))}"
+  pSendLine p "PROBE"
+  let stats ← awaitStats p
+  require (stats.conns == 2 && stats.attempts == 2)
+    s!"SV4 peer STATS attempts={stats.attempts} conns={stats.conns}, expected two sessions"
+  expectCloseRows (← captureHost (AmqpLeanIn.Host.close host)) ["A", "B"]
+    "SV4 Host.close"
+  awaitCloses p [(1, 2, 3), (2, 1, 2)] "SV4 close"
+
+private def awaitSettlementState (p : Peer) (conn deliveryId deliveryCount
+    linkCredit handle : Nat) (state : String) (what : String) : EA Unit := do
+  let mut disp : Option DispInfo := none
+  let mut flow : Option FlowInfo := none
+  for _ in [0:2] do
+    let line ← peerLine p what
+    if line.startsWith "P1_DISPOSITION " then
+      match parseDispositionLine line with
+      | some d => disp := some d
+      | none => failSetup s!"{what}: malformed P1_DISPOSITION line: {line}"
+    else if line.startsWith "FLOW_SENT " then
+      match parseFlowSentLine line with
+      | some f => flow := some f
+      | none => failSetup s!"{what}: malformed FLOW_SENT line: {line}"
+    else
+      failAssert s!"{what}: expected a disposition or Flow line, got '{line.take 160}'"
+  match disp, flow with
+  | some d, some f =>
+      require (d.conn == some conn && d.role == "receiver" &&
+          d.first == deliveryId && d.last == deliveryId &&
+          d.settled && d.state == state)
+        s!"{what}: disposition differs for delivery {deliveryId}: conn={repr d.conn} role={d.role} first={d.first} last={d.last} settled={d.settled} state={d.state}, expected receiver settled {state} bound to {deliveryId}"
+      require (f.conn == some conn && f.handle == handle &&
+          f.deliveryCount == deliveryCount && f.linkCredit == linkCredit &&
+          f.drain != some true)
+        s!"{what}: replenishing Flow differs: conn={repr f.conn} handle={f.handle} delivery-count={f.deliveryCount} link-credit={f.linkCredit} drain={repr f.drain}, expected conn={conn} handle={handle} delivery-count={deliveryCount} link-credit={linkCredit} not-draining"
+  | _, _ =>
+      failAssert s!"{what}: expected one disposition and one Flow"
+
+/-! ## SV5/SV6 — failure disposition never accepts -/
+
+private structure FailureRecord where
+  message : CMessage
+  payload : ByteArray
+
+private structure FailureSlot where
+  records : List FailureRecord := []
+  configThrows : Nat := 0
+
+private def failureScenario (p : Peer)
+    (disposition : AmqpLeanIn.Service.FailureDisposition)
+    (failState : String) (label : String) : EA Unit := do
+  let port ← peerPort p
+  let clock ← ioA Runtime.HarnessClock.new
+  let mutex ← ioA (Std.Mutex.new ({} : FailureSlot))
+  let handler : SvcHandler := fun message => do
+    let payload ←
+      match messageData? message with
+      | some data => pure data
+      | none =>
+          throw (.protocol "amqp:internal-error" "unsupported"
+            "handler message is not one Data section")
+    ioClient (mutex.atomically do
+      let st ← get
+      let record : FailureRecord := { message := message, payload := payload }
+      let configThrows := if payload == msgD1 then st.configThrows + 1 else st.configThrows
+      set { st with records := st.records ++ [record], configThrows := configThrows }
+      pure ())
+    if payload == msgD1 then
+      throw .config
+    else pure ()
+  let source : SvcSource :=
+    { name := "A", host := "localhost", port := port.toUInt16,
+      clock := clock, handler := handler }
+  let opts : SvcOptions :=
+    { caFile := some "../channel/fixtures/trusted-ca.pem",
+      concurrency := 1,
+      failureDisposition := disposition }
+  let host ← expectHostOk
+    (← captureHost (AmqpLeanIn.Host.start [source] opts))
+    s!"{label} Host.start"
+  let receiverHandle ← expectAttaches p
+  expectPeerExact p "CONNECT 1"
+  let initial ← expectFlowSent p s!"{label} initial Flow"
+  requireFlowOnConn initial 1 receiverHandle 0 1 none s!"{label} initial Flow"
+
+  pSendLine p s!"SEND 1 {toHex msgD0}"
+  expectInboundTagged p 1 0 (be32Tag 0) msgD0 s!"{label} control inbound 0"
+  waitOption 30000 s!"{label} control handler record" (mutex.atomically do
+    let st ← get
+    pure (if st.records.length >= 1 then some () else none))
+  let stControl ← ioA (mutex.atomically do pure (← get))
+  let controlRecord ←
+    match stControl.records with
+    | [r] => pure r
+    | _ => failAssert s!"{label} expected one control handler record, got {stControl.records.length}"
+  require (controlRecord.payload == msgD0)
+    s!"{label} control handler payload differs from MSG_D0"
+  require (controlRecord.message == dataMessage msgD0)
+    s!"{label} control handler message differs from the exact MSG_D0 Data message"
+  require (stControl.configThrows == 0)
+    s!"{label} control handler threw config {stControl.configThrows} time(s)"
+  awaitSettlementState p 1 0 1 1 receiverHandle "accepted"
+    s!"{label} control settlement"
+
+  pSendLine p s!"SEND 1 {toHex msgD1}"
+  expectInboundTagged p 1 1 (be32Tag 1) msgD1 s!"{label} failure inbound 1"
+  waitOption 30000 s!"{label} failure handler record" (mutex.atomically do
+    let st ← get
+    pure (if st.records.length >= 2 && st.configThrows >= 1 then some () else none))
+  let stFail ← ioA (mutex.atomically do pure (← get))
+  let failureRecord ←
+    match stFail.records with
+    | [_, r] => pure r
+    | _ => failAssert s!"{label} expected two handler records, got {stFail.records.length}"
+  require (failureRecord.payload == msgD1)
+    s!"{label} failure handler payload differs from MSG_D1"
+  require (failureRecord.message == dataMessage msgD1)
+    s!"{label} failure handler message differs from the exact MSG_D1 Data message"
+  require (stFail.configThrows == 1)
+    s!"{label} handler threw config {stFail.configThrows} time(s), expected typed Client.Error.config exactly once"
+  awaitSettlementState p 1 1 2 1 receiverHandle failState
+    s!"{label} failure settlement"
+
+  let rows ← expectHostOk (← captureHost (AmqpLeanIn.Host.accounting host))
+    s!"{label} Host.accounting"
+  match rows with
+  | [row] =>
+      require (row.source == "A")
+        s!"{label} accounting row source is '{row.source}', expected A"
+      require (row.accounting.settled.isEmpty &&
+          row.accounting.outstanding.isEmpty &&
+          row.accounting.receivedUnsettled.isEmpty)
+        s!"{label} row A ledgers are not empty after settlement: {repr row.accounting}"
+  | _ => failAssert s!"{label} expected one accounting row, got {rows.length}"
+
+  expectCloseRows (← captureHost (AmqpLeanIn.Host.close host)) ["A"]
+    s!"{label} Host.close"
+  let closeLine ← peerLine p s!"{label} CLOSE_RECEIVED"
+  require (closeLine.startsWith "CLOSE_RECEIVED ")
+    s!"{label} expected CLOSE_RECEIVED, got '{closeLine.take 160}'"
+  let closeCounts ← optionSetup (parseCloseReceivedLine closeLine)
+    s!"{label} malformed CLOSE_RECEIVED line: {closeLine}"
+  require (closeCounts.conn == 1)
+    s!"{label} CLOSE_RECEIVED conn {closeCounts.conn} differs from 1"
+  require (closeCounts.dispositions == 2)
+    s!"{label} CLOSE_RECEIVED dispositions={closeCounts.dispositions}, expected exactly 2 (control accepted and failure {failState}, no extra disposition)"
+  pSendLine p "PROBE"
+  let stats ← awaitStats p
+  require (stats.attempts == 1 && stats.conns == 1)
+    s!"{label} peer STATS attempts={stats.attempts} conns={stats.conns}, expected one session"
+  require (stats.dispositions == 2)
+    s!"{label} peer STATS dispositions={stats.dispositions}, expected exactly 2 (control accepted and failure {failState}, no extra disposition)"
+
+private def scenarioSV5 (_e : Exec) (p : Peer) : EA Unit :=
+  failureScenario p .release "released" "SV5"
+
+private def scenarioSV6 (_e : Exec) (p : Peer) : EA Unit :=
+  failureScenario p .reject "rejected" "SV6"
+
+/-! ## SV7 — deferred settlement decision is preserved across the handoff -/
+
+private structure S7Record where
+  tid : UInt64
+  message : CMessage
+  payload : ByteArray
+
+private structure S7State where
+  prepareCount : Nat := 0
+  prepareTid : Option UInt64 := none
+  handlerEntry : Option S7Record := none
+
+private def sv7SendOnce (sup : SSupervisor)
+    (requests : LeanIn.Task.Sync.Channel CMessage)
+    (replies : LeanIn.Task.Sync.Channel Nat) :
+    LeanIn.Task.EAsync ClientError Unit := do
+  let req ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv requests)
+  match req with
+  | .value message =>
+      let res ← captureIn (AmqpLeanIn.Supervisor.send sup message)
+      match res with
+      | .ok id =>
+          let sent ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Sync.Channel.send replies id)
+          match sent with
+          | .sent => pure ()
+          | other =>
+              throw (.protocol "amqp:internal-error" "unsupported"
+                s!"SV7 reply channel send returned {repr other}")
+      | .error err => throw (supErrToClient err)
+  | other =>
+      throw (.protocol "amqp:internal-error" "unsupported"
+        s!"SV7 request channel recv returned {repr other}")
+
+private def sv7Helper (sup : SSupervisor)
+    (requests : LeanIn.Task.Sync.Channel CMessage)
+    (replies : LeanIn.Task.Sync.Channel Nat) :
+    LeanIn.Task.EAsync ClientError Unit := do
+  sv7SendOnce sup requests replies
+  sv7SendOnce sup requests replies
+
+private def awaitOutboundBarrier (p : Peer) (expectedPayload : ByteArray)
+    (what : String) : EA (Nat × ByteArray) := do
+  let line ← peerLine p what
+  require (line.startsWith "OUTBOUND ")
+    s!"{what}: expected OUTBOUND for barrier Transfer, got '{line.take 160}'"
+  match parseOutboundLine line with
+  | some (id, tag, fmt, data, others) => do
+      require (fmt == 0)
+        s!"{what}: OUTBOUND message format {fmt} differs from 0"
+      require (others == 0)
+        s!"{what}: OUTBOUND carries {others} non-Data section(s)"
+      require (data == expectedPayload)
+        s!"{what}: OUTBOUND payload differs from the fixed barrier payload"
+      pure (id, tag)
+  | none => failSetup s!"{what}: malformed OUTBOUND line: {line}"
+
+private def awaitBarrierDispositionSent (p : Peer) (deliveryId : Nat)
+    (what : String) : EA Unit := do
+  let line ← peerLine p what
+  require (line.startsWith "DISPOSITION_SENT ")
+    s!"{what}: expected DISPOSITION_SENT, got '{line.take 160}'"
+  let d ← optionSetup (parseDispositionSentLine line)
+    s!"{what}: malformed DISPOSITION_SENT line: {line}"
+  require (d.role == "receiver" && d.first == deliveryId &&
+      d.last == deliveryId && d.settled &&
+      d.state == outcomeMarker "accepted")
+    s!"{what}: peer settlement disposition differs for barrier {deliveryId}: role={d.role} first={d.first} last={d.last} settled={d.settled} state={d.state}"
+
+private def awaitBarrierSnapshot (p : Peer) (index : Nat)
+    (what : String) : EA BarrierInfo := do
+  let line ← peerLine p what
+  require (line.startsWith "BARRIER ")
+    s!"{what}: expected BARRIER snapshot, got '{line.take 160}'"
+  let b ← optionSetup (parseBarrierLine line)
+    s!"{what}: malformed BARRIER line: {line}"
+  require (b.index == index)
+    s!"{what}: BARRIER index {b.index} differs from {index}"
+  require (b.count == b.entries.length)
+    s!"{what}: BARRIER count {b.count} differs from its {b.entries.length} entries"
+  pure b
+
+private def scenarioSV7 (_e : Exec) (p : Peer) : EA Unit := do
+  let port ← peerPort p
+  let clock ← ioA Runtime.HarnessClock.new
+  let stateMutex ← ioA (Std.Mutex.new ({} : S7State))
+  let requestChannel ←
+    ioA (LeanIn.Task.Sync.Channel.new CMessage 1)
+  let replyChannel ←
+    ioA (LeanIn.Task.Sync.Channel.new Nat 1)
+  let release ← ioA (LeanIn.Task.Sync.Channel.new Unit 1)
+  let prepare : SSupervisor → LeanIn.Task.EAsync ClientError Unit := fun sup => do
+    let tid ← ioClient (IO.getTID : IO UInt64)
+    ioClient (stateMutex.atomically do
+      let st ← get
+      set { st with
+        prepareCount := st.prepareCount + 1
+        prepareTid := some tid }
+      pure ())
+    let _ ← LeanIn.Task.MonadAsync.spawn
+      (sv7Helper sup requestChannel replyChannel)
+    pure ()
+  let handler : SvcHandler := fun message => do
+    let tid ← ioClient (IO.getTID : IO UInt64)
+    let payload ←
+      match messageData? message with
+      | some data => pure data
+      | none =>
+          throw (.protocol "amqp:internal-error" "unsupported"
+            "handler message is not one Data section")
+    ioClient (stateMutex.atomically do
+      let st ← get
+      let entry : S7Record :=
+        { tid := tid, message := message, payload := payload }
+      set { st with handlerEntry := some entry }
+      pure ())
+    let r ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv release)
+    match r with
+    | .value () => pure ()
+    | other =>
+        throw (.protocol "amqp:internal-error" "unsupported"
+          s!"SV7 release channel closed: {repr other}")
+  let source : SvcSource :=
+    { name := "A", host := "localhost", port := port.toUInt16,
+      clock := clock, handler := handler, prepare := prepare }
+  let opts : SvcOptions :=
+    { caFile := some "../channel/fixtures/trusted-ca.pem", concurrency := 1 }
+  let host ← expectHostOk
+    (← captureHost (AmqpLeanIn.Host.start [source] opts))
+    "SV7 Host.start"
+
+  let receiverHandle ← expectAttaches p
+  expectPeerExact p "CONNECT 1"
+  let initial ← expectFlowSent p "SV7 initial Flow"
+  requireFlowOnConn initial 1 receiverHandle 0 1 none "SV7 initial Flow"
+
+  let stStart ← ioA (stateMutex.atomically do pure (← get))
+  require (stStart.prepareCount == 1)
+    s!"SV7 prepare ran {stStart.prepareCount} time(s), expected exactly once"
+  let prepTid ← optionSetup stStart.prepareTid
+    "SV7 prepare recorded no owner-lane TID"
+
+  pSendLine p s!"SEND 1 {toHex msgD0}"
+  expectInboundTagged p 1 0 (be32Tag 0) msgD0 "SV7 inbound 0"
+  waitOption 30000 "SV7 handler entry" (stateMutex.atomically do
+    let st ← get
+    pure (if st.handlerEntry.isSome then some () else none))
+  let entryOpt ← ioA (stateMutex.atomically do
+    let st ← get
+    pure st.handlerEntry)
+  let entry ← optionSetup entryOpt "SV7 handler entry record missing"
+  require (entry.payload == msgD0)
+    s!"SV7 handler payload differs from the inbound Data payload: {toHex entry.payload}"
+  require (entry.message == dataMessage msgD0)
+    "SV7 handler message differs from the exact inbound Data message"
+  require (entry.tid != prepTid)
+    s!"SV7 handler TID {entry.tid} equals prepare owner-lane TID {prepTid}"
+
+  channelRelease requestChannel (dataMessage msgD1)
+  let (outId0, outTag0) ← awaitOutboundBarrier p msgD1 "SV7 barrier 0 OUTBOUND"
+  let reply0 ← channelRecv replyChannel
+  require (outId0 == 0)
+    s!"SV7 barrier 0 OUTBOUND delivery id {outId0} differs from 0"
+  require (outTag0 == be32Tag outId0)
+    s!"SV7 barrier 0 OUTBOUND tag differs from big-endian delivery id {outId0}"
+  require (reply0 == outId0)
+    s!"SV7 barrier 0 helper send returned delivery id {reply0}, peer OUTBOUND reported {outId0}"
+  awaitBarrierDispositionSent p outId0 "SV7 barrier 0 DISPOSITION_SENT"
+  let snap0 ← awaitBarrierSnapshot p 0 "SV7 barrier 0 snapshot"
+  require (snap0.count == 0 && snap0.entries.isEmpty)
+    s!"SV7 barrier 0 snapshot has receiver dispositions before the handoff returned: count={snap0.count} entries={repr snap0.entries}"
+  require (!snap0.entries.any (fun d => d.role == "receiver" &&
+      d.first == 0 && d.last == 0))
+    "SV7 barrier 0 snapshot contains a receiver disposition for inbound delivery 0"
+
+  channelRelease release ()
+  awaitSettlements p
+    [{ conn := 1, deliveryId := 0, deliveryCount := 1, linkCredit := 1,
+       handle := receiverHandle }]
+    "SV7 inbound settlement"
+
+  channelRelease requestChannel (dataMessage msgD2)
+  let (outId1, outTag1) ← awaitOutboundBarrier p msgD2 "SV7 barrier 1 OUTBOUND"
+  let reply1 ← channelRecv replyChannel
+  require (outId1 == 1)
+    s!"SV7 barrier 1 OUTBOUND delivery id {outId1} differs from 1"
+  require (outTag1 == be32Tag outId1)
+    s!"SV7 barrier 1 OUTBOUND tag differs from big-endian delivery id {outId1}"
+  require (reply1 == outId1)
+    s!"SV7 barrier 1 helper send returned delivery id {reply1}, peer OUTBOUND reported {outId1}"
+  awaitBarrierDispositionSent p outId1 "SV7 barrier 1 DISPOSITION_SENT"
+  let snap1 ← awaitBarrierSnapshot p 1 "SV7 barrier 1 snapshot"
+  require (snap1.count == 1 && snap1.entries.length == 1)
+    s!"SV7 barrier 1 snapshot count differs: count={snap1.count} entries={repr snap1.entries}"
+  match snap1.entries with
+  | [d] =>
+      require (d.role == "receiver" && d.first == 0 && d.last == 0 &&
+          d.settled && d.state == "accepted")
+        s!"SV7 barrier 1 snapshot disposition differs: role={d.role} first={d.first} last={d.last} settled={d.settled} state={d.state}"
+  | _ => failAssert s!"SV7 barrier 1 expected one receiver disposition, got {snap1.entries.length}"
+
+  let accepted := outcomeValue "accepted"
+  let rows ← waitAccounting host 30000 "SV7 settled accounting" (fun rows =>
+    match rows with
+    | [row] =>
+        row.source == "A" &&
+        row.accounting.settled.length == 2 &&
+        entriesMatch row.accounting.settled
+          [(1, outId0, outTag0, some accepted),
+           (1, outId1, outTag1, some accepted)] &&
+        row.accounting.outstanding.isEmpty &&
+        row.accounting.receivedUnsettled.isEmpty
+    | _ => false)
+  match rows with
+  | [row] =>
+      require (row.source == "A")
+        s!"SV7 accounting row source is '{row.source}', expected A"
+      require (entriesMatch row.accounting.settled
+          [(1, outId0, outTag0, some accepted),
+           (1, outId1, outTag1, some accepted)])
+        s!"SV7 row A settled ledger differs from the two accepted barrier entries: {repr row.accounting.settled}"
+      require (row.accounting.receivedUnsettled.isEmpty)
+        s!"SV7 row A receivedUnsettled is not empty after inbound settlement: {repr row.accounting.receivedUnsettled}"
+  | _ => failAssert s!"SV7 expected one accounting row, got {rows.length}"
+
+  expectCloseRows (← captureHost (AmqpLeanIn.Host.close host)) ["A"]
+    "SV7 Host.close"
 
 /-! ## SV12 — prepare runs once on the source owner lane with the connected supervisor -/
 
@@ -1305,6 +2462,12 @@ public def main (args : List String) : IO UInt32 := do
   let runOne (id : String) : IO Unit :=
     match id with
     | "SV1" => runScenario "sv1" scenarioSV1
+    | "SV2" => runScenario "sv2" scenarioSV2
+    | "SV3" => runScenario "sv3" scenarioSV3
+    | "SV4" => runScenario "sv4" scenarioSV4
+    | "SV5" => runScenario "sv5" scenarioSV5
+    | "SV6" => runScenario "sv6" scenarioSV6
+    | "SV7" => runScenario "sv7" scenarioSV7
     | "SV11" => runScenario "sv11" scenarioSV11
     | "SV12" => runScenario "sv12" scenarioSV12
     | "SV13" => runScenario "sv13" scenarioSV13
@@ -1313,7 +2476,7 @@ public def main (args : List String) : IO UInt32 := do
   let status ←
     try
       if id.isEmpty then
-        throw (IO.userError "SETUP: usage: amqp-leanin-service-contract SV1|SV11|SV12|SV13|SV13b")
+        throw (IO.userError "SETUP: usage: amqp-leanin-service-contract SV1|SV2|SV3|SV4|SV5|SV6|SV7|SV11|SV12|SV13|SV13b")
       runOne id
       IO.println s!"{id}: pass"
       pure (0 : UInt32)

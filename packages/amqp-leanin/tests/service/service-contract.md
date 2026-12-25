@@ -46,29 +46,51 @@ makes no assertions and reports one flushed line per parsed event:
   released, rejected, or the canonical marker;
 * `DISPOSITION_SENT role=<role> first=<first> last=<last> settled=<settled>
   state=<state>` for a Disposition the peer wrote to the caller (in `sv12` it
-  settles the caller's outbound seed Transfer accepted as receiver role);
+  settles the caller's outbound seed Transfer accepted as receiver role, and
+  in `sv7` each parsed outbound barrier Transfer);
+* `BARRIER <index> count=<n> entries=<entry|entry|...>` in `sv7` for the
+  caller's receiver dispositions parsed before the indexed barrier Transfer,
+  each entry `role:first:last:settled:state`, or `-` when there are none;
 * `CLOSE_RECEIVED conn=<n> dispositions=<n> flows=<n>` when the client's Close
   is parsed, reporting the per-connection disposition and Flow counts and the
   connection's `CONNECT` number;
+* `SYNCED conn=<n> dispositions=<n> flows=<n>` in reply to `SYNC`, reporting
+  that connection's disposition and Flow counts after parsing every frame
+  already flushed to it;
 * `RESET_DONE conn=<n> dispositions=<n> flows=<n>` when `RESET` drops the
   active connection after parsing the frames already flushed to it, reporting
   that connection's disposition and Flow counts and its `CONNECT` number;
 * `STATS attempts=<n> conns=<n> dispositions=<n> flows=<n>` in reply to `PROBE`,
   reporting the run totals across connections.
 
+In the tagged session modes `sv2`, `sv3`, `sv4`, `sv5`, `sv6`, and `sv7`,
+every per-connection report line carries a trailing ` conn=<n>`, as do
+`ATTACH` and `INBOUND` lines; the other modes keep the untagged forms above.
+In `sv7` each parsed client Transfer is reported as `OUTBOUND`, settled
+accepted as `DISPOSITION_SENT`, and followed by the `BARRIER` snapshot of
+receiver dispositions parsed before that barrier.
+
 Peer stdin commands are `SEND <delivery-id> <payload-hex>`, which writes one
 unsettled inbound Transfer and reports `INBOUND`, `PROBE`, which reports the
 current counters as `STATS`, and `RESET`, which drops the active connection and
-reports `RESET_DONE`. In `sv1` and `sv12` the session-scoped form
-`SEND <session> <payload-hex>` writes one unsettled inbound Transfer on that
-session's connection, assigning delivery ids from 0 in order, and reports
-`INBOUND` with the assigned id, big-endian tag, and payload. The mode is
-`sv11`, `sv13`, `sv13b`, `sv1`, or `sv12`; each connection serves one session,
-`sv13b` accepts a positive-control connection followed by the subject
-connection, `sv11` serves sequential attempts across a reconnection, `sv1`
-accepts two sessions on one listener (session 1 mapped to source A, session 2 to
-source B), and `sv12` settles a parsed outbound Transfer with an accepted
-receiver-role Disposition and reports it as `DISPOSITION_SENT`.
+reports `RESET_DONE`. In `sv1`, `sv12`, `sv2`, `sv3`, `sv4`, `sv5`, `sv6`, and
+`sv7` the session-scoped form `SEND <session> <payload-hex>` writes one
+unsettled inbound Transfer on that session's connection, assigning delivery ids
+from 0 in order, and reports `INBOUND` with the assigned id, big-endian tag,
+and payload. In `sv2`, `sv3`, `sv4`, `sv5`, `sv6`, and `sv7`, `SYNC <session>`
+parses every frame already flushed to that session and reports the
+per-connection counts as `SYNCED`. The mode is `sv11`, `sv13`, `sv13b`, `sv1`,
+`sv12`, `sv2`, `sv3`, `sv4`, `sv5`, `sv6`, or `sv7`; each connection serves
+one session, `sv13b` accepts a positive-control connection followed by the
+subject connection, `sv11` serves sequential attempts across a reconnection,
+`sv1` accepts two sessions on one listener (session 1 mapped to source A,
+session 2 to source B), `sv12` settles a parsed outbound Transfer with an
+accepted receiver-role Disposition and reports it as `DISPOSITION_SENT`, `sv2`
+and `sv4` accept two tagged sessions (session 1 mapped to source A, session 2
+to source B), `sv3`, `sv5`, and `sv6` each serve one tagged session, and `sv7`
+serves one tagged session whose parsed outbound barrier Transfers are each
+settled accepted and reported with a `DISPOSITION_SENT` line and a `BARRIER`
+snapshot of the receiver dispositions parsed before that barrier.
 
 ## Running one scenario
 
@@ -376,3 +398,307 @@ recorded under Base observation above: the configured receiver credit window
 and the service contract driver and peer do not exist at that revision, so
 neither the subject nor its in-run positive control has a pre-change
 observation.
+
+### SV2
+
+**Host-wide concurrency is bounded and handlers run on worker carriers.**
+
+**Actor:** a compiled Lean caller with a running `AmqpLeanIn.Host.Host`, a
+peer, and caller-owned handler release channels.
+
+**Boundary:** `AmqpLeanIn.Host.start`, `AmqpLeanIn.Host.accounting`,
+`AmqpLeanIn.Host.close`, the peer's tagged `INBOUND`/`P1_DISPOSITION`/
+`FLOW_SENT`/`CLOSE_RECEIVED`/`STATS` reports, and caller-owned prepare and
+handler records (TIDs, payloads, entry/exit order, active and maximum active
+counters).
+
+**Given:** `peer.py sv2` serves two tagged sessions on one listener (session 1
+maps to source A, session 2 to source B) and routes `SEND <session>` per
+session with delivery ids from 0. The caller configures sources A then B over
+that listener with `Options.concurrency := 1` and fixed CA bundle; each source's
+`prepare` records its owner-lane TID and invocation count; each handler records
+its TID, received payload, entry and exit order, active and maximum active
+counters, then blocks on its caller-owned release channel.
+
+**When:** the caller starts the host; the peer sends delivery 0 to session 1
+(source A) and the caller awaits A's handler entry; the peer sends delivery 0
+to session 2 (source B) and the caller waits until `Host.accounting` row B's
+`receivedUnsettled` ledger contains that delivery (epoch 1, delivery id 0,
+big-endian tag, no outcome); the caller reads the handler records and confirms
+B has not entered; the caller releases A and awaits B's entry; the caller
+releases B and awaits B's exit, both settlements, and the settled accounting
+rows with empty ledgers; the caller sends `PROBE` and closes the host.
+
+**Then:** each source's prepare ran exactly once and recorded a non-empty
+owner-lane TID; at the receipt barrier A is entered and not exited, B has not
+entered, and active and maxActive are both 1; after releasing A, A has exited
+and B enters with B's entry order strictly after A's exit order, active and
+maxActive are again 1, and the final order is A entry, A exit, B entry, B exit
+without overlap; each handler TID differs from both sources' prepare owner-lane
+TIDs (a.handlerTid != prepA and != prepB; b.handlerTid != prepA and != prepB);
+at concurrency 1 sequential handlers share the single worker carrier, so no
+distinct-worker-TID claim is made at concurrency 1 (SV4 covers distinct worker
+TIDs at concurrency 2); the handlers received exactly `MSG_D0` and `MSG_D1`;
+inbound acceptance is peer-observed as receiver-role, settled, accepted
+dispositions bound to the exact delivery id `first=last=0` on their sessions,
+each followed by a replenishing Flow on the same receiver ATTACH handle with
+delivery-count 1, link-credit 1, and no drain flag, and the pre-settlement
+`receivedUnsettled` receipt entry in row B is cleared; after settlement rows A
+and B report empty `settled`, `outstanding`, and `receivedUnsettled` ledgers;
+the peer `STATS` reports `attempts=2 conns=2`; and close reports one
+`CLOSE_RECEIVED` per session with `dispositions=1 flows=2`, proving two
+sessions and that the disposition and Flow counts are positive on the same
+detector that reported them.
+
+**Why:** host-wide admission and worker carriers are observed externally as
+bounded concurrency, worker-carrier handler TIDs distinct from both prepare
+owner-lane TIDs, non-overlapping handler execution, and sender-side accounting
+rows whose ledgers are empty after peer-observed settlement.
+
+**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
+recorded under the service host base observation above (the Host and Service
+modules, `tests/service`, and the `amqp-leanin-service-contract` target are
+absent, with the byte-pinned `amqp-leanin-supervisor-contract` SC1 run as the
+detector-validity control on the same build detector).
+
+### SV3
+
+**Host receiver credit is granted by window and released only at settlement.**
+
+**Actor:** a compiled Lean caller with a running `AmqpLeanIn.Host.Host`, a
+peer, and a caller-owned handler release channel.
+
+**Boundary:** `AmqpLeanIn.Host.start`, `AmqpLeanIn.Host.accounting`,
+`AmqpLeanIn.Host.close`, and the peer's parsed receiver `FLOW_SENT`,
+`P1_DISPOSITION`, `SYNCED`, `INBOUND`, and `CLOSE_RECEIVED` reports.
+
+**Given:** `peer.py sv3` serves one tagged session and routes `SEND 1 <payload>`
+with delivery ids from 0. The caller configures one source A whose host
+supervisor uses receiver credit window 1 and deferred receive; the handler
+records entry and exit counts, its TID, and the received payload, and blocks on
+a caller-owned release channel.
+
+**When:** the caller starts the host and reads the initial receiver Flow; the
+peer sends delivery 0 on session 1 and the caller awaits handler entry and the
+`Host.accounting` `receivedUnsettled` entry for delivery 0; the caller issues
+`SYNC 1` while the handler is held and reads `SYNCED`; the caller releases the
+handler and awaits the disposition and next receiver Flow; the peer sends
+delivery 1 and the caller awaits entry, releases it, awaits its disposition and
+Flow, and closes the host.
+
+**Then:** the initial Flow binds the receiver ATTACH handle on session 1 with
+delivery-count 0, link-credit 1, and no drain flag; while the handler is held
+`SYNCED` reports `conn=1 dispositions=0 flows=1`, so no receiver disposition
+and no replenishing Flow exist before release and only the initial Flow was
+parsed; after release the peer reports a receiver-role, settled, accepted
+disposition bound to `first=last=0` and a replenishing Flow on the same handle
+with delivery-count 1, link-credit 1, and no drain flag, which is the in-run
+affirmative control for the same detectors that showed zero dispositions and
+one Flow while held; delivery 1 is accepted with a disposition bound to
+`first=last=1` and a Flow on the same handle with delivery-count 2, link-credit
+1; close reports `CLOSE_RECEIVED conn=1 dispositions=2 flows=3` and the close
+rows are `["A"]`.
+
+**Why:** receiver credit is tied to settlement rather than admission or
+handler start, and the held-handler snapshot is measured by detectors shown to
+report positive counts after release.
+
+**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
+recorded under the service host base observation above (the Host and Service
+modules, `tests/service`, and the `amqp-leanin-service-contract` target are
+absent, with the byte-pinned `amqp-leanin-supervisor-contract` SC1 run as the
+detector-validity control on the same build detector).
+
+### SV4
+
+**One in-flight delivery per link with parallelism across links.**
+
+**Actor:** a compiled Lean caller with a running `AmqpLeanIn.Host.Host`, a peer,
+and caller-owned handler release channels.
+
+**Boundary:** `AmqpLeanIn.Host.start`, `AmqpLeanIn.Host.accounting`,
+`AmqpLeanIn.Host.close`, the peer's per-session `INBOUND`/`P1_DISPOSITION`/
+`FLOW_SENT`/`CLOSE_RECEIVED`/`STATS` reports, and caller-owned prepare and
+handler records (TIDs, payloads, entry and exit order, active and maximum
+active counters).
+
+**Given:** `peer.py sv4` serves two tagged sessions on one listener (session 1
+maps to source A, session 2 to source B) and routes `SEND <session>` per
+session with delivery ids from 0. The caller configures sources A and B with
+`Options.concurrency := 2` and fixed CA bundle; each source's `prepare` records
+its owner-lane TID and invocation count; each handler records its TID, received
+payload, entry and exit order, active and maximum active counters, and blocks
+on its source's caller-owned release channel.
+
+**When:** the caller starts the host; the peer sends A0 (`MSG_D0`) on session 1
+and B0 (`MSG_D1`) on session 2; the caller awaits both handler entries before
+releasing either and reads the overlap; the caller releases both channels and
+awaits both exits and both settlements; only after A0's settlement and
+replenishing Flow does the peer send A1 (`MSG_D2`) on session 1; the caller
+awaits A1's entry, releases A's handler, awaits A1's exit and settlement, reads
+the settled accounting rows, sends `PROBE`, and closes the host.
+
+**Then:** at the held point A0 and B0 have both entered and neither exited,
+active and maxActive are both 2, and the final exit and entry orders show each
+entry before either exit, proving overlap and that B0 does not wait for A0; A0
+and B0 have distinct worker TIDs, each differing from its own source's
+prepare TID, and A1's TID differs from source A's prepare TID; A1 enters strictly
+after A0's exit order, showing one in-flight delivery per ordered link, and its
+payload is exactly `MSG_D2` while A0 and B0 received exactly `MSG_D0` and
+`MSG_D1`; inbound acceptance is peer-observed as accepted settled receiver-role
+dispositions bound to the exact delivery ranges on each session (session 1
+delivery 0 then delivery 1, session 2 delivery 0), each followed by a
+replenishing Flow on that session's receiver ATTACH handle with delivery-count
+1 then 2 on session 1 and 1 on session 2 and link-credit 1 with no drain flag;
+after settlement rows A and B report empty `settled`, `outstanding`, and
+`receivedUnsettled` ledgers; the peer `STATS` reports `attempts=2 conns=2`; and
+close reports `CLOSE_RECEIVED conn=1 dispositions=2 flows=3` and
+`CLOSE_RECEIVED conn=2 dispositions=1 flows=2`.
+
+**Why:** ordering is per ordered link while parallelism is across links, both
+observed through handler records and per-session peer dispositions and Flows.
+
+**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
+recorded under the service host base observation above (the Host and Service
+modules, `tests/service`, and the `amqp-leanin-service-contract` target are
+absent, with the byte-pinned `amqp-leanin-supervisor-contract` SC1 run as the
+detector-validity control on the same build detector).
+
+### SV5
+
+**Release policy on handler failure never accepts.**
+
+**Actor:** a compiled Lean caller with a running `AmqpLeanIn.Host.Host` and a
+peer.
+
+**Boundary:** the peer's parsed `P1_DISPOSITION` lines, per-connection
+`CLOSE_RECEIVED` and `STATS` disposition counts, handler message records, and
+`AmqpLeanIn.Host.accounting`.
+
+**Given:** `peer.py sv5` serves one tagged session and routes
+`SEND 1 <payload>` with delivery ids from 0. One source A is configured with
+`Options.concurrency := 1` and `Options.failureDisposition := .release`; the
+handler records the exact received message and payload, returns normally for
+the control payload `MSG_D0`, and for the failure payload `MSG_D1` records the
+exact received message, counts the throw, and throws the typed
+`Client.Error.config`.
+
+**When:** the caller starts the host and reads the initial receiver Flow; the
+peer sends `MSG_D0`; the caller awaits the handler record and the peer's
+receiver-role settled accepted disposition bound to delivery 0; the peer sends
+`MSG_D1`; the caller awaits the failure handler record and the failure
+disposition; reads `Host.accounting`; closes the host; reads `CLOSE_RECEIVED`;
+and sends `PROBE` to read `STATS`.
+
+**Then:** the control handler record's exact message is `MSG_D0` and its
+payload is `MSG_D0`; the control settlement is the receiver-role settled
+accepted disposition bound to delivery 0 with a replenishing Flow on the
+receiver ATTACH handle, the in-run affirmative control for the disposition
+detector; the failure handler record's exact message and payload are `MSG_D1`
+and the handler threw the typed `Client.Error.config` exactly once; the
+failure delivery's single disposition is receiver-role, settled, released,
+bound to `first=last=1` and never accepted, with a replenishing Flow on the
+same handle; the row A accounting ledgers `settled`, `outstanding`, and
+`receivedUnsettled` are empty after settlement; close rows are `["A"]`; the
+peer's `CLOSE_RECEIVED` and `STATS` disposition counts are exactly 2 (the
+accepted control and the released failure), so no extra disposition was
+written for the failure.
+
+**Why:** a failed handler is released, never accepted, as observed per
+delivery at the peer, and sender-side accounting carries no inbound delivery.
+
+**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
+recorded under the service host base observation above.
+
+### SV6
+
+**Reject policy on handler failure never accepts.**
+
+**Actor:** a compiled Lean caller with a running `AmqpLeanIn.Host.Host` and a
+peer.
+
+**Boundary:** the peer's parsed `P1_DISPOSITION` lines, per-connection
+`CLOSE_RECEIVED` and `STATS` disposition counts, handler message records, and
+`AmqpLeanIn.Host.accounting`.
+
+**Given:** `peer.py sv6` serves one tagged session and routes
+`SEND 1 <payload>` with delivery ids from 0. One source A is configured with
+`Options.concurrency := 1` and `Options.failureDisposition := .reject`; the
+handler records the exact received message and payload, returns normally for
+the control payload `MSG_D0`, and for the failure payload `MSG_D1` records the
+exact received message, counts the throw, and throws the typed
+`Client.Error.config`.
+
+**When:** the same sequence as SV5: start, control `MSG_D0` and its accepted
+disposition, failure `MSG_D1` and its failure disposition, accounting, close,
+`CLOSE_RECEIVED`, and `PROBE`.
+
+**Then:** the control handler record and accepted disposition are bound to
+`MSG_D0` and delivery 0 exactly as in SV5 and are the in-run affirmative
+control; the failure handler record's exact message and payload are `MSG_D1`
+and the handler threw the typed `Client.Error.config` exactly once; the
+failure delivery's single disposition is receiver-role, settled, rejected,
+bound to `first=last=1` and never accepted, with a replenishing Flow on the
+same handle; the row A accounting ledgers `settled`, `outstanding`, and
+`receivedUnsettled` are empty after settlement; close rows are `["A"]`; the
+peer's `CLOSE_RECEIVED` and `STATS` disposition counts are exactly 2.
+
+**Why:** a failed handler is rejected, never accepted, as observed per
+delivery at the peer, and sender-side accounting carries no inbound delivery.
+
+**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
+recorded under the service host base observation above.
+
+### SV7
+
+**Deferred settlement decision is preserved across the handoff.**
+
+**Actor:** a compiled Lean caller with a running `AmqpLeanIn.Host.Host`, a
+caller-owned spawned helper, and a peer.
+
+**Boundary:** peer `BARRIER` snapshots, helper barrier `OUTBOUND` and
+`DISPOSITION_SENT`, inbound `P1_DISPOSITION` and `FLOW_SENT`, handler message
+records, and `AmqpLeanIn.Host.accounting`.
+
+**Given:** `peer.py sv7` serves one tagged session, settles every parsed
+outbound Transfer accepted reporting `DISPOSITION_SENT`, and reports a
+`BARRIER` snapshot of the caller's receiver dispositions parsed before that
+barrier; sender delivery ids start at 0. One source A is configured. Inside
+`prepare` on the source owner lane, the caller spawns a helper explicitly on
+the source executor with `LeanIn.Task.MonadAsync.spawn` and caller-owned
+request and reply channels; the helper receives each request message, calls
+public `Supervisor.send` on the exact connected supervisor handle, and returns
+the delivery id over the reply channel. The handler records the exact received
+message and payload and blocks on a caller-owned release channel.
+
+**When:** the caller starts the host and reads the initial receiver Flow; the
+peer sends inbound delivery 0 with `MSG_D0`; the caller awaits handler entry;
+requests barrier Transfer 0 with `MSG_D1` through the request channel while the
+handler is held and awaits its reply, peer `OUTBOUND`, `DISPOSITION_SENT`, and
+`BARRIER` snapshot; releases the handler and awaits the peer's accepted
+receiver disposition and replenishing Flow for inbound delivery 0; requests
+barrier Transfer 1 with `MSG_D2` and awaits its reply, `OUTBOUND`,
+`DISPOSITION_SENT`, and `BARRIER` snapshot; reads `Host.accounting`; and closes
+the host.
+
+**Then:** barrier 0's snapshot count is 0 and has no receiver disposition for
+inbound delivery 0, so the deferred decision was not taken before the handoff
+returned; barrier 1's snapshot contains exactly one receiver-role settled
+accepted disposition with `first=last=0` bound to the inbound delivery number,
+the in-run affirmative control for the disposition detector; the handler's
+recorded message equals the exact inbound Data message `MSG_D0` and its TID
+differs from the prepare owner-lane TID; prepare ran exactly once; each
+helper's returned delivery id equals the peer's `OUTBOUND` delivery number for
+that barrier (0 then 1), each peer tag equals the big-endian delivery id, and
+each outbound payload is the exact requested barrier payload; row A's
+sender-side `settled` ledger contains exactly the two barrier entries (epoch 1,
+delivery ids 0 then 1, matching peer tags, accepted outcome) and no inbound
+delivery, while `outstanding` and `receivedUnsettled` are empty after
+settlement; close rows are `["A"]`.
+
+**Why:** the exact deferred delivery survives the handoff and is settled only
+by the owner after return, while the helper's outbound sends are observed in
+the separate sender ledger.
+
+**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
+recorded under the service host base observation above.
