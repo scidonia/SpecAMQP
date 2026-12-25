@@ -138,6 +138,26 @@ private def entriesMatch (xs : List SEntry)
       let (epoch, id, tag, outcome) := pair.2
       entryMatches pair.1 epoch id tag outcome)
 
+private def accountingEntryEq (a b : SEntry) : Bool :=
+  a.epoch == b.epoch && a.deliveryId == b.deliveryId &&
+    a.deliveryTag == b.deliveryTag && a.outcome == b.outcome
+
+private def accountingEntriesEq (xs ys : List SEntry) : Bool :=
+  xs.length == ys.length &&
+    (xs.zip ys).all (fun pair => accountingEntryEq pair.1 pair.2)
+
+private def accountingEq (a b : SAccounting) : Bool :=
+  a.epoch == b.epoch && accountingEntriesEq a.settled b.settled &&
+    accountingEntriesEq a.outstanding b.outstanding &&
+    accountingEntriesEq a.receivedUnsettled b.receivedUnsettled &&
+    accountingEntriesEq a.linkDetached b.linkDetached
+
+private def closeRowsEq (xs ys : List HAccountingRow) : Bool :=
+  xs.length == ys.length &&
+    (xs.zip ys).all (fun pair =>
+      pair.1.source == pair.2.source &&
+        accountingEq pair.1.accounting pair.2.accounting)
+
 private def be32Tag (n : Nat) : ByteArray :=
   ByteArray.mk #[
     UInt8.ofNat ((n / 2 ^ 24) % 256),
@@ -328,6 +348,19 @@ private def parseConnCounts (word : String) (line : String) :
 
 private def parseCloseReceivedLine (line : String) : Option CloseCounts :=
   parseConnCounts "CLOSE_RECEIVED" line
+
+private structure EofInfo where
+  conn : Nat
+  close : Bool
+  tls : String
+
+private def parseEofLine (line : String) : Option EofInfo :=
+  let kvs := kvsAfter "P1_EOF" line
+  match (kv? kvs "conn").bind String.toNat?, kv? kvs "close", kv? kvs "tls" with
+  | some conn, some closeS, some tls => do
+      let close ← parseBoolToken closeS
+      pure { conn := conn, close := close, tls := tls }
+  | _, _, _ => none
 
 private def parseResetDoneLine (line : String) : Option CloseCounts :=
   parseConnCounts "RESET_DONE" line
@@ -928,6 +961,50 @@ private partial def awaitClosesGo (p : Peer)
 private def awaitCloses (p : Peer) (expected : List (Nat × Nat × Nat))
     (what : String) : EA Unit :=
   awaitClosesGo p expected what
+
+private partial def awaitCloseBeforeEofGo (p : Peer) (what : String)
+    (allowFlowBefore : Bool) (flows : List FlowInfo) :
+    EA (CloseCounts × List FlowInfo) := do
+  let line ← peerLine p what
+  if line.startsWith "FLOW_SENT " then
+    if !allowFlowBefore then
+      failAssert s!"{what}: unexpected Flow before CLOSE_RECEIVED: '{line.take 160}'"
+    else do
+      let f ← optionSetup (parseFlowSentLine line)
+        s!"{what}: malformed FLOW_SENT line: {line}"
+      awaitCloseBeforeEofGo p what allowFlowBefore (flows ++ [f])
+  else if line.startsWith "P1_DISPOSITION " then
+    failAssert s!"{what}: unexpected disposition before CLOSE_RECEIVED: '{line.take 160}'"
+  else if line.startsWith "P1_EOF " then
+    failSetup s!"{what}: peer session ended before AMQP Close: {line}"
+  else if line.startsWith "CLOSE_RECEIVED " then
+    let c ← optionSetup (parseCloseReceivedLine line)
+      s!"{what}: malformed CLOSE_RECEIVED line: {line}"
+    pure (c, flows)
+  else
+    failSetup s!"{what}: expected CLOSE_RECEIVED, got '{line.take 160}'"
+
+private def awaitCloseBeforeEof (p : Peer) (what : String)
+    (allowFlowBefore : Bool) : EA (CloseCounts × List FlowInfo) :=
+  awaitCloseBeforeEofGo p what allowFlowBefore []
+
+private def expectCleanEof (p : Peer) (conn : Nat) (what : String) : EA Unit := do
+  let line ← peerLine p what
+  if line.startsWith "P1_EOF " then do
+    let eof ← optionSetup (parseEofLine line)
+      s!"{what}: malformed P1_EOF line: {line}"
+    require (eof.conn == conn)
+      s!"{what}: P1_EOF conn {eof.conn} differs from {conn}"
+    require (eof.close)
+      s!"{what}: P1_EOF reports the session ended before AMQP Close"
+    require (eof.tls == "clean")
+      s!"{what}: P1_EOF tls '{eof.tls}' differs from a clean close_notify shutdown"
+  else if line.startsWith "FLOW_SENT " ||
+      line.startsWith "P1_DISPOSITION " ||
+      line.startsWith "CLOSE_RECEIVED " then
+    failAssert s!"{what}: expected P1_EOF immediately after CLOSE_RECEIVED, got '{line.take 160}'"
+  else
+    failSetup s!"{what}: expected a complete P1_EOF line, got '{line.take 160}'"
 
 private def expectHostOk {α : Type} (res : Except HError α)
     (what : String) : EA α :=
@@ -2444,6 +2521,295 @@ private def scenarioSV11 (e : Exec) (p : Peer) : EA Unit := do
   require (closeCounts.flows == 2)
     s!"SV11 CLOSE_RECEIVED parsed {closeCounts.flows} Flow(s) on the replacement session, expected initial + retained drain only (2), with no replenishing Flow after settlement"
 
+/-! ## SV8 — drain stops credit, waits admitted handlers, then settles -/
+
+private structure S8Slot where
+  entryCount : Nat := 0
+  exitCount : Nat := 0
+  payload : ByteArray := ByteArray.empty
+
+private def scenarioSV8 (_e : Exec) (p : Peer) : EA Unit := do
+  let port ← peerPort p
+  let clock ← ioA Runtime.HarnessClock.new
+  let mutex ← ioA (Std.Mutex.new ({} : S8Slot))
+  let release ← ioA (LeanIn.Task.Sync.Channel.new Unit 1)
+  let handler : SvcHandler := fun message => do
+    let payload ←
+      match messageData? message with
+      | some data => pure data
+      | none =>
+          throw (.protocol "amqp:internal-error" "unsupported"
+            "handler message is not one Data section")
+    ioClient (mutex.atomically do
+      let st ← get
+      set { st with
+        entryCount := st.entryCount + 1
+        payload := payload }
+      pure ())
+    let r ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv release)
+    match r with
+    | .value () => pure ()
+    | other =>
+        throw (.protocol "amqp:internal-error" "unsupported"
+          s!"release channel closed: {repr other}")
+    ioClient (mutex.atomically do
+      let st ← get
+      set { st with exitCount := st.exitCount + 1 }
+      pure ())
+  let source : SvcSource :=
+    { name := "A", host := "localhost", port := port.toUInt16,
+      clock := clock, handler := handler }
+  let opts : SvcOptions :=
+    { caFile := some "../channel/fixtures/trusted-ca.pem",
+      concurrency := 1,
+      drainDeadline := some (5000 : Std.Time.Millisecond.Offset) }
+  let host ← expectHostOk
+    (← captureHost (AmqpLeanIn.Host.start [source] opts))
+    "SV8 Host.start"
+
+  let receiverHandle ← expectAttaches p
+  expectPeerExact p "CONNECT 1"
+  let initial ← expectFlowSent p "SV8 initial Flow"
+  requireFlowOnConn initial 1 receiverHandle 0 1 none "SV8 initial Flow"
+
+  pSendLine p s!"SEND 1 {toHex msgD0}"
+  expectInboundTagged p 1 0 (be32Tag 0) msgD0 "SV8 inbound 0"
+  waitOption 30000 "SV8 handler entry 0" (mutex.atomically do
+    let st ← get
+    pure (if st.entryCount >= 1 then some () else none))
+
+  let drainHand ← LeanIn.Task.MonadAsync.spawn
+    (captureHost (AmqpLeanIn.Host.drain host))
+  let drainFlow ← expectFlowSent p "SV8 drain Flow"
+  requireFlowOnConn drainFlow 1 receiverHandle 1 0 (some true)
+    "SV8 drain Flow"
+
+  pSendLine p "SYNC 1"
+  let syncLine ← peerLine p "SV8 SYNCED"
+  if !syncLine.startsWith "SYNCED " then
+    failAssert s!"SV8: receiver frame observed while the handler was held: '{syncLine.take 160}'"
+  let syncCounts ← optionSetup (parseSyncedLine syncLine)
+    s!"SV8 malformed SYNCED line: {syncLine}"
+  require (syncCounts.conn == 1 && syncCounts.dispositions == 0 &&
+      syncCounts.flows == 2)
+    s!"SV8 before release: conn={syncCounts.conn} dispositions={syncCounts.dispositions} flows={syncCounts.flows}, expected conn 1, no disposition, and initial plus drain Flows (2)"
+
+  let drainCell ← ioA (LeanIn.Task.Join.value? drainHand.cell)
+  require (drainCell.isNone)
+    "SV8 Host.drain resolved while the admitted handler was still held"
+  let heldState ← ioA (mutex.atomically do pure (← get))
+  require (heldState.entryCount == 1 && heldState.exitCount == 0)
+    s!"SV8 handler state while held differs: entries={heldState.entryCount} exits={heldState.exitCount}"
+  require (heldState.payload == msgD0)
+    "SV8 handler payload differs from MSG_D0"
+
+  channelRelease release ()
+  waitOption 30000 "SV8 handler exit 0" (mutex.atomically do
+    let st ← get
+    pure (if st.exitCount >= 1 then some () else none))
+
+  let dispLine ← peerLine p "SV8 settlement disposition"
+  if dispLine.startsWith "FLOW_SENT " then
+    failAssert s!"SV8: replenishing Flow emitted after the drain Flow before settlement: '{dispLine.take 160}'"
+  require (dispLine.startsWith "P1_DISPOSITION ")
+    s!"SV8 expected P1_DISPOSITION after release, got '{dispLine.take 160}'"
+  let disp ← optionSetup (parseDispositionLine dispLine)
+    s!"SV8 malformed P1_DISPOSITION line: {dispLine}"
+  require (disp.conn == some 1 && disp.role == "receiver" &&
+      disp.first == 0 && disp.last == 0 && disp.settled &&
+      disp.state == "accepted")
+    s!"SV8 disposition differs for delivery 0: conn={repr disp.conn} role={disp.role} first={disp.first} last={disp.last} settled={disp.settled} state={disp.state}"
+
+  let drainRes ← LeanIn.Task.MonadAwait.await drainHand
+  match drainRes with
+  | .ok .settled => pure ()
+  | .ok other =>
+      failAssert s!"SV8 Host.drain returned {repr other} instead of .settled"
+  | .error err => failSetup s!"SV8 Host.drain failed: {repr err}"
+
+  expectCloseRows (← captureHost (AmqpLeanIn.Host.close host)) ["A"]
+    "SV8 Host.close"
+  let (closeCounts, _) ← awaitCloseBeforeEof p "SV8 close" false
+  require (closeCounts.conn == 1 && closeCounts.dispositions == 1 &&
+      closeCounts.flows == 2)
+    s!"SV8 CLOSE_RECEIVED conn={closeCounts.conn} dispositions={closeCounts.dispositions} flows={closeCounts.flows}, expected conn 1, the accepted delivery 0 disposition (1), and initial plus drain Flows only (2)"
+
+/-! ## SV9 — drain deadline expiry is a typed outcome, not a silent hang -/
+
+private structure S9Slot where
+  entries : List ByteArray := []
+  subjectEntries : Nat := 0
+  subjectExits : Nat := 0
+
+private def scenarioSV9 (_e : Exec) (p : Peer) : EA Unit := do
+  let port ← peerPort p
+  let hc ← ioA Runtime.HarnessClock.new
+  let mutex ← ioA (Std.Mutex.new ({} : S9Slot))
+  let release ← ioA (LeanIn.Task.Sync.Channel.new Unit 1)
+  let handler : SvcHandler := fun message => do
+    let payload ←
+      match messageData? message with
+      | some data => pure data
+      | none =>
+          throw (.protocol "amqp:internal-error" "unsupported"
+            "handler message is not one Data section")
+    ioClient (mutex.atomically do
+      let st ← get
+      set { st with entries := st.entries ++ [payload] }
+      pure ())
+    if payload == msgD0 then
+      pure ()
+    else if payload == msgD1 then do
+      ioClient (mutex.atomically do
+        let st ← get
+        set { st with subjectEntries := st.subjectEntries + 1 }
+        pure ())
+      let r ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv release)
+      match r with
+      | .value () => pure ()
+      | other =>
+          throw (.protocol "amqp:internal-error" "unsupported"
+            s!"release channel closed: {repr other}")
+      ioClient (mutex.atomically do
+        let st ← get
+        set { st with subjectExits := st.subjectExits + 1 }
+        pure ())
+    else
+      throw (.protocol "amqp:internal-error" "unsupported"
+        "unexpected handler payload")
+  let source : SvcSource :=
+    { name := "A", host := "localhost", port := port.toUInt16,
+      clock := hc, handler := handler }
+  let opts : SvcOptions :=
+    { caFile := some "../channel/fixtures/trusted-ca.pem",
+      concurrency := 1,
+      drainDeadline := some (1000 : Std.Time.Millisecond.Offset) }
+  let host ← expectHostOk
+    (← captureHost (AmqpLeanIn.Host.start [source] opts))
+    "SV9 Host.start"
+
+  let receiverHandle ← expectAttaches p
+  expectPeerExact p "CONNECT 1"
+  let initial ← expectFlowSent p "SV9 initial Flow"
+  requireFlowOnConn initial 1 receiverHandle 0 1 none "SV9 initial Flow"
+
+  pSendLine p s!"SEND 1 {toHex msgD0}"
+  expectInboundTagged p 1 0 (be32Tag 0) msgD0 "SV9 control inbound 0"
+  awaitSettlementState p 1 0 1 1 receiverHandle "accepted"
+    "SV9 control settlement"
+  let controlState ← ioA (mutex.atomically do pure (← get))
+  require (controlState.entries.length == 1 && controlState.entries.head? == some msgD0)
+    s!"SV9 control handler records are {repr (controlState.entries.map toHex)}, expected exactly MSG_D0"
+
+  pSendLine p s!"SEND 1 {toHex msgD1}"
+  expectInboundTagged p 1 1 (be32Tag 1) msgD1 "SV9 subject inbound 1"
+  waitOption 30000 "SV9 subject handler entry" (mutex.atomically do
+    let st ← get
+    pure (if st.subjectEntries >= 1 then some () else none))
+
+  let drainHand ← LeanIn.Task.MonadAsync.spawn
+    (captureHost (AmqpLeanIn.Host.drain host))
+  let drainFlow ← expectFlowSent p "SV9 drain Flow"
+  requireFlowOnConn drainFlow 1 receiverHandle 2 0 (some true)
+    "SV9 drain Flow"
+
+  let pPending ← waitPending hc (fun n => n >= 1) "SV9 drain deadline timer"
+  require (pPending >= 1)
+    s!"SV9 expected an armed drain deadline timer on source A's clock, pending={pPending}"
+  let moved ← ioTask (Runtime.HarnessClock.advance hc)
+  requireSetup moved "SV9 HarnessClock.advance found no pending drain deadline"
+  let nowNs ← ioA (Runtime.HarnessClock.now hc)
+  require (nowNs == 1000000000)
+    s!"SV9 advanced A's clock to {nowNs} ns, expected 1000000000 ns (1000 ms drain deadline)"
+
+  let drainRes ← LeanIn.Task.MonadAwait.await drainHand
+  match drainRes with
+  | .ok (.deadlineExpired sources) =>
+      require (sources == ["A"])
+        s!"SV9 Host.drain deadlineExpired sources {repr sources} differ from [\"A\"]"
+  | .ok .settled =>
+      failAssert "SV9 Host.drain returned .settled while the subject handler was still held"
+  | .error err =>
+      failAssert s!"SV9 Host.drain returned {repr err}"
+
+  let heldState ← ioA (mutex.atomically do pure (← get))
+  require (heldState.subjectEntries == 1 && heldState.subjectExits == 0)
+    s!"SV9 after deadline expiry: subject entries={heldState.subjectEntries} exits={heldState.subjectExits}, expected the handler still held"
+
+  pSendLine p "SYNC 1"
+  let syncLine ← peerLine p "SV9 SYNCED"
+  if !syncLine.startsWith "SYNCED " then
+    failAssert s!"SV9: frame observed after expiry while the subject was held: '{syncLine.take 160}'"
+  let syncCounts ← optionSetup (parseSyncedLine syncLine)
+    s!"SV9 malformed SYNCED line: {syncLine}"
+  require (syncCounts.conn == 1 && syncCounts.dispositions == 1 &&
+      syncCounts.flows == 3)
+    s!"SV9 after expiry: conn={syncCounts.conn} dispositions={syncCounts.dispositions} flows={syncCounts.flows}, expected conn 1, the control accepted disposition only (1), and initial plus replenishing plus drain Flows (3)"
+
+  channelRelease release ()
+  waitOption 30000 "SV9 subject handler exit" (mutex.atomically do
+    let st ← get
+    pure (if st.subjectExits >= 1 then some () else none))
+
+  expectCloseRows (← captureHost (AmqpLeanIn.Host.close host)) ["A"]
+    "SV9 Host.close"
+  let (closeCounts, _) ← awaitCloseBeforeEof p "SV9 close" false
+  require (closeCounts.conn == 1 && closeCounts.dispositions == 1 &&
+      closeCounts.flows == 3)
+    s!"SV9 CLOSE_RECEIVED conn={closeCounts.conn} dispositions={closeCounts.dispositions} flows={closeCounts.flows}, expected conn 1, the control disposition only (1, no disposition for subject delivery 1), and three Flows (initial, replenishing, drain; no replenishing Flow after expiry)"
+  expectCleanEof p 1 "SV9 P1_EOF"
+
+/-! ## SV10 — close completes through the owner-lane close state machine -/
+
+private def scenarioSV10 (_e : Exec) (p : Peer) : EA Unit := do
+  let port ← peerPort p
+  let hc ← ioA Runtime.HarnessClock.new
+  let handler : SvcHandler := fun _ => pure ()
+  let source : SvcSource :=
+    { name := "A", host := "localhost", port := port.toUInt16,
+      clock := hc, handler := handler }
+  let opts : SvcOptions :=
+    { caFile := some "../channel/fixtures/trusted-ca.pem" }
+  let host ← expectHostOk
+    (← captureHost (AmqpLeanIn.Host.start [source] opts))
+    "SV10 Host.start"
+
+  let receiverHandle ← expectAttaches p
+  expectPeerExact p "CONNECT 1"
+  let initial ← expectFlowSent p "SV10 initial Flow"
+  requireFlowOnConn initial 1 receiverHandle 0 1 none "SV10 initial Flow"
+
+  let firstRows ← expectHostOk
+    (← captureHost (AmqpLeanIn.Host.close host))
+    "SV10 first Host.close"
+  require (firstRows.map (fun r => r.source) == ["A"])
+    s!"SV10 first close rows are {repr (firstRows.map (fun r => r.source))}, expected [\"A\"]"
+
+  let (closeCounts, drainFlows) ← awaitCloseBeforeEof p "SV10 close" true
+  require (drainFlows.length <= 1)
+    s!"SV10: {drainFlows.length} Flows appeared before CLOSE_RECEIVED, but only one documented drain Flow is allowed"
+  for f in drainFlows do
+    require (f.conn == some 1 && f.handle == receiverHandle &&
+        f.drain == some true)
+      s!"SV10: Flow before CLOSE_RECEIVED is not a documented drain Flow on the receiver ATTACH handle: conn={repr f.conn} handle={f.handle} delivery-count={f.deliveryCount} link-credit={f.linkCredit} drain={repr f.drain}"
+  require (closeCounts.conn == 1 && closeCounts.dispositions == 0 &&
+      closeCounts.flows == 1 + drainFlows.length)
+    s!"SV10 CLOSE_RECEIVED conn={closeCounts.conn} dispositions={closeCounts.dispositions} flows={closeCounts.flows}, expected conn 1, no disposition, and initial plus at most one documented drain Flow"
+  expectCleanEof p 1 "SV10 P1_EOF"
+
+  let secondRows ← expectHostOk
+    (← captureHost (AmqpLeanIn.Host.close host))
+    "SV10 repeated Host.close"
+  require (closeRowsEq secondRows firstRows)
+    s!"SV10 repeated Host.close ledger differs: {repr secondRows} vs {repr firstRows}"
+  let accRes ← captureHost (AmqpLeanIn.Host.accounting host)
+  match accRes with
+  | .error .closed => pure ()
+  | .error err =>
+      failAssert s!"SV10 Host.accounting after close returned {repr err} instead of .closed"
+  | .ok rows =>
+      failAssert s!"SV10 Host.accounting after close returned rows {repr rows} instead of .closed"
+
 private def runScenario (mode : String) (scenario : Exec → Peer → EA Unit) : IO Unit :=
   withPeerMode mode fun peer => do
     let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
@@ -2468,6 +2834,9 @@ public def main (args : List String) : IO UInt32 := do
     | "SV5" => runScenario "sv5" scenarioSV5
     | "SV6" => runScenario "sv6" scenarioSV6
     | "SV7" => runScenario "sv7" scenarioSV7
+    | "SV8" => runScenario "sv8" scenarioSV8
+    | "SV9" => runScenario "sv9" scenarioSV9
+    | "SV10" => runScenario "sv10" scenarioSV10
     | "SV11" => runScenario "sv11" scenarioSV11
     | "SV12" => runScenario "sv12" scenarioSV12
     | "SV13" => runScenario "sv13" scenarioSV13
@@ -2476,7 +2845,7 @@ public def main (args : List String) : IO UInt32 := do
   let status ←
     try
       if id.isEmpty then
-        throw (IO.userError "SETUP: usage: amqp-leanin-service-contract SV1|SV2|SV3|SV4|SV5|SV6|SV7|SV11|SV12|SV13|SV13b")
+        throw (IO.userError "SETUP: usage: amqp-leanin-service-contract SV1|SV2|SV3|SV4|SV5|SV6|SV7|SV8|SV9|SV10|SV11|SV12|SV13|SV13b")
       runOne id
       IO.println s!"{id}: pass"
       pure (0 : UInt32)

@@ -33,6 +33,12 @@ Reports:
   CLOSE_RECEIVED conn=<n> dispositions=<n> flows=<n>
                                     the per-connection counts when a client Close
                                     is parsed; conn is its CONNECT number
+  P1_EOF conn=<n> close=<true|false> tls=<clean|ragged|timeout|error>
+                                    in sv9 and sv10, when the TLS stream ends:
+                                    whether the client's AMQP Close was parsed
+                                    before the end and how the TLS session ended
+                                    (clean = close_notify, ragged = EOF without
+                                    close_notify); other modes omit this line
   SYNCED conn=<n> dispositions=<n> flows=<n>
                                     the per-connection counts after draining
                                     already-flushed frames, in reply to SYNC
@@ -43,9 +49,9 @@ Reports:
   STATS attempts=<n> conns=<n> dispositions=<n> flows=<n>
                                     the run totals in reply to PROBE
 
-In the tagged session modes sv2, sv3, sv4, sv5, sv6, and sv7 every
-per-connection report carries ` conn=<n>`, and ATTACH lines carry the same
-suffix; the other modes keep the untagged report forms above. In sv7 each
+In the tagged session modes sv2, sv3, sv4, sv5, sv6, sv7, sv8, sv9, and sv10
+every per-connection report carries ` conn=<n>`, and ATTACH lines carry the
+same suffix; the other modes keep the untagged report forms above. In sv7 each
 parsed client Transfer is reported as OUTBOUND, settled accepted as
 DISPOSITION_SENT, and followed by the BARRIER snapshot of receiver
 dispositions parsed before that barrier.
@@ -56,13 +62,14 @@ Commands read from standard input, one per line:
                                     write one unsettled inbound delivery on the
                                     session and report INBOUND
   SEND <session> <payload-hex>      in sv1, sv12, sv2, sv3, sv4, sv5, sv6,
-                                    and sv7 write one unsettled inbound
-                                    delivery on that session with the next
-                                    assigned delivery id
+                                    sv7, sv8, sv9, and sv10 write one unsettled
+                                    inbound delivery on that session with the
+                                    next assigned delivery id
   PROBE                             report the current counters as STATS
-  SYNC <session>                    in sv2, sv3, sv4, sv5, sv6, and sv7 parse
-                                    every frame already flushed to that session
-                                    and report per-connection counts as SYNCED
+  SYNC <session>                    in sv2, sv3, sv4, sv5, sv6, sv7, sv8,
+                                    sv9, and sv10 parse every frame already
+                                    flushed to that session and report
+                                    per-connection counts as SYNCED
   RESET                             drop the active connection and report
                                     RESET_DONE with its parsed counts
 
@@ -90,6 +97,11 @@ Modes, selected by the first argument:
           every parsed outbound Transfer is settled accepted and reported with
           a BARRIER snapshot of the caller's receiver dispositions parsed
           before that barrier
+  sv8     one tagged session for the drain stop-credit and settle scenario
+  sv9     one tagged session for the drain deadline expiry scenario; after a
+          parsed AMQP Close the peer reads the TLS shutdown and reports P1_EOF
+  sv10    one tagged session for the close state machine scenario; after a
+          parsed AMQP Close the peer reads the TLS shutdown and reports P1_EOF
 """
 
 import importlib.util
@@ -128,8 +140,11 @@ SESSION_INCOMING_WINDOW = A1.PEER_SESSION_INCOMING_WINDOW
 SESSION_OUTGOING_WINDOW = A1.PEER_SESSION_OUTGOING_WINDOW
 PEER_SENDER_CREDIT = 8
 
-SESSION_MODES = ("sv1", "sv12", "sv2", "sv3", "sv4", "sv5", "sv6", "sv7")
-TAGGED_MODES = ("sv2", "sv3", "sv4", "sv5", "sv6", "sv7")
+SESSION_MODES = ("sv1", "sv12", "sv2", "sv3", "sv4", "sv5", "sv6", "sv7",
+                 "sv8", "sv9", "sv10")
+TAGGED_MODES = ("sv2", "sv3", "sv4", "sv5", "sv6", "sv7",
+                "sv8", "sv9", "sv10")
+TERMINAL_MODES = ("sv9", "sv10")
 
 _note_lock = threading.Lock()
 
@@ -325,7 +340,8 @@ class Peer:
     def _handle(self, sock, attempt):
         try:
             sock.settimeout(A1.SOCKET_TIMEOUT)
-            stream = self.context.wrap_socket(sock, server_side=True)
+            stream = self.context.wrap_socket(
+                sock, server_side=True, suppress_ragged_eofs=False)
         except Exception as exc:  # noqa: BLE001 - reported, not asserted
             note(f"ERROR attempt {attempt} TLS {type(exc).__name__}")
             close_quietly(sock)
@@ -408,10 +424,14 @@ class Peer:
                     [conn.stream], [], [], 0.02)[0]:
                 fr = conn.read_frame()
                 if fr is None:
-                    return ("eof", None)
+                    return ("eof", "clean")
                 return ("frame", fr)
+        except ssl.SSLEOFError:
+            return ("eof", "ragged")
+        except socket.timeout:
+            return ("eof", "timeout")
         except (ssl.SSLError, OSError, ValueError):
-            return ("eof", None)
+            return ("eof", "error")
         return ("idle", None)
 
     def _send_inbound(self, stream, delivery_id, payload, conn_id=None):
@@ -499,8 +519,34 @@ class Peer:
             dispositions, flows = counters.snapshot()
             note(f"CLOSE_RECEIVED conn={conn_id} "
                  f"dispositions={dispositions} flows={flows}")
+            if self.mode in TERMINAL_MODES:
+                self._await_tls_eof(conn, conn_id)
             return True
         return False
+
+    def _await_tls_eof(self, conn, conn_id):
+        # Read until the client ends the TLS session after its AMQP Close. A
+        # clean close_notify yields b""; a ragged TCP end raises SSLEOFError
+        # because the server socket was wrapped with suppress_ragged_eofs=False.
+        # The timeout only bounds liveness; no assertion is made here.
+        stream = conn.stream
+        try:
+            stream.settimeout(A1.SOCKET_TIMEOUT)
+            while True:
+                chunk = stream.recv(4096)
+                if not chunk:
+                    note(f"P1_EOF conn={conn_id} close=true tls=clean")
+                    return
+                note(f"ERROR conn={conn_id} {len(chunk)} octet(s) after AMQP Close")
+                return
+        except socket.timeout:
+            note(f"ERROR conn={conn_id} timeout waiting for TLS EOF")
+        except ssl.SSLEOFError:
+            note(f"P1_EOF conn={conn_id} close=true tls=ragged")
+        except ssl.SSLError:
+            note(f"P1_EOF conn={conn_id} close=true tls=error")
+        except OSError:
+            note(f"P1_EOF conn={conn_id} close=true tls=error")
 
     def _drain_available(self, conn, conn_id, counters):
         # Parse frames already flushed to the socket before a RESET drops the
@@ -525,6 +571,8 @@ class Peer:
         while True:
             kind, value = self._poll(conn, conn_id)
             if kind == "eof":
+                if self.mode in TERMINAL_MODES:
+                    note(f"P1_EOF conn={conn_id} close=false tls={value}")
                 return
             if kind == "idle":
                 continue
@@ -556,7 +604,7 @@ class Peer:
 
 
 MODES = ("sv13", "sv13b", "sv11", "sv1", "sv12", "sv2", "sv3", "sv4",
-         "sv5", "sv6", "sv7")
+         "sv5", "sv6", "sv7", "sv8", "sv9", "sv10")
 
 
 def main(argv):

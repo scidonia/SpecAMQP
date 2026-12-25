@@ -54,6 +54,11 @@ makes no assertions and reports one flushed line per parsed event:
 * `CLOSE_RECEIVED conn=<n> dispositions=<n> flows=<n>` when the client's Close
   is parsed, reporting the per-connection disposition and Flow counts and the
   connection's `CONNECT` number;
+* `P1_EOF conn=<n> close=<true|false> tls=<clean|ragged|timeout|error>` in
+  `sv9` and `sv10` when the TLS stream ends, reporting whether the client's
+  AMQP Close was parsed before the end and how the TLS session ended (`clean`
+  is a `close_notify` shutdown, `ragged` an EOF without `close_notify`); other
+  modes omit this line;
 * `SYNCED conn=<n> dispositions=<n> flows=<n>` in reply to `SYNC`, reporting
   that connection's disposition and Flow counts after parsing every frame
   already flushed to it;
@@ -63,34 +68,39 @@ makes no assertions and reports one flushed line per parsed event:
 * `STATS attempts=<n> conns=<n> dispositions=<n> flows=<n>` in reply to `PROBE`,
   reporting the run totals across connections.
 
-In the tagged session modes `sv2`, `sv3`, `sv4`, `sv5`, `sv6`, and `sv7`,
-every per-connection report line carries a trailing ` conn=<n>`, as do
-`ATTACH` and `INBOUND` lines; the other modes keep the untagged forms above.
-In `sv7` each parsed client Transfer is reported as `OUTBOUND`, settled
-accepted as `DISPOSITION_SENT`, and followed by the `BARRIER` snapshot of
-receiver dispositions parsed before that barrier.
+In the tagged session modes `sv2`, `sv3`, `sv4`, `sv5`, `sv6`, `sv7`, `sv8`,
+`sv9`, and `sv10`, every per-connection report line carries a trailing
+` conn=<n>`, as do `ATTACH` and `INBOUND` lines; the other modes keep the
+untagged forms above. In `sv7` each parsed client Transfer is reported as
+`OUTBOUND`, settled accepted as `DISPOSITION_SENT`, and followed by the
+`BARRIER` snapshot of receiver dispositions parsed before that barrier.
 
 Peer stdin commands are `SEND <delivery-id> <payload-hex>`, which writes one
 unsettled inbound Transfer and reports `INBOUND`, `PROBE`, which reports the
 current counters as `STATS`, and `RESET`, which drops the active connection and
-reports `RESET_DONE`. In `sv1`, `sv12`, `sv2`, `sv3`, `sv4`, `sv5`, `sv6`, and
-`sv7` the session-scoped form `SEND <session> <payload-hex>` writes one
-unsettled inbound Transfer on that session's connection, assigning delivery ids
-from 0 in order, and reports `INBOUND` with the assigned id, big-endian tag,
-and payload. In `sv2`, `sv3`, `sv4`, `sv5`, `sv6`, and `sv7`, `SYNC <session>`
-parses every frame already flushed to that session and reports the
-per-connection counts as `SYNCED`. The mode is `sv11`, `sv13`, `sv13b`, `sv1`,
-`sv12`, `sv2`, `sv3`, `sv4`, `sv5`, `sv6`, or `sv7`; each connection serves
-one session, `sv13b` accepts a positive-control connection followed by the
-subject connection, `sv11` serves sequential attempts across a reconnection,
-`sv1` accepts two sessions on one listener (session 1 mapped to source A,
-session 2 to source B), `sv12` settles a parsed outbound Transfer with an
-accepted receiver-role Disposition and reports it as `DISPOSITION_SENT`, `sv2`
-and `sv4` accept two tagged sessions (session 1 mapped to source A, session 2
-to source B), `sv3`, `sv5`, and `sv6` each serve one tagged session, and `sv7`
-serves one tagged session whose parsed outbound barrier Transfers are each
-settled accepted and reported with a `DISPOSITION_SENT` line and a `BARRIER`
-snapshot of the receiver dispositions parsed before that barrier.
+reports `RESET_DONE`. In `sv1`, `sv12`, `sv2`, `sv3`, `sv4`, `sv5`, `sv6`,
+`sv7`, `sv8`, `sv9`, and `sv10` the session-scoped form
+`SEND <session> <payload-hex>` writes one unsettled inbound Transfer on that
+session's connection, assigning delivery ids from 0 in order, and reports
+`INBOUND` with the assigned id, big-endian tag, and payload. In `sv2`, `sv3`,
+`sv4`, `sv5`, `sv6`, `sv7`, `sv8`, `sv9`, and `sv10`, `SYNC <session>` parses
+every frame already flushed to that session and reports the per-connection
+counts as `SYNCED`. The mode is `sv11`, `sv13`, `sv13b`, `sv1`, `sv12`, `sv2`,
+`sv3`, `sv4`, `sv5`, `sv6`, `sv7`, `sv8`, `sv9`, or `sv10`; each connection
+serves one session, `sv13b` accepts a positive-control connection followed by
+the subject connection, `sv11` serves sequential attempts across a
+reconnection, `sv1` accepts two sessions on one listener (session 1 mapped to
+source A, session 2 to source B), `sv12` settles a parsed outbound Transfer
+with an accepted receiver-role Disposition and reports it as
+`DISPOSITION_SENT`, `sv2` and `sv4` accept two tagged sessions (session 1
+mapped to source A, session 2 to source B), `sv3`, `sv5`, `sv6`, `sv8`, `sv9`,
+and `sv10` each serve one tagged session, and `sv7` serves one tagged session
+whose parsed outbound barrier Transfers are each settled accepted and reported
+with a `DISPOSITION_SENT` line and a `BARRIER` snapshot of the receiver
+dispositions parsed before that barrier. In `sv9` and `sv10`, after reporting
+`CLOSE_RECEIVED` the peer reads the client's TLS stream to its end and reports
+`P1_EOF`; a session end before the AMQP Close is reported as `P1_EOF` with
+`close=false`.
 
 ## Running one scenario
 
@@ -203,6 +213,47 @@ exact two-row, two-connection and empty-ledger readings are trusted.
 
 **Why:** every configured source is served on its own connection and accounted
 for.
+
+**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
+recorded under the service host base observation above.
+
+### SV10
+
+**Close completes through the owner-lane close state machine.**
+
+**Actor:** a compiled Lean caller with a running `AmqpLeanIn.Host.Host` and a
+peer.
+
+**Boundary:** `AmqpLeanIn.Host.close`, `AmqpLeanIn.Host.accounting`, and the
+peer's ordered terminal stream `CLOSE_RECEIVED` then `P1_EOF`.
+
+**Given:** `peer.py sv10` serves one tagged session, reports
+`CLOSE_RECEIVED` on parsing the client's AMQP Close, then reads the TLS stream
+to its end and reports `P1_EOF conn=<n> close=<true|false>
+tls=<clean|ragged|timeout|error>`; the host configures `closeNotify := true`
+on the source supervisor. One source A is configured with a no-op handler and
+the default `Options.drainDeadline := none`; no delivery is sent and no handler
+is held.
+
+**When:** the caller starts the host and reads the initial receiver Flow; calls
+`Host.close` and reads the peer's terminal stream under the harness liveness
+watchdog; calls `Host.close` again; then calls `Host.accounting`.
+
+**Then:** the initial Flow binds the receiver ATTACH handle with delivery-count
+0, link-credit 1, and no drain flag; the first `Host.close` returns `.ok` with
+rows whose source names are `["A"]`; the peer's complete terminal lines are
+`CLOSE_RECEIVED` immediately followed by `P1_EOF` with `conn=1`, `close=true`,
+and `tls=clean` (a documented drain Flow is allowed only before
+`CLOSE_RECEIVED`, and if present must be a drain Flow on the receiver ATTACH
+handle with `drain=true`; a session end before the AMQP Close or a partial
+line is a setup failure); the `CLOSE_RECEIVED` counts are `conn=1`,
+`dispositions=0`, and `flows` equal to the initial Flow plus any documented
+drain Flow; the repeated `Host.close` returns a structurally equal ledger; a
+later `Host.accounting` returns `.closed`; no product deadline is asserted
+(`HarnessClock` is not advanced and no elapsed time is read).
+
+**Why:** close runs the owner-lane close state machine, `closeNotify` supplies
+the clean TLS shutdown after the AMQP Close, and close is idempotent.
 
 **Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
 recorded under the service host base observation above.
@@ -699,6 +750,101 @@ settlement; close rows are `["A"]`.
 **Why:** the exact deferred delivery survives the handoff and is settled only
 by the owner after return, while the helper's outbound sends are observed in
 the separate sender ledger.
+
+**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
+recorded under the service host base observation above.
+
+### SV8
+
+**Drain stops credit, waits for admitted handlers, then settles.**
+
+**Actor:** a compiled Lean caller with a running `AmqpLeanIn.Host.Host`, a
+peer, a caller-owned handler release channel, and a retained drain task.
+
+**Boundary:** `AmqpLeanIn.Host.drain`, the retained `Host.drain` task cell, and
+the peer's parsed `FLOW_SENT`, `SYNCED`, `P1_DISPOSITION`, and
+`CLOSE_RECEIVED` reports.
+
+**Given:** `peer.py sv8` serves one tagged session and routes
+`SEND 1 <payload>` with delivery ids from 0. One source A is configured with
+`Options.concurrency := 1` and `Options.drainDeadline := some 5000` on A's
+injected `HarnessClock` (not advanced); the handler records its entry and
+payload and blocks on the caller's release channel.
+
+**When:** the caller starts the host and reads the initial receiver Flow; the
+peer sends delivery 0 with `MSG_D0`; the caller awaits handler entry; starts
+`Host.drain` as a retained task; observes the peer drain Flow; issues `SYNC 1`
+while the handler is held; checks the drain task cell is unresolved; releases
+the handler and awaits handler exit; reads the accepted disposition; awaits
+the drain result; closes the host; and reads `CLOSE_RECEIVED`.
+
+**Then:** the initial Flow binds the receiver ATTACH handle with delivery-count
+0, link-credit 1, and no drain flag; the drain Flow binds the same handle with
+delivery-count 1, link-credit 0 (the window of 1 minus the one received
+delivery), and `drain=true`; while the handler is held `SYNCED` reports
+`conn=1 dispositions=0 flows=2`, so no disposition and no replenishing Flow
+exist before release; the drain task cell is unresolved and the handler still
+held with payload `MSG_D0`; after release the peer reports a receiver-role,
+settled, accepted disposition bound to `first=last=0` and no Flow follows the
+drain Flow; the drain task resolves `.settled` only after the handler returned
+and its accepted disposition appeared; close rows are `["A"]` and
+`CLOSE_RECEIVED conn=1 dispositions=1 flows=2`, binding exactly one disposition
+and the initial plus drain Flows with no replenishing Flow after drain or
+settlement.
+
+**Why:** drain stops receiver credit, waits for admitted handlers, and settles
+only what completed, without granting new credit.
+
+**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
+recorded under the service host base observation above.
+
+### SV9
+
+**Drain deadline expiry is a typed outcome, not a silent hang.**
+
+**Actor:** a compiled Lean caller with a running `AmqpLeanIn.Host.Host`, a
+peer, an injected `LeanIn.Runtime.HarnessClock`, and a caller-owned handler
+release channel.
+
+**Boundary:** `AmqpLeanIn.Host.drain`, `AmqpLeanIn.Service.Source.clock`, the
+peer's parsed `FLOW_SENT`, `SYNCED`, `P1_DISPOSITION`, `CLOSE_RECEIVED`, and
+`P1_EOF` reports, and `Host.close`.
+
+**Given:** `peer.py sv9` serves one tagged session and routes
+`SEND 1 <payload>` with delivery ids from 0. One source A is configured with
+`Options.concurrency := 1` and `Options.drainDeadline := some 1000` on A's
+injected `HarnessClock`; the handler returns normally for the control payload
+`MSG_D0` and records its entry and payload for the subject payload `MSG_D1`,
+then blocks on the caller's release channel.
+
+**When:** the caller starts the host and reads the initial receiver Flow; the
+peer sends control delivery 0 with `MSG_D0` and the caller awaits its accepted
+settlement and handler record; the peer sends subject delivery 1 with `MSG_D1`
+and the caller awaits its handler entry; starts `Host.drain` as a retained
+task; observes the peer drain Flow and waits for an armed timer on A's
+`HarnessClock` (`HarnessClock.pending >= 1`); advances A's clock once by the
+armed 1000 ms drain deadline; awaits the drain result; issues `SYNC 1` while
+the subject handler is still held; releases the handler and awaits its exit;
+closes the host; reads `CLOSE_RECEIVED` and `P1_EOF`.
+
+**Then:** the initial Flow binds the receiver ATTACH handle with delivery-count
+0, link-credit 1, and no drain flag; control delivery 0's accepted settlement
+is a receiver-role, settled, accepted disposition bound to `first=last=0` with
+a replenishing Flow on the same handle with delivery-count 1, link-credit 1,
+and no drain flag, the in-run affirmative control for the disposition detector;
+the drain Flow binds the same handle with delivery-count 2, link-credit 0, and
+`drain=true`; after advancing the injected clock, `Host.drain` returns
+`.deadlineExpired ["A"]` while the subject handler is still held (no elapsed
+host time is read); `SYNCED` after expiry reports `conn=1 dispositions=1
+flows=3`; after the handler is released and the host closes, the peer reports
+`CLOSE_RECEIVED` with `conn=1 dispositions=1 flows=3` and then `P1_EOF` with
+`conn=1 close=true tls=clean`, so the control disposition of 1 is the only
+receiver disposition and subject delivery 1 has no receiver disposition after
+expiry or teardown, with no replenishing Flow after expiry.
+
+**Why:** under virtual time, deadline expiry is observable as a typed
+`DrainOutcome` rather than a silent hang, and the unreturned delivery is never
+settled or credited.
 
 **Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
 recorded under the service host base observation above.
