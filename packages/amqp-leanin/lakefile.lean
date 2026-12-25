@@ -63,12 +63,10 @@ pinned Lean toolchain, the materialised LeanIn and sc_tls sources, the
 `leanin-core` sibling, and the root package's modules; building its precompiled
 modules needs the `leanin` shell's native inputs.
 
-The glob selects the root `AmqpLeanIn` module. There are no submodules under
-`AmqpLeanIn/` yet, so `Glob.one` is used: `Glob.andSubmodules` would require
-that directory to exist on disk, which an empty directory does not guarantee
-in a fresh checkout. Add `.andSubmodules` back when the first submodule lands.
-`precompileModules` builds native objects for the modules, which the LeanIn
-`@[extern]` opaques require.
+The glob selects the root `AmqpLeanIn` module and its submodules under
+`AmqpLeanIn/` (the error vocabulary and the TLS channel). `precompileModules`
+builds native objects for the modules, which the LeanIn `@[extern]` opaques
+require.
 
 The executable is a separate, non-default target: it links the LeanIn and sc_tls
 native archives and therefore needs the `leanin` shell's libuv and OpenSSL
@@ -76,7 +74,7 @@ inputs. Building and running it is a focused check, not part of the root build.
 -/
 @[default_target]
 lean_lib AmqpLeanIn where
-  globs := #[.one `AmqpLeanIn]
+  globs := #[.andSubmodules `AmqpLeanIn]
   precompileModules := true
 
 /--
@@ -91,4 +89,15 @@ archives would select shared `.so` files instead of the static archives.
 -/
 lean_exe «amqp-leanin-echo» where
   root := `AmqpLeanIn
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
+The channel behavior-contract driver. It lives under `tests/channel` and is a
+separate, non-default target: it links the same native archives as the echo
+executable, and building or running it is the focused contract check rather
+than part of the library build.
+-/
+lean_exe «amqp-leanin-channel-contract» where
+  root := `Driver
+  srcDir := "tests/channel"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
