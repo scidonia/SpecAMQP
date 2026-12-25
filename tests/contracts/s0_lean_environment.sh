@@ -6,11 +6,13 @@
 #
 # Observable contract:
 #
-#   1. the toolchain on `PATH` is the pinned Lean, and the project's
-#      `lean-toolchain` agrees with both this repository's flake and TemperMint's
-#      pin record, so the specification composes with downstream proof work;
-#   2. mathlib is pinned to the same revision as TemperMint's flake, so a module
-#      proved here can be required there;
+#   1. the tracked `toolchain/downstream-pins.toml` records TemperMint's 4.31
+#      Lean/mathlib pin, and that recorded pin differs from this project's; the
+#      record is a downstream divergence, not a pin this repository shares, so
+#      no downstream proof composition is claimed across it;
+#   2. the toolchain on `PATH`, `lean/lean-toolchain`, the shell's
+#      `SPECAMQP_LEAN_TOOLCHAIN`, and the flake's mathlib pin are this
+#      project's Lean 4.35 closure;
 #   3. the project resolves its mathlib closure from the provisioned, gitignored
 #      `lean/.lake` and builds the generated modules with the remote cache
 #      disabled;
@@ -23,7 +25,6 @@
 set -euo pipefail
 
 readonly root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-readonly upstream="${SPECAMQP_TEMPERMINT_ROOT:-$(cd "$root/.." && pwd)/TemperMint}"
 
 die() {
   printf 's0_lean_environment: FAIL: %s\n' "$1" >&2
@@ -38,50 +39,81 @@ trap 'rm -rf "$tmp"' EXIT
 command -v lean >/dev/null || die "lean is not on PATH: run inside \`nix develop .#spec\`"
 command -v lake >/dev/null || die "lake is not on PATH: run inside \`nix develop .#spec\`"
 
-# 1. Toolchain identity -----------------------------------------------------
-lean_version="$(lean --version 2>&1 | head -1)"
-case "$lean_version" in
-  *"4.31.0"*) note "lean on PATH is $lean_version" ;;
-  *) die "lean is not the pinned 4.31.0: $lean_version" ;;
-esac
-
+# 1. The downstream pin is recorded and diverges ----------------------------
 readonly toolchain_file="$root/lean/lean-toolchain"
 [ -f "$toolchain_file" ] || die "missing lean/lean-toolchain"
 toolchain="$(tr -d '[:space:]' <"$toolchain_file")"
-[ "$toolchain" = "leanprover/lean4:v4.31.0" ] ||
-  die "lean/lean-toolchain is '$toolchain', expected 'leanprover/lean4:v4.31.0'"
-[ "${SPECAMQP_LEAN_TOOLCHAIN:-}" = "$toolchain" ] ||
-  die "the shell exposes SPECAMQP_LEAN_TOOLCHAIN='${SPECAMQP_LEAN_TOOLCHAIN:-}' but the project pins '$toolchain'"
-note "project toolchain matches the shell: $toolchain"
 
-if [ -f "$upstream/toolchain/pins.toml" ]; then
-  upstream_toolchain="$(
-    python3 - "$upstream/toolchain/pins.toml" <<'PY'
-import sys, tomllib
-with open(sys.argv[1], "rb") as handle:
-    print(tomllib.load(handle)["lean"]["toolchain"])
-PY
-  )"
-  [ "$upstream_toolchain" = "$toolchain" ] ||
-    die "TemperMint pins '$upstream_toolchain' but this project pins '$toolchain'"
-  note "TemperMint's pin record agrees: $upstream_toolchain"
-else
-  printf 'skip TemperMint pin record: %s not present\n' "$upstream/toolchain/pins.toml"
-fi
-
-# 2. mathlib revision agreement ---------------------------------------------
-readonly our_mathlib="$(
+readonly local_mathlib="$(
   sed -n 's#.*mathlib4/\([0-9a-f]\{40\}\).*#\1#p' "$root/flake.nix" | head -1
 )"
-[ -n "$our_mathlib" ] || die "cannot read the mathlib revision from flake.nix"
-if [ -f "$upstream/flake.nix" ]; then
-  upstream_mathlib="$(sed -n 's#.*mathlib4/\([0-9a-f]\{40\}\).*#\1#p' "$upstream/flake.nix" | head -1)"
-  [ "$upstream_mathlib" = "$our_mathlib" ] ||
-    die "mathlib drift: this project pins $our_mathlib, TemperMint pins $upstream_mathlib"
-  note "mathlib revision matches TemperMint: ${our_mathlib:0:12}"
-else
-  printf 'skip TemperMint flake comparison: %s/flake.nix not present\n' "$upstream"
-fi
+[ -n "$local_mathlib" ] || die "cannot read the mathlib revision from flake.nix"
+
+readonly downstream_file="$root/toolchain/downstream-pins.toml"
+[ -f "$downstream_file" ] || die "missing toolchain/downstream-pins.toml"
+
+# Read the managed record structurally rather than trusting a comment or a
+# table name. It must declare exactly one Lean identity, the downstream one,
+# so an ambiguous record cannot silently satisfy the divergence check.
+downstream_pins="$(
+  python3 - "$downstream_file" <<'PY'
+import sys, tomllib
+
+with open(sys.argv[1], "rb") as handle:
+    record = tomllib.load(handle)
+
+pins = []
+
+def collect(node):
+    if isinstance(node, dict):
+        if "toolchain" in node and "mathlib_revision" in node:
+            pins.append((node["toolchain"], node["mathlib_revision"]))
+        for value in node.values():
+            collect(value)
+
+collect(record)
+if len(pins) != 1:
+    print(f"expected exactly one Lean pin record, found {len(pins)}", file=sys.stderr)
+    raise SystemExit(1)
+print(pins[0][0])
+print(pins[0][1])
+PY
+)" || die "cannot read the downstream Lean pin from toolchain/downstream-pins.toml"
+downstream_toolchain="$(printf '%s\n' "$downstream_pins" | sed -n '1p')"
+downstream_mathlib="$(printf '%s\n' "$downstream_pins" | sed -n '2p')"
+
+[ "$downstream_toolchain" = "leanprover/lean4:v4.31.0" ] ||
+  die "the downstream pin record says '$downstream_toolchain', expected TemperMint's 'leanprover/lean4:v4.31.0'"
+[ "$downstream_mathlib" = "fabf563a7c95a166b8d7b6efca11c8b4dc9d911f" ] ||
+  die "the downstream pin record says mathlib '$downstream_mathlib', expected TemperMint's 'fabf563a7c95a166b8d7b6efca11c8b4dc9d911f'"
+
+# TemperMint's pin is its own, not a requirement this repository shares. The
+# local closure must differ from it; equal values would restore the old
+# equality claim this contract used to enforce.
+[ "$downstream_toolchain" != "$toolchain" ] ||
+  die "the recorded downstream Lean pin is '$downstream_toolchain', equal to the local '$toolchain': the divergence is not recorded"
+[ "$downstream_mathlib" != "$local_mathlib" ] ||
+  die "the recorded downstream mathlib revision is $downstream_mathlib, equal to the local $local_mathlib: the divergence is not recorded"
+note "downstream Lean pin is recorded and differs: local $toolchain, downstream $downstream_toolchain"
+note "downstream mathlib pin is recorded and differs: local ${local_mathlib:0:12}, downstream ${downstream_mathlib:0:12}"
+
+# 2. Local closure identity -------------------------------------------------
+[ "$toolchain" = "leanprover/lean4:v4.35.0" ] ||
+  die "lean/lean-toolchain is '$toolchain', expected 'leanprover/lean4:v4.35.0'"
+[ "${SPECAMQP_LEAN_TOOLCHAIN:-}" = "$toolchain" ] ||
+  die "the shell exposes SPECAMQP_LEAN_TOOLCHAIN='${SPECAMQP_LEAN_TOOLCHAIN:-}' but the project pins '$toolchain'"
+
+lean_version="$(lean --version 2>&1 | head -1)"
+case "$lean_version" in
+  *"4.35.0"*) note "lean on PATH is $lean_version" ;;
+  *) die "lean is not the pinned 4.35.0: $lean_version" ;;
+esac
+
+[ "$local_mathlib" = "56a005855ea17e0b0958f73ec801ae140b0a1679" ] ||
+  die "flake.nix pins mathlib '$local_mathlib', expected '56a005855ea17e0b0958f73ec801ae140b0a1679'"
+[ "${SPECAMQP_MATHLIB_REVISION:-}" = "$local_mathlib" ] ||
+  die "the shell exposes SPECAMQP_MATHLIB_REVISION='${SPECAMQP_MATHLIB_REVISION:-}' but flake.nix pins '$local_mathlib'"
+note "local closure: $toolchain with mathlib ${local_mathlib:0:12}"
 
 # 3. Offline resolution and generated modules -------------------------------
 readonly lake_dir="$root/lean/.lake"

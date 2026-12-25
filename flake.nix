@@ -1,52 +1,68 @@
 {
   description = "SpecAMQP — lock-pinned Lean environment for the AMQP 1.0 specification";
 
-  # Lean and mathlib are pinned to exactly the revisions TemperMint pins
-  # (`../TemperMint/toolchain/pins.toml`), so the specification's modules can be
-  # required directly by downstream proof work with no version surgery. The
-  # values are repeated literally here because Nix only sees files tracked by
-  # Git, and `tests/contracts/s0_lean_environment.sh` is what keeps this record
-  # and the specification's own record of the downstream pins in agreement.
+  # Lean and mathlib are pinned to this repository's own Lean 4.35.0 closure.
+  # TemperMint, the downstream implementation work, remains at its Lean 4.31
+  # pin (`../TemperMint/toolchain/pins.toml`), so the two toolchains diverge:
+  # the specification's modules cannot be required by that downstream proof
+  # work until TemperMint moves or pins an older SpecAMQP revision. The values
+  # are repeated literally here because Nix only sees files tracked by Git, and
+  # `toolchain/downstream-pins.toml` records TemperMint's values so the
+  # divergence stays explicit.
   #
-  # This repository needs no Rust, Charon or Aeneas: it holds the specification,
-  # not an implementation.
+  # This repository needs no Rust, Charon or Aeneas: the Rust implementation and
+  # its extraction belong to TemperMint.
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/b3d51a0365f6695e7dd5cdf3e180604530ed33b4";
 
     mathlib = {
-      url = "github:leanprover-community/mathlib4/fabf563a7c95a166b8d7b6efca11c8b4dc9d911f";
+      url = "github:leanprover-community/mathlib4/56a005855ea17e0b0958f73ec801ae140b0a1679";
       flake = false;
     };
     batteries = {
-      url = "github:leanprover-community/batteries/fa08db58b30eb033edcdab331bba000827f9f785";
+      url = "github:leanprover-community/batteries/66e469188fe07963e5cf666c7d4433f45b8131c5";
       flake = false;
     };
     quote4 = {
-      url = "github:leanprover-community/quote4/f46324995fca5f0483b742e4eb4daec7f4ee50d2";
+      url = "github:leanprover-community/quote4/dce0ad79c486cb1fb504af04f953c3466b0c6db8";
       flake = false;
     };
     aesop = {
-      url = "github:leanprover-community/aesop/e3cb2f741431ce31bf73549fb52316a57368b06f";
+      url = "github:leanprover-community/aesop/4a174c490d8707121c4a9290800489f105d85e07";
       flake = false;
     };
     proofwidgets = {
-      url = "github:leanprover-community/ProofWidgets4/24b0d9dc081c5423f8eec7e866c441e5184f29d9";
+      url = "github:leanprover-community/ProofWidgets4/df72b022e558978a1c50264cfc4d7fec86fa8e04";
       flake = false;
     };
     importGraph = {
-      url = "github:leanprover-community/import-graph/5c7542ed018c78194f1e2b903eaf6a792b74c03d";
+      url = "github:leanprover-community/import-graph/a41f0e9a4dea23188ea9cc1c41ac9f8bbafe0b93";
       flake = false;
     };
     leanSearchClient = {
-      url = "github:leanprover-community/LeanSearchClient/c5d5b8fe6e5158def25cd28eb94e4141ad97c843";
+      url = "github:leanprover-community/LeanSearchClient/d6b4c7be5be75ec4917c873ac50c756dc1436372";
       flake = false;
     };
     plausible = {
-      url = "github:leanprover-community/plausible/63045536fe95024e6c18fc7b48e03f506701c5bc";
+      url = "github:leanprover-community/plausible/dfa4f38190d07c37e315953e08b90fe2d95b3c24";
       flake = false;
     };
     lean4cli = {
-      url = "github:leanprover/lean4-cli/92564e5770e4d09f2d86dfbf8ada1e9c715b384c";
+      url = "github:leanprover/lean4-cli/c24fe6078c630e89b489bffe59b3e20ac30d12c8";
+      flake = false;
+    };
+
+    # The LeanIn runtime package v0.34.0 and the sc_tls session bridge v0.9.0
+    # (the package requires both directly; LeanIn 0.34 declares only its
+    # sibling leanin-core). These are the upstream release commits;
+    # `flake.lock` records them, and the shells materialise the trees so the
+    # package builds offline.
+    leanin = {
+      url = "github:scidonia/leanin/49e73fd50da0d53ab2f9dbf07b659b24ef84397d";
+      flake = false;
+    };
+    sc_tls = {
+      url = "github:scidonia/sc-tls-lean/d6496a88f9a08288b9fb418a40144095175deb86";
       flake = false;
     };
   };
@@ -64,6 +80,8 @@
       leanSearchClient,
       plausible,
       lean4cli,
+      leanin,
+      sc_tls,
       ...
     }:
     let
@@ -71,17 +89,17 @@
 
       pkgs = import nixpkgs { inherit system; };
 
-      # Lean `v4.31.0`, the toolchain the pinned mathlib revision expects. The
+      # Lean `v4.35.0`, the toolchain the pinned mathlib revision expects. The
       # release tarball is pinned by SHA-256 rather than installed through elan:
       # elan resolves `lean-toolchain` by downloading from the network, which an
       # offline acceptance run may not do.
       leanDistribution = pkgs.stdenv.mkDerivation {
         pname = "lean4";
-        version = "4.31.0";
+        version = "4.35.0";
 
         src = pkgs.fetchurl {
-          url = "https://github.com/leanprover/lean4/releases/download/v4.31.0/lean-4.31.0-linux.tar.zst";
-          hash = "sha256-B6YzzI2RUcvAiCXqTN2lDUsCosnLhSwBMbEwRvScrX8=";
+          url = "https://github.com/leanprover/lean4/releases/download/v4.35.0/lean-4.35.0-linux.tar.zst";
+          hash = "sha256-colZekRUMkbJInuMrlAXZ+CVzhf21Ei5X8So3Jcmj20=";
         };
 
         nativeBuildInputs = [
@@ -90,7 +108,7 @@
         ];
         buildInputs = [ pkgs.stdenv.cc.cc.lib ];
 
-        sourceRoot = "lean-4.31.0-linux";
+        sourceRoot = "lean-4.35.0-linux";
         dontConfigure = true;
         dontBuild = true;
 
@@ -265,26 +283,40 @@
           GIT_CONFIG_COUNT = toString (builtins.length repositories);
         };
 
-      specShell = pkgs.mkShell {
-        name = "spec";
+      mkLeanShell =
+        {
+          name,
+          nativePackages ? [ ],
+        }:
+        pkgs.mkShell {
+          inherit name;
 
-        packages = [
-          leanDistribution
-          leanWorkspace
-          pkgs.git
-          pkgs.python3
-        ];
+          packages = [
+            leanDistribution
+            leanWorkspace
+            pkgs.git
+            pkgs.python3
+          ] ++ nativePackages;
 
-        env = leanWorkspaceGitSafeDirectory // {
-          SPECAMQP_LEAN_TOOLCHAIN = "leanprover/lean4:v4.31.0";
-          SPECAMQP_MATHLIB_REVISION = "fabf563a7c95a166b8d7b6efca11c8b4dc9d911f";
+          env = leanWorkspaceGitSafeDirectory // {
+            SPECAMQP_LEAN_TOOLCHAIN = "leanprover/lean4:v4.35.0";
+            SPECAMQP_MATHLIB_REVISION = "56a005855ea17e0b0958f73ec801ae140b0a1679";
 
-          # The prewarmed workspace the shell provisions from: a store path, so
-          # nothing is fetched.
-          SPECAMQP_LEAN_WORKSPACE = "${leanWorkspace}";
-        };
+            # The prewarmed workspace the shell provisions from: a store path,
+            # so nothing is fetched.
+            SPECAMQP_LEAN_WORKSPACE = "${leanWorkspace}";
 
-        shellHook = ''
+            # The LeanIn and sc_tls sources at the revisions in `flake.lock`.
+            # The shell copies them into the package's configured path
+            # dependencies; every byte comes from these store paths, so the
+            # copies are the locked sources and nothing is fetched. The LeanIn
+            # tree includes its sibling `leanin-core` package. These are
+            # sources only: the `leanin` shell adds the native inputs.
+            SPECAMQP_LEANIN_SOURCE = "${leanin}";
+            SPECAMQP_SC_TLS_SOURCE = "${sc_tls}";
+          };
+
+          shellHook = ''
           # The host may have an unrelated elan/lean on PATH; the pinned
           # toolchain must win, otherwise `lake` would resolve `lean-toolchain`
           # through elan and try to download a toolchain during an offline run.
@@ -309,12 +341,13 @@
           # Applied to every command this shell runs, interactive or not. The
           # classification is per repository and rests on that repository's
           # evidence contract: nothing here compares a recorded environment.
-          # `s0_lean_environment.sh` reads `lean --version` and the planner-owned
-          # manifest rather than executable-path identity, and the wrapper execs
-          # the same pinned store binary unchanged, so what a contract observes is
-          # unchanged by construction. SPECAMQP_LEAN_NICE=0 is the only opt-out:
-          # set it before entering the shell for a diagnostic or evidence shell
-          # that must see an unmodified PATH.
+          # `s0_lean_environment.sh` reads `lean --version` and the committed
+          # Lake resolution manifest rather than executable-path identity, and
+          # the wrapper execs the same pinned store binary unchanged, so what a
+          # contract observes is unchanged by construction.
+          # SPECAMQP_LEAN_NICE=0 is the only opt-out: set it before entering the
+          # shell for a diagnostic or evidence shell that must see an unmodified
+          # PATH.
           if [ "''${SPECAMQP_LEAN_NICE:-1}" != "0" ]; then
             spec_nice_dir="''${TMPDIR:-/tmp}/specamqp-lean-nice"
             spec_nice_failure=""
@@ -342,9 +375,9 @@
               lean() { command "${pkgs.coreutils}/bin/nice" -n 19 "${leanDistribution}/bin/lean" "$@"; }
               export -nf lake lean
             else
-              printf 'spec: the low-priority Lean shim could not be installed: %s\n' "$spec_nice_failure" >&2
-              printf 'spec: Lean would run at normal priority, which this shell does not do\n' >&2
-              printf 'spec: set SPECAMQP_LEAN_NICE=0 if an unshimmed shell is what you want\n' >&2
+              printf '${name}: the low-priority Lean shim could not be installed: %s\n' "$spec_nice_failure" >&2
+              printf '${name}: Lean would run at normal priority, which this shell does not do\n' >&2
+              printf '${name}: set SPECAMQP_LEAN_NICE=0 if an unshimmed shell is what you want\n' >&2
               # Louder than the provisioning policy below, which warns in an
               # interactive shell: an unshimmed Lean is not the state this shell
               # promises, and the escape hatch exists to make that deliberate.
@@ -370,8 +403,8 @@
           # dependency copy. The hook decides whether that failure is fatal; the
           # marker stays absent after any failure, so the next entry retries.
           provision_step_failed() {
-            printf 'spec: provisioning the writable Lean workspace failed: %s\n' "$1" >&2
-            printf 'spec: the Lean project would resolve against an incomplete %s/.lake\n' "$PWD/lean" >&2
+            printf '${name}: provisioning the writable Lean workspace failed: %s\n' "$1" >&2
+            printf '${name}: the Lean project would resolve against an incomplete %s/.lake\n' "$PWD/lean" >&2
           }
 
           provision_lean_project() {
@@ -413,23 +446,86 @@
             done
           }
 
+          # The package's two path dependencies are materialised through the
+          # flake at the revisions in `flake.lock` and copied into the ignored
+          # `lean/.lake/amqp-leanin/packages` tree that the package's Lake
+          # configuration names. The LeanIn copy carries its sibling
+          # `leanin-core` package, which the package requires by its own path.
+          # Lake therefore resolves them without a Git revision to fetch, and
+          # the package directory holds no dependency copy. The marker names
+          # the source store path, so a changed pin replaces both copies while
+          # an unchanged one is left alone.
+          provision_leanin_dependencies() {
+            local project="$PWD/lean" root marker dep source stamp
+            [ -n "''${SPECAMQP_LEANIN_SOURCE:-}" ] || return 0
+            [ -n "''${SPECAMQP_SC_TLS_SOURCE:-}" ] || return 0
+            [ -d "$project" ] || return 0
+            root="$project/.lake/amqp-leanin"
+            marker="$root/.specamqp-source"
+            stamp="$SPECAMQP_LEANIN_SOURCE:$SPECAMQP_SC_TLS_SOURCE"
+            if [ "$(cat "$marker" 2>/dev/null)" != "$stamp" ]; then
+              mkdir -p "$root/packages" ||
+                { provision_step_failed "mkdir -p $root/packages"; return 1; }
+              for dep in LeanIn sc_tls; do
+                case "$dep" in
+                  LeanIn) source="$SPECAMQP_LEANIN_SOURCE" ;;
+                  sc_tls) source="$SPECAMQP_SC_TLS_SOURCE" ;;
+                esac
+                rm -rf "$root/packages/$dep" ||
+                  { provision_step_failed "rm -rf $root/packages/$dep"; return 1; }
+                cp -a "$source" "$root/packages/$dep" ||
+                  { provision_step_failed "cp -a $source $root/packages/$dep"; return 1; }
+                chmod -R u+w "$root/packages/$dep" ||
+                  { provision_step_failed "chmod -R u+w $root/packages/$dep"; return 1; }
+              done
+              printf '%s\n' "$stamp" >"$marker" ||
+                { provision_step_failed "writing $marker"; return 1; }
+            fi
+          }
+
           # Automation (including `nix develop --command`) must fail loudly
           # rather than run with an unusable Lean project, so a failed
           # provisioning exits the shell. An interactive shell is only warned:
           # tearing down the user's session would be worse than the diagnostic
           # above, and the next entry retries once the cause is fixed.
-          if ! provision_lean_project; then
+          provision_failed() {
             case "$-" in
-              *i*) printf 'spec: this interactive shell keeps running with an unusable Lean project\n' >&2 ;;
-              *) printf 'spec: refusing to run commands against a half-provisioned Lean project\n' >&2
+              *i*) printf '${name}: this interactive shell keeps running with an unusable Lean project\n' >&2 ;;
+              *) printf '${name}: refusing to run commands against a half-provisioned Lean project\n' >&2
                  exit 1 ;;
             esac
+          }
+
+          if ! provision_lean_project || ! provision_leanin_dependencies; then
+            provision_failed
           fi
         '';
       };
+
+      specShell = mkLeanShell { name = "spec"; };
+
+      leaninShell = mkLeanShell {
+        name = "leanin";
+        # The LeanIn runtime and the sc_tls OpenSSL bridge both compile native
+        # archives and link libuv/OpenSSL, so the package's default library and
+        # executable build in this shell. LeanIn 0.34 folds its production
+        # archives into its shared library and sc_tls compiles its OpenSSL
+        # bridge against the headers; both need the development inputs, and the
+        # executable links libssl/libcrypto. The root `spec` shell keeps its
+        # compiler-only environment.
+        nativePackages = [
+          pkgs.libuv
+          pkgs.libuv.dev
+          pkgs.openssl
+          pkgs.openssl.dev
+        ];
+      };
     in
     {
-      devShells.${system}.spec = specShell;
+      devShells.${system} = {
+        spec = specShell;
+        leanin = leaninShell;
+      };
 
       packages.${system} = {
         inherit leanDistribution leanWorkspace;

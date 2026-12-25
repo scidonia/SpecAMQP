@@ -210,13 +210,13 @@ receivers.
    `EndpointConforms` statement proved at its own frozen type rather than merely recoverable through
    the projection.
 5. Update all 26 ledger dispositions only when their carriers exist, classifying each as checked,
-   structural, or still deferred. Regenerate the generated corpus, coverage, and
-   `toolchain/spec-manifest.sha1` in the same accepted movement.
+   structural, or still deferred. Regenerate the generated corpus and coverage in the same
+   accepted movement.
 6. Acceptance is: all twelve scenarios pass in both artefacts with pinned conditions/classes; the
    widened acceptance module binds the existing `Impl.Core` endpoint; the projection and widened
    conformance statements are accepted at their frozen types; `EndpointConforms` remains proved at
    its unchanged type; the old R3 and R4 contracts stay green; package build, proof-integrity,
-   ledger, generator-fidelity, citation, manifest, exchange, and wire-differential gates pass in the
+   ledger, generator-fidelity, citation, exchange, and wire-differential gates pass in the
    pinned shell with `LAKE_NO_CACHE=1`.
 
 ## Constraints and resolved decisions

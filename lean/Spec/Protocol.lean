@@ -45,6 +45,7 @@ state alone (`state`, `outgoing`, `incoming`, `peerBegun`, `windows`, `handleMax
   with the endpoint and the unsettled history does not.
 -/
 
+import Harness.Octets
 import Spec.WidenedState
 
 namespace SpecAMQP.Spec.Protocol

@@ -187,27 +187,26 @@ Directories appear with their first real file: no empty scaffolding, no build ca
 
 ## 15. Repository and toolchain decisions
 
-- **The specification's toolchain is Lean only.** `lean-toolchain` pins `leanprover/lean4:v4.31.0` and mathlib `v4.31.0`, with nixpkgs `b3d51a0365f6695e7dd5cdf3e180604530ed33b4` for the prewarmed closure — the same Lean and mathlib revisions TemperMint pins, so the specification's modules compose with downstream proof work without version surgery. This repository requires no Rust, Charon, or Aeneas.
-- **Downstream pins are recorded, not required.** `toolchain/downstream-pins.toml` records TemperMint's Charon `a5591f6b94c8575a6ba2ae71090614a722f2b011` (LLBC `0.1.263`), Aeneas `227f4e7ac70d687a6b1a4871b3304f5a1c6994bf`, and rustc `nightly-2026-09-17` as the identities the downstream consumer uses, so the handoff names exact revisions. A read-only contract checks that our Lean/mathlib revisions still match TemperMint's, so the two repositories cannot drift apart silently.
+- **The specification's toolchain is Lean only.** `lean-toolchain` pins `leanprover/lean4:v4.35.0` and mathlib `56a005855ea17e0b0958f73ec801ae140b0a1679` (`v4.35.0`), with nixpkgs `b3d51a0365f6695e7dd5cdf3e180604530ed33b4` for the prewarmed closure. TemperMint remains at its Lean 4.31/mathlib pin, so the two toolchains diverge: the specification's modules do not compose with downstream proof work until TemperMint moves or pins an older SpecAMQP revision. This repository requires no Rust, Charon, or Aeneas.
+- **Downstream pins are recorded, not required.** `toolchain/downstream-pins.toml` records TemperMint's Charon `a5591f6b94c8575a6ba2ae71090614a722f2b011` (LLBC `0.1.263`), Aeneas `227f4e7ac70d687a6b1a4871b3304f5a1c6994bf`, rustc `nightly-2026-09-17`, and its Lean 4.31/mathlib `fabf563…` pin as the identities the downstream consumer uses, so the handoff names exact revisions. A read-only contract checks that the recorded downstream Lean/mathlib values remain distinct from this repository's 4.35 pins, so the divergence cannot be mistaken for shared agreement.
 - **Integration contract.** The Lean project is a normal Lake package with path-based module names (`Spec.*`, `Contracts.*`, `Proofs.*`, `Generated.*` under namespace `SpecAMQP.*`), importable as a dependency by downstream tooling; no symlink or re-export layer. **No new dependencies** beyond Lean, mathlib, and the pinned closure without a recorded decision; the scripts use the Python standard library. `.feature` contracts are executed by `scripts/run-contracts.py`, adopting TemperMint's runner idiom, added with the first feature contract rather than in advance.
 
 ## 16. Contracts, ownership, and test forms
 
-Planner-owned (coder and reviewer MUST NOT modify; a changed file requires an explicit planner update plus a regenerated SHA-1 manifest, which `tests/contracts/s0_spec_manifest.sh` recomputes and compares):
+Path ownership is declared by the work item's `ownedPaths`; the selected workflow decides who
+authors the plan, contracts, implementation, and review. There is no repository-level
+planner/coder path table. The evidence rules below still apply.
 
-- `toolchain/sources.toml`, `toolchain/downstream-pins.toml`; everything under `ledger/`, including dispositions and ambiguities
-- `tests/contracts/**` including schemas, fixtures and feature files
-- `lean/Spec/**`, `lean/Contracts/**`, `lean/Harness/**` (the reason-class vocabulary is contract, mirrored in `tests/contracts/exchange-vector.schema.json`)
-- `vectors/**` once a vector is committed as contract
-
-Coder-owned: `flake.nix`, `flake.lock`, `scripts/**` (including `scripts/loopback/**`), `lean/Proofs/**`, `lean/Ref/**`, `lean/Impl/**`, `lean/Shell/**`, `lean/Generated/**` (regenerated only), `AGENTS.md` and `HANDOFF.md` under planner review. `lean/Impl/Transport.lean` is the one coder-owned file whose *content* is a declared trust claim: the trust gate pins `@[extern]` to that path and prints the count, so a change shows up in a gate's output rather than only in a diff.
+`lean/Impl/Transport.lean` is the declared trust boundary: the trust gate pins `@[extern]` to
+that path and prints the count, so a change shows up in a gate's output rather than only in a
+diff.
 
 Test forms:
 
 - **Specification properties and invariants** are theorem/interface-conformance contracts, not Given/When/Then: they are mathematics over a defined domain.
 - **Vector replay and mutation tiers** are BDD scenarios at the harness boundary, where the actor is the operator running the driver over a corpus and the observable outcome is the verdict report and exit status; the driver's refusal diagnostics are contract, not incidental log wording.
 - **Ledger, schema, and provenance checks** are data/workflow contracts; **generators are contracts too**: a generator must reproduce its committed output byte-for-byte, and a mutation of its input must change that output.
-- **No test may call a network service, a model, a real clock, or randomness.** Third-party capture is manual, off-gate, and its *outputs* are committed; replay is offline. Any generated input uses a committed seed. **Failure-first**: every new contract is run and observed failing before its implementation, with the exact command and diagnostic recorded. A test never observed to fail protects nothing.
+- **No test may call a network service, a model, a real clock, or randomness.** Third-party capture is manual, off-gate, and its *outputs* are committed; replay is offline. Any generated input uses a committed seed. **Failure-first**: every new contract is run and observed failing at its own assertion before the change; where the slice already exists, reconstruct the pre-change state in an isolated copy as the selected workflow requires. Record the command and diagnostic. A test never observed to fail protects nothing.
 
 The history behind these rules — what each one cost, in the order it was bought — is `RECORD/WorkingAgreements.md`.
 
@@ -238,7 +237,6 @@ alias shell='nix --extra-experimental-features "nix-command flakes" develop --of
 shell bash tests/contracts/s0_sources_ledger.sh      # vendored identity, ledger, dispositions
 shell bash tests/contracts/s0_tables_fidelity.sh     # generated tables current and load-bearing
 shell bash tests/contracts/s0_lean_environment.sh    # pinned toolchain, mathlib, offline resolution
-shell bash tests/contracts/s0_spec_manifest.sh       # planner-owned files as the manifest records them
 shell bash tests/contracts/s0_vector_citations.sh    # every citation resolves
 shell bash tests/contracts/s0_generator_fidelity.sh  # each corpus is what its generator produces
 shell bash tests/contracts/s1_proof_integrity.sh     # no hidden trust; axiom inventories per theorem
@@ -284,7 +282,7 @@ This repository holds the specification **and** a reference implementation of it
 2. **The ledger and coverage report** — so implementation milestones can claim clause-level coverage in the same units as the specification, and gaps are visible on both sides.
 3. **The vector corpus** — positive, negative, and recorded — as the differential and regression suite for any implementation, with the schema already frozen.
 4. **The executable specification** (`lake exe amqp-spec`) — the oracle for spec-vs-implementation differential testing, and the reason vectors can be checked without writing a checker.
-5. **The Lean/mathlib pin agreement** — so the specification's modules can be required directly by downstream proofs.
+5. **The recorded Lean/mathlib divergence** — so the downstream pin is explicit and no composition claim is made across it.
 6. **Requirements that need tooling changes**, for scheduling in TemperMint rather than implementing here: multi-target extraction sharing one source-closure identity; a certificate binding the specification, model, corpus, and a `Conforms`-style theorem; a certificate kind whose claim is "refines a specification" rather than "computes a specified value"; per-module proof-cost accounting; and a corpus dimension in replay that regenerates and compares every claim-bearing input byte-identically.
 
 ### 23.1 The implementation track

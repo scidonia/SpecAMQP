@@ -452,7 +452,7 @@ theorem arrayUnassignedEmptyJson_items :
     arrayUnassignedEmptyJson.getObjValAs? (Array Json) "items" = .ok #[] := by
   simp only [Json.getObjValAs?]
   rw [show arrayUnassignedEmptyJson.getObjValD "items" = Json.arr #[] from rfl]
-  simp only [Lean.FromJson.fromJson?, Array.fromJson?, Array.mapM_empty]
+  simp only [Lean.FromJson.fromJson?, Lean.Array.fromJson?, Array.mapM_empty]
   rfl
 
 /-- **The witness is carrier-reachable**, which is the domain `ValueWriterAgree` is stated over and

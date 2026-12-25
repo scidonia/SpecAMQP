@@ -159,8 +159,7 @@ theorem ofCode_matched (code : Nat) (kind : SpecAMQP.Ref.Frame.Kind)
       SpecAMQP.Spec.Frame.FrameType.ofCode code = some frameType ∧ refKind frameType = kind := by
   unfold SpecAMQP.Ref.Frame.Kind.ofCode at h
   unfold SpecAMQP.Spec.Frame.FrameType.ofCode
-  simp only [SpecAMQP.Ref.Frame.amqpType, SpecAMQP.Ref.Frame.saslType,
-    SpecAMQP.Spec.Frame.amqpTypeCode, SpecAMQP.Spec.Frame.saslTypeCode] at h ⊢
+  simp only [(show SpecAMQP.Ref.Frame.amqpType = 0 from rfl), (show SpecAMQP.Ref.Frame.saslType = 1 from rfl), (show SpecAMQP.Spec.Frame.amqpTypeCode = 0 from rfl), (show SpecAMQP.Spec.Frame.saslTypeCode = 1 from rfl)] at h ⊢
   split at h <;> simp_all [refKind]
 
 /-- What the frame layer reads out of a body: `none` if it is not a described value (the layout
@@ -412,8 +411,7 @@ theorem spec_refuses_short (bytes : Octets) (h : bytes.size < 8) :
     ∃ refusal, SpecAMQP.Spec.Frame.readFrame bytes = .error refusal ∧
       refusal.reasonClass = "truncated" := by
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets]
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl)]
   rw [if_pos h]
   exact ⟨_, rfl, rfl⟩
 
@@ -423,8 +421,7 @@ theorem spec_refuses_size_below_header (bytes : Octets)
     ∃ refusal, SpecAMQP.Spec.Frame.readFrame bytes = .error refusal ∧
       refusal.reasonClass = "sizeMismatch" := by
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets, SpecAMQP.Spec.Frame.sizeOctets, beAt_eq]
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Spec.Frame.sizeOctets = 4 from rfl), beAt_eq]
   rw [if_neg h₁, if_pos h₂]
   exact ⟨_, rfl, rfl⟩
 
@@ -435,9 +432,7 @@ theorem spec_refuses_doff_below_minimum (bytes : Octets)
     ∃ refusal, SpecAMQP.Spec.Frame.readFrame bytes = .error refusal ∧
       refusal.reasonClass = "sizeMismatch" := by
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets, SpecAMQP.Spec.Frame.sizeOctets,
-    SpecAMQP.Spec.Frame.minDoff, beAt_eq]
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Spec.Frame.sizeOctets = 4 from rfl), (show SpecAMQP.Spec.Frame.minDoff = 2 from rfl), beAt_eq]
   rw [if_neg h₁, if_neg h₂, if_pos h₃]
   exact ⟨_, rfl, rfl⟩
 
@@ -449,10 +444,7 @@ theorem spec_refuses_doff_past_size (bytes : Octets)
     ∃ refusal, SpecAMQP.Spec.Frame.readFrame bytes = .error refusal ∧
       refusal.reasonClass = "sizeMismatch" := by
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets, SpecAMQP.Spec.Frame.sizeOctets,
-    SpecAMQP.Spec.Frame.minDoff, SpecAMQP.Spec.Frame.doffWord, SpecAMQP.Spec.Frame.bodyStart,
-    beAt_eq]
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Spec.Frame.sizeOctets = 4 from rfl), (show SpecAMQP.Spec.Frame.minDoff = 2 from rfl), (show SpecAMQP.Spec.Frame.doffWord = 4 from rfl), (show ∀ doff, SpecAMQP.Spec.Frame.bodyStart doff = doff * SpecAMQP.Spec.Frame.doffWord from fun doff => rfl), beAt_eq]
   rw [if_neg h₁, if_neg h₂, if_neg h₃, if_pos h₄]
   exact ⟨_, rfl, rfl⟩
 
@@ -465,10 +457,7 @@ theorem spec_refuses_buffer_shorter_than_size (bytes : Octets)
     ∃ refusal, SpecAMQP.Spec.Frame.readFrame bytes = .error refusal ∧
       refusal.reasonClass = "truncated" := by
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets, SpecAMQP.Spec.Frame.sizeOctets,
-    SpecAMQP.Spec.Frame.minDoff, SpecAMQP.Spec.Frame.doffWord, SpecAMQP.Spec.Frame.bodyStart,
-    beAt_eq]
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Spec.Frame.sizeOctets = 4 from rfl), (show SpecAMQP.Spec.Frame.minDoff = 2 from rfl), (show SpecAMQP.Spec.Frame.doffWord = 4 from rfl), (show ∀ doff, SpecAMQP.Spec.Frame.bodyStart doff = doff * SpecAMQP.Spec.Frame.doffWord from fun doff => rfl), beAt_eq]
   rw [if_neg h₁, if_neg h₂, if_neg h₃, if_neg h₄, if_pos h₅]
   exact ⟨_, rfl, rfl⟩
 
@@ -484,10 +473,7 @@ theorem spec_refuses_unassigned_type (bytes : Octets)
   have h₆' : SpecAMQP.Spec.Frame.FrameType.ofCode (SpecAMQP.Ref.Frame.beAt bytes 5 1) = none :=
     (ofCode_none_iff _).mpr h₆
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets, SpecAMQP.Spec.Frame.sizeOctets,
-    SpecAMQP.Spec.Frame.minDoff, SpecAMQP.Spec.Frame.doffWord, SpecAMQP.Spec.Frame.bodyStart,
-    beAt_eq, h₆']
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Spec.Frame.sizeOctets = 4 from rfl), (show SpecAMQP.Spec.Frame.minDoff = 2 from rfl), (show SpecAMQP.Spec.Frame.doffWord = 4 from rfl), (show ∀ doff, SpecAMQP.Spec.Frame.bodyStart doff = doff * SpecAMQP.Spec.Frame.doffWord from fun doff => rfl), beAt_eq, h₆']
   rw [if_neg h₁, if_neg h₂, if_neg h₃, if_neg h₄, if_neg h₅]
   exact ⟨_, rfl, rfl⟩
 
@@ -521,10 +507,7 @@ theorem spec_refuses_truncated_body (bytes : Octets) (e : SpecAMQP.Spec.Codec.Re
     ∃ refusal, SpecAMQP.Spec.Frame.readFrame bytes = .error refusal ∧
       refusal.reasonClass = "sizeMismatch" := by
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets, SpecAMQP.Spec.Frame.sizeOctets,
-    SpecAMQP.Spec.Frame.minDoff, SpecAMQP.Spec.Frame.doffWord, SpecAMQP.Spec.Frame.bodyStart,
-    SpecAMQP.Spec.Frame.channelOctets, beAt_eq, hτ]
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Spec.Frame.sizeOctets = 4 from rfl), (show SpecAMQP.Spec.Frame.minDoff = 2 from rfl), (show SpecAMQP.Spec.Frame.doffWord = 4 from rfl), (show ∀ doff, SpecAMQP.Spec.Frame.bodyStart doff = doff * SpecAMQP.Spec.Frame.doffWord from fun doff => rfl), (show SpecAMQP.Spec.Frame.channelOctets = 2 from rfl), beAt_eq, hτ]
   rw [if_neg h₁, if_neg h₂, if_neg h₃, if_neg h₄, if_neg h₅, if_neg hne, hdec]
   dsimp only []
   rw [if_pos htrunc]
@@ -546,10 +529,7 @@ theorem spec_refuses_body (bytes : Octets) (e : SpecAMQP.Spec.Codec.Refusal)
     ∃ refusal, SpecAMQP.Spec.Frame.readFrame bytes = .error refusal ∧
       refusal.reasonClass = e.reasonClass := by
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets, SpecAMQP.Spec.Frame.sizeOctets,
-    SpecAMQP.Spec.Frame.minDoff, SpecAMQP.Spec.Frame.doffWord, SpecAMQP.Spec.Frame.bodyStart,
-    SpecAMQP.Spec.Frame.channelOctets, beAt_eq, hτ]
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Spec.Frame.sizeOctets = 4 from rfl), (show SpecAMQP.Spec.Frame.minDoff = 2 from rfl), (show SpecAMQP.Spec.Frame.doffWord = 4 from rfl), (show ∀ doff, SpecAMQP.Spec.Frame.bodyStart doff = doff * SpecAMQP.Spec.Frame.doffWord from fun doff => rfl), (show SpecAMQP.Spec.Frame.channelOctets = 2 from rfl), beAt_eq, hτ]
   rw [if_neg h₁, if_neg h₂, if_neg h₃, if_neg h₄, if_neg h₅, if_neg hne, hdec]
   dsimp only []
   rw [if_neg hpass]
@@ -571,10 +551,7 @@ theorem spec_refuses_performative_past_size (bytes : Octets) (body : SpecAMQP.Sp
     ∃ refusal, SpecAMQP.Spec.Frame.readFrame bytes = .error refusal ∧
       refusal.reasonClass = "sizeMismatch" := by
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets, SpecAMQP.Spec.Frame.sizeOctets,
-    SpecAMQP.Spec.Frame.minDoff, SpecAMQP.Spec.Frame.doffWord, SpecAMQP.Spec.Frame.bodyStart,
-    SpecAMQP.Spec.Frame.channelOctets, beAt_eq, hτ]
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Spec.Frame.sizeOctets = 4 from rfl), (show SpecAMQP.Spec.Frame.minDoff = 2 from rfl), (show SpecAMQP.Spec.Frame.doffWord = 4 from rfl), (show ∀ doff, SpecAMQP.Spec.Frame.bodyStart doff = doff * SpecAMQP.Spec.Frame.doffWord from fun doff => rfl), (show SpecAMQP.Spec.Frame.channelOctets = 2 from rfl), beAt_eq, hτ]
   rw [if_neg h₁, if_neg h₂, if_neg h₃, if_neg h₄, if_neg h₅, if_neg hne, hdec]
   dsimp only []
   rw [if_pos hpast]
@@ -598,10 +575,7 @@ theorem spec_refuses_malformed_body (bytes : Octets) (body : SpecAMQP.Spec.Codec
     ∃ refusal, SpecAMQP.Spec.Frame.readFrame bytes = .error refusal ∧
       refusal.reasonClass = "malformed" := by
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets, SpecAMQP.Spec.Frame.sizeOctets,
-    SpecAMQP.Spec.Frame.minDoff, SpecAMQP.Spec.Frame.doffWord, SpecAMQP.Spec.Frame.bodyStart,
-    SpecAMQP.Spec.Frame.channelOctets, beAt_eq, hτ, hdec]
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Spec.Frame.sizeOctets = 4 from rfl), (show SpecAMQP.Spec.Frame.minDoff = 2 from rfl), (show SpecAMQP.Spec.Frame.doffWord = 4 from rfl), (show ∀ doff, SpecAMQP.Spec.Frame.bodyStart doff = doff * SpecAMQP.Spec.Frame.doffWord from fun doff => rfl), (show SpecAMQP.Spec.Frame.channelOctets = 2 from rfl), beAt_eq, hτ, hdec]
   rw [if_neg h₁, if_neg h₂, if_neg h₃, if_neg h₄, if_neg h₅, if_neg hne, if_neg hpast]
   exact ⟨_, rfl, rfl⟩
 
@@ -622,10 +596,7 @@ theorem spec_refuses_unresolved_descriptor (bytes : Octets)
     ∃ refusal, SpecAMQP.Spec.Frame.readFrame bytes = .error refusal ∧
       refusal.reasonClass = "unsupported" := by
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets, SpecAMQP.Spec.Frame.sizeOctets,
-    SpecAMQP.Spec.Frame.minDoff, SpecAMQP.Spec.Frame.doffWord, SpecAMQP.Spec.Frame.bodyStart,
-    SpecAMQP.Spec.Frame.channelOctets, beAt_eq, hτ, hdec, hdecl]
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Spec.Frame.sizeOctets = 4 from rfl), (show SpecAMQP.Spec.Frame.minDoff = 2 from rfl), (show SpecAMQP.Spec.Frame.doffWord = 4 from rfl), (show ∀ doff, SpecAMQP.Spec.Frame.bodyStart doff = doff * SpecAMQP.Spec.Frame.doffWord from fun doff => rfl), (show SpecAMQP.Spec.Frame.channelOctets = 2 from rfl), beAt_eq, hτ, hdec, hdecl]
   rw [if_neg h₁, if_neg h₂, if_neg h₃, if_neg h₄, if_neg h₅, if_neg hne, if_neg hpast]
   exact ⟨_, rfl, rfl⟩
 
@@ -648,10 +619,7 @@ theorem spec_refuses_role_mismatch (bytes : Octets)
     ∃ refusal, SpecAMQP.Spec.Frame.readFrame bytes = .error refusal ∧
       refusal.reasonClass = "unsupported" := by
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets, SpecAMQP.Spec.Frame.sizeOctets,
-    SpecAMQP.Spec.Frame.minDoff, SpecAMQP.Spec.Frame.doffWord, SpecAMQP.Spec.Frame.bodyStart,
-    SpecAMQP.Spec.Frame.channelOctets, beAt_eq, hτ, hdec, hdecl]
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Spec.Frame.sizeOctets = 4 from rfl), (show SpecAMQP.Spec.Frame.minDoff = 2 from rfl), (show SpecAMQP.Spec.Frame.doffWord = 4 from rfl), (show ∀ doff, SpecAMQP.Spec.Frame.bodyStart doff = doff * SpecAMQP.Spec.Frame.doffWord from fun doff => rfl), (show SpecAMQP.Spec.Frame.channelOctets = 2 from rfl), beAt_eq, hτ, hdec, hdecl]
   rw [if_neg h₁, if_neg h₂, if_neg h₃, if_neg h₄, if_neg h₅, if_neg hne, if_neg hpast, hrole]
   exact ⟨_, rfl, rfl⟩
 
@@ -675,10 +643,7 @@ theorem spec_reads_empty_frame (bytes : Octets) (frameType : SpecAMQP.Spec.Frame
           bytes.extract 8 (SpecAMQP.Ref.Frame.beAt bytes 4 1 * 4), none, #[]⟩,
         SpecAMQP.Ref.Frame.beAt bytes 0 4) := by
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets, SpecAMQP.Spec.Frame.sizeOctets,
-    SpecAMQP.Spec.Frame.minDoff, SpecAMQP.Spec.Frame.doffWord, SpecAMQP.Spec.Frame.bodyStart,
-    SpecAMQP.Spec.Frame.channelOctets, beAt_eq, hτ]
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Spec.Frame.sizeOctets = 4 from rfl), (show SpecAMQP.Spec.Frame.minDoff = 2 from rfl), (show SpecAMQP.Spec.Frame.doffWord = 4 from rfl), (show ∀ doff, SpecAMQP.Spec.Frame.bodyStart doff = doff * SpecAMQP.Spec.Frame.doffWord from fun doff => rfl), (show SpecAMQP.Spec.Frame.channelOctets = 2 from rfl), beAt_eq, hτ]
   rw [if_neg h₁, if_neg h₂, if_neg h₃, if_neg h₄, if_neg h₅, if_pos h₇]
 
 /-- A frame carrying a performative, as the record the reference's reader built: the same body,
@@ -708,10 +673,7 @@ theorem spec_reads_body (bytes : Octets) (frameType : SpecAMQP.Spec.Frame.FrameT
             (SpecAMQP.Ref.Frame.beAt bytes 0 4)⟩,
         SpecAMQP.Ref.Frame.beAt bytes 0 4) := by
   unfold SpecAMQP.Spec.Frame.readFrame
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets, SpecAMQP.Spec.Frame.headerOctets, SpecAMQP.Spec.Frame.sizeOctets,
-    SpecAMQP.Spec.Frame.minDoff, SpecAMQP.Spec.Frame.doffWord, SpecAMQP.Spec.Frame.bodyStart,
-    SpecAMQP.Spec.Frame.channelOctets, beAt_eq, hτ]
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl), (show SpecAMQP.Spec.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Spec.Frame.sizeOctets = 4 from rfl), (show SpecAMQP.Spec.Frame.minDoff = 2 from rfl), (show SpecAMQP.Spec.Frame.doffWord = 4 from rfl), (show ∀ doff, SpecAMQP.Spec.Frame.bodyStart doff = doff * SpecAMQP.Spec.Frame.doffWord from fun doff => rfl), (show SpecAMQP.Spec.Frame.channelOctets = 2 from rfl), beAt_eq, hτ]
   rw [if_neg h₁, if_neg h₂, if_neg h₃, if_neg h₄, if_neg h₅, if_neg h₇, hdec]
   dsimp only []
   rw [if_neg hpast, hdecl]
@@ -736,8 +698,7 @@ theorem ref_answer_matched (valueAgreement : ValueLayersAgree) (bytes : Octets) 
     intro other used hok
     unfold SpecAMQP.Ref.Frame.readFrame at hok
     simp only [] at hok
-    dsimp only [SpecAMQP.Ref.Frame.headerOctets, SpecAMQP.Ref.Frame.minDoff,
-      SpecAMQP.Ref.Frame.wordOctets, SpecAMQP.Ref.Frame.channelOctets] at hok
+    simp only [(show SpecAMQP.Ref.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Ref.Frame.minDoff = 2 from rfl), (show SpecAMQP.Ref.Frame.wordOctets = 4 from rfl), (show SpecAMQP.Ref.Frame.channelOctets = 2 from rfl)] at hok
     by_cases h₁ : bytes.size < 8
     · rw [if_pos h₁] at hok
       exact absurd hok (by simp)
@@ -862,8 +823,7 @@ theorem ref_answer_matched (valueAgreement : ValueLayersAgree) (bytes : Octets) 
     intro failure herr
     unfold SpecAMQP.Ref.Frame.readFrame at herr
     simp only [] at herr
-    dsimp only [SpecAMQP.Ref.Frame.headerOctets, SpecAMQP.Ref.Frame.minDoff,
-      SpecAMQP.Ref.Frame.wordOctets, SpecAMQP.Ref.Frame.channelOctets] at herr
+    simp only [(show SpecAMQP.Ref.Frame.headerOctets = 8 from rfl), (show SpecAMQP.Ref.Frame.minDoff = 2 from rfl), (show SpecAMQP.Ref.Frame.wordOctets = 4 from rfl), (show SpecAMQP.Ref.Frame.channelOctets = 2 from rfl)] at herr
     by_cases h₁ : bytes.size < 8
     · rw [if_pos h₁] at herr
       simp only [Except.error.injEq] at herr

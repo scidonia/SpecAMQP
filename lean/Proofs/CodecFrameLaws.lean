@@ -114,8 +114,7 @@ theorem accepted_frames_carry_performatives :
   intro bytes frame consumed h
   rw [decodeFrame_eq_ok_iff] at h
   unfold readFrame at h
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets] at h
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl)] at h
   repeat' split at h
   all_goals grind [carriesPerformative_eq]
 
@@ -131,8 +130,7 @@ theorem consumed_is_the_declared_size :
   intro bytes frame consumed h
   rw [decodeFrame_eq_ok_iff] at h
   unfold readFrame at h
-  simp only [SpecAMQP.Spec.Frame.declaredSize, SpecAMQP.Spec.Frame.declaredDoff,
-    SpecAMQP.Spec.Frame.doffOctets] at h
+  simp only [(show ∀ bytes, SpecAMQP.Spec.Frame.declaredSize bytes = SpecAMQP.Spec.Frame.beAt bytes 0 SpecAMQP.Spec.Frame.sizeOctets from fun bytes => rfl), (show ∀ bytes, SpecAMQP.Spec.Frame.declaredDoff bytes = SpecAMQP.Spec.Frame.beAt bytes 4 SpecAMQP.Spec.Frame.doffOctets from fun bytes => rfl), (show SpecAMQP.Spec.Frame.doffOctets = 1 from rfl)] at h
   repeat' split at h
   all_goals grind
 

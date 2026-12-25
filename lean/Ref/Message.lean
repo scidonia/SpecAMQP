@@ -309,7 +309,7 @@ mutual
 /-- One field's value against the declared type at its position. A null states no value, so
 it is the absence of the field: forbidden where the artifact declares the field mandatory,
 and otherwise the same as omitting a trailing one. -/
-def checkTyped (declared : String) (requires : Option String) (mandatory : Bool)
+def checkTyped (declared : String) («requires» : Option String) (mandatory : Bool)
     (value : Value) : Except Refusal Unit :=
   if value == .null then
     if mandatory then
@@ -322,7 +322,7 @@ def checkTyped (declared : String) (requires : Option String) (mandatory : Bool)
       .error (malformed s!"the declared type {declared} is not one the generated surface \
         carries")
     | some .wildcard =>
-      match requires with
+      match «requires» with
       | none => .ok ()
       | some role =>
         if providesRole value role then .ok ()

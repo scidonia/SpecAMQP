@@ -1,0 +1,103 @@
+import AmqpLeanIn.Driver
+
+/-!
+# The LeanIn client
+
+This module is the public boundary of the LeanIn-backed AMQP 1.0 client. It imports
+`AmqpLeanIn.Driver`, which holds the owner-lane connection machine and the shared
+vocabulary types, and declares the opaque handle and operations a caller uses.
+
+* `Client` is an opaque connected client handle.
+* `Options` carries the TLS, clock, connect-budget, receive-mode, epoch, SASL, and
+  batch-threshold settings, plus the additive receiver credit window
+  (`receiverCreditWindow : Option Nat := none`) and clean TLS close option
+  (`closeNotify : Bool := false`). With the defaults, the receiver link grants a fixed
+  credit of 8 once and close writes only the AMQP Close; a configured positive window
+  grants that credit initially, bounds unsettled inbound deliveries by it, replenishes
+  one credit at each settlement, and `closeNotify := true` starts a clean TLS
+  `close_notify` after the AMQP Close is flushed. A zero window is refused at `connect`
+  before any AMQP octet.
+* `Error` is a typed failure: `transport` carries the channel's own error, `closed` is
+  the terminal client state, `authentication` names a SASL failure, `config` reports an
+  environment policy failure, and `protocol` carries an engine or inbound-path refusal.
+* `Received` is a decoded message and its delivery-number, exact delivery-tag, and epoch.
+* `Delivery` is an opaque deferred delivery with read-only accessors and delivery-scoped
+  settlement operations.
+* `Accounting` lists peer-confirmed sent deliveries, outstanding sent deliveries, and
+  received deliveries still unsettled by this client.
+
+The operations are `connect`, `send`, `receive`, `receiveDeferred`, `accept`, `release`,
+`reject`, `drainReceiver`, `accounting`, `drain`, `observations`, and `close`. `connect`
+must be called from a step on an owner lane of the supplied executor; the executor's
+carrier loop must stay alive until `close` completes.
+-/
+
+namespace AmqpLeanIn.Client
+
+/-- The key the client handle's representation is held behind. -/
+private inductive ClientKey where
+  | key
+
+/-- The connection control behind the opaque public handle. -/
+private structure ClientImpl where
+  control : Control
+
+/-- A connected client. The public type is a function from a key this module alone can
+produce, so no caller can construct or inspect one; operations are the only access. -/
+def Client : Type := ClientKey → ClientImpl
+
+/-- Connect to `addr`, verify the peer certificate for `host`, complete the AMQP
+handshake, and return the opaque client. Called from an owner-lane step of `e`. -/
+def connect {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (addr : Std.Net.SocketAddress) (host : String) (opts : Options) :
+    LeanIn.Task.EAsync Error Client := do
+  let control ← launchClient e addr host opts
+  pure (fun _ => ({ control := control } : ClientImpl))
+
+/-- Send one message on the client's sender link and return the delivery-number the
+transfer carries. -/
+def send (client : Client) (message : Message) : LeanIn.Task.EAsync Error Nat :=
+  submitSend (client ClientKey.key).control message
+
+/-- Wait for one message the peer delivered on the client's receiver link, on an
+auto-settling client. -/
+def receive (client : Client) : LeanIn.Task.EAsync Error Received :=
+  submitReceive (client ClientKey.key).control
+
+/-- Wait for one unsettled delivery on a deferred-mode client. -/
+def receiveDeferred (client : Client) : LeanIn.Task.EAsync Error Delivery :=
+  submitReceiveDeferred (client ClientKey.key).control
+
+/-- Report a deferred delivery accepted. -/
+def accept (client : Client) (delivery : Delivery) : LeanIn.Task.EAsync Error Unit :=
+  submitSettlement (client ClientKey.key).control delivery .accept
+
+/-- Report a deferred delivery released. -/
+def release (client : Client) (delivery : Delivery) : LeanIn.Task.EAsync Error Unit :=
+  submitSettlement (client ClientKey.key).control delivery .release
+
+/-- Report a deferred delivery rejected. -/
+def reject (client : Client) (delivery : Delivery) : LeanIn.Task.EAsync Error Unit :=
+  submitSettlement (client ClientKey.key).control delivery .reject
+
+/-- Emit the receiver Flow with the AMQP `drain` flag and no new link credit. -/
+def drainReceiver (client : Client) : LeanIn.Task.EAsync Error Unit :=
+  submitDrainReceiver (client ClientKey.key).control
+
+/-- Report the unsettled-delivery ledger without stopping the client. -/
+def accounting (client : Client) : LeanIn.Task.EAsync Error Accounting :=
+  submitAccounting (client ClientKey.key).control
+
+/-- Stop accepting sends and report the ledger. -/
+def drain (client : Client) : LeanIn.Task.EAsync Error Accounting :=
+  submitDrain (client ClientKey.key).control
+
+/-- Report the ordered read-only observation counters. -/
+def observations (client : Client) : LeanIn.Task.EAsync Error Observations :=
+  submitObservations (client ClientKey.key).control
+
+/-- Close the client and report the ledger, idempotently. -/
+def close (client : Client) : LeanIn.Task.EAsync Error Accounting :=
+  submitCloseClient (client ClientKey.key).control
+
+end AmqpLeanIn.Client
