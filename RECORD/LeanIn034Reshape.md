@@ -126,6 +126,12 @@ prints its pass line; the pinned revisions appear in `flake.lock`; no LeanIn imp
   carriers with compiled machines, reached from the owner lane through a bounded
   `LaneHandoff.Mpsc`/`StreamMailbox` command queue and a reply `Task.Join` per delivery; handlers
   may await LeanIn work inline on their carrier.
+- Ownership note (DAG amendment revision 7): the source connection body is the existing
+  owner-lane A1/S2 body, extended additively by S1 rather than duplicated. `Driver.lean` and
+  `Client.lean` gain a configurable receiver credit window replenished at settlement, and
+  `Supervisor.lean` gains `drainReceiver` with retained drain intent; the defaults keep the A1
+  and S2 contract behavior unchanged. `Host` is built on `Supervisor`, and `prepare` receives
+  the connected supervisor.
 - Credit is owner-lane state: receiver credit is released at settlement and tied to a **bounded**
   handler-admission queue; host-wide concurrency is an admission bound. Ordering is one in-flight
   delivery per ordered link, with parallelism across links; workers return typed disposition
