@@ -61,15 +61,24 @@ proved is the point of that track's record.
   not the proof tree, is unproved, and is planned and evidenced in `ROADMAP.md`; it is not part
   of the specification and not covered by the endpoint conformance proof.
 - `packages/amqp-leanin/` — the LeanIn adapter package: the TCP/TLS channel, the client
-  driver, and the SASL PLAIN authentication slice have landed and remain unproved IO
-  code; the typed close landed and the write-failure terminalization and the service
-  host are pending. It is a separate Lake package and not part of the root `lake build`.
+  driver, and the SASL PLAIN authentication slice landed on LeanIn 0.10.1 and remain
+  unproved IO code; the LeanIn 0.34 reshape (`RECORD/LeanIn034Reshape.md`) replaces them,
+  and the pending service host, on the owner-lane shape. It is a separate Lake package
+  and not part of the root `lake build`.
 - `scripts/` — generators, the ledger, the fetch/verify script, the endpoint drivers, and
   `loopback/`'s two-process transport evidence and shim.
 - `tests/contracts/` — the observable contracts; `fixtures/` holds planted
   controls, never evidence.
 - `vectors/` — specification test vectors (positive, negative, recorded
   third-party) and their schema.
+
+## Upstream dependencies
+
+LeanIn, sc-tls-lean, sc-http-lean and leanin-nats are our own (Scidonia) dependencies.
+When one of them limits the work, raise it with the owning repository — a request or
+issue to its upstream session or project — and prefer waiting for the fix, or an agreed
+issue, over building an elaborate local workaround. This applies only to our own
+dependencies; third-party constraints still need local designs.
 
 ## Ownership and workflow
 
