@@ -52,15 +52,17 @@
       flake = false;
     };
 
-    # The LeanIn client package and the sc_tls session bridge it requires.
-    # These are the upstream release commits; `flake.lock` records them, and
-    # the spec shell materialises the trees so the package builds offline.
+    # The LeanIn runtime package v0.34.0 and the sc_tls session bridge v0.9.0
+    # (the package requires both directly; LeanIn 0.34 declares only its
+    # sibling leanin-core). These are the upstream release commits;
+    # `flake.lock` records them, and the shells materialise the trees so the
+    # package builds offline.
     leanin = {
-      url = "github:scidonia/leanin/e3a1837f6f9935dd16f1a1fe0b1e46c2a0f64969";
+      url = "github:scidonia/leanin/49e73fd50da0d53ab2f9dbf07b659b24ef84397d";
       flake = false;
     };
     sc_tls = {
-      url = "github:scidonia/sc-tls-lean/de0adf131e4ee262e2ec9777b2f5fe9084857970";
+      url = "github:scidonia/sc-tls-lean/d6496a88f9a08288b9fb418a40144095175deb86";
       flake = false;
     };
   };
@@ -307,7 +309,8 @@
             # The LeanIn and sc_tls sources at the revisions in `flake.lock`.
             # The shell copies them into the package's configured path
             # dependencies; every byte comes from these store paths, so the
-            # copies are the locked sources and nothing is fetched. These are
+            # copies are the locked sources and nothing is fetched. The LeanIn
+            # tree includes its sibling `leanin-core` package. These are
             # sources only: the `leanin` shell adds the native inputs.
             SPECAMQP_LEANIN_SOURCE = "${leanin}";
             SPECAMQP_SC_TLS_SOURCE = "${sc_tls}";
@@ -446,10 +449,12 @@
           # The package's two path dependencies are materialised through the
           # flake at the revisions in `flake.lock` and copied into the ignored
           # `lean/.lake/amqp-leanin/packages` tree that the package's Lake
-          # configuration names. Lake therefore resolves them without a Git
-          # revision to fetch, and the package directory holds no dependency
-          # copy. The marker names the source store path, so a changed pin
-          # replaces both copies while an unchanged one is left alone.
+          # configuration names. The LeanIn copy carries its sibling
+          # `leanin-core` package, which the package requires by its own path.
+          # Lake therefore resolves them without a Git revision to fetch, and
+          # the package directory holds no dependency copy. The marker names
+          # the source store path, so a changed pin replaces both copies while
+          # an unchanged one is left alone.
           provision_leanin_dependencies() {
             local project="$PWD/lean" root marker dep source stamp
             [ -n "''${SPECAMQP_LEANIN_SOURCE:-}" ] || return 0
@@ -501,14 +506,17 @@
 
       leaninShell = mkLeanShell {
         name = "leanin";
-        # The LeanIn TCP executable links libuv, and Lake builds the transitive
-        # sc_tls extern library for it, whose C bridge includes OpenSSL headers
-        # even though this TCP-only package links no TLS symbols. The root
-        # `spec` shell keeps its existing compiler environment, so the gate's
-        # default-library build needs none of these.
+        # The LeanIn runtime and the sc_tls OpenSSL bridge both compile native
+        # archives and link libuv/OpenSSL, so the package's default library and
+        # executable build in this shell. LeanIn 0.34 folds its production
+        # archives into its shared library and sc_tls compiles its OpenSSL
+        # bridge against the headers; both need the development inputs, and the
+        # executable links libssl/libcrypto. The root `spec` shell keeps its
+        # compiler-only environment.
         nativePackages = [
           pkgs.libuv
           pkgs.libuv.dev
+          pkgs.openssl
           pkgs.openssl.dev
         ];
       };
