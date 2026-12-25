@@ -36,26 +36,29 @@ inputs to this package.
 
 The package is not part of the root `lake build`. Its default library sets
 `precompileModules := true`, so it needs the `leanin` shell's native inputs;
-build the library, the echo executable, and the channel contract driver from
-the repository root with:
+build the library, the echo executable, and the channel and client contract
+drivers from the repository root with:
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline --no-update-lock-file .#leanin --command \
-  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract'
+  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract'
 ```
 
 The first realisation of the flake needs the network; later shell entries and
-the package build are offline. `amqp-leanin-echo` and
-`amqp-leanin-channel-contract` are non-default targets, so `lake build` alone
-builds only the library. Lake 4.35 keeps a compiled configuration cache in the
-package's own `.lake/config`, which is not configurable; it is transient build
-state.
+the package build are offline. `amqp-leanin-echo`,
+`amqp-leanin-channel-contract` and `amqp-leanin-client-contract` are
+non-default targets, so `lake build` alone builds only the library. Lake 4.35
+keeps a compiled configuration cache in the package's own `.lake/config`, which
+is not configurable; it is transient build state.
 
 ## API surface
 
-The package has three modules: the root `AmqpLeanIn` module holding the loopback
-echo smoke, `AmqpLeanIn.Error` holding the typed failure vocabulary, and
-`AmqpLeanIn.Channel` holding the verified TLS byte carrier.
+The package has five modules: the root `AmqpLeanIn` module holding the loopback
+echo smoke, `AmqpLeanIn.Error` holding the typed failure vocabulary,
+`AmqpLeanIn.Channel` holding the verified TLS byte carrier,
+`AmqpLeanIn.Driver` holding the owner-lane connection machine and the shared
+vocabulary types in namespace `AmqpLeanIn.Client`, and `AmqpLeanIn.Client`
+holding the public opaque boundary that re-exports those types and operations.
 
 `AmqpLeanIn.lean` is the package's root module and the echo smoke. It drives
 LeanIn 0.34's owner-lane transport: a dedicated listener thread serves one
@@ -149,7 +152,123 @@ deadline/cancel settlement without recall of the accepted native read,
 idempotent close and post-close refusal, and drained session output at
 handshake, write, and shutdown barriers.
 
-This package is separate from the root `lake build`. The client driver,
-authentication, and supervisor modules are not present in this package
-revision; they are rebuilt on the owner-lane carrier by the later items that
-own those surfaces and their behaviour contracts.
+## Client driver
+
+`AmqpLeanIn.Client` is the public boundary of the owner-lane AMQP 1.0 client;
+`AmqpLeanIn.Driver` holds the owner-lane connection machine and the vocabulary
+types it shares, declared in namespace `AmqpLeanIn.Client` so a caller imports
+only `AmqpLeanIn.Client`. One `connect` runs one `Runtime.connectPinned`
+episode on the owner lane: one in-flight native TLS read arm over
+`AmqpLeanIn.Channel` (never cancelled or replaced by a command, per-link work,
+settlement or close), one serialized writer that batches octets in emission
+order and flushes at the end of a turn, before parking, and when the batch
+reaches `writeBatchBytes`, the pure `Client.Connection`, `Client.Session`,
+`Client.Link`, `Client.Transfer`, `Client.Disposition` and `Client.Settlement`
+engines with driver-owned link, credit, delivery, ledger and epoch tables, and
+an owner-lane drain and close state machine.
+
+The public surface is:
+
+- opaque keyed `Client` and `Delivery`, the latter with read-only accessors
+  `message`, `deliveryId`, `deliveryTag` and `epoch`;
+- `Message := SpecAMQP.Client.Message`;
+- `Options` with `clock : LeanIn.Runtime.Clock` and optional fields `caFile :=
+  none`, `timeout := none`, `stop := none`, `receiveMode := .autoSettle`,
+  `epoch := 1`, `sasl := none`, and `writeBatchBytes := 16384` (`0` flushes
+  every append);
+- `ReceiveMode` (`.autoSettle | .deferred`), `SettlementDecision` (`.accept |
+  .release | .reject`), and `Error` (`.transport AmqpLeanIn.Error | .closed |
+  .authentication mechanism outcome | .config | .protocol condition reasonClass
+  message`);
+- `Received { message, deliveryId, deliveryTag, epoch }`,
+  `AccountingEntry { epoch, deliveryId, deliveryTag, outcome }`,
+  `Accounting { settled, outstanding, receivedUnsettled }`, and
+  `Observations { epoch, inFlightReads, maxInFlightReads, readStarts,
+  readCompletions, turnFlushes, preParkFlushes, thresholdFlushes,
+  octetsWritten }`;
+- `SaslHandler := AmqpLeanIn.Channel → LeanIn.Runtime.Pinned (Except Error Unit)`;
+- operations `connect (e : LeanIn.Runtime.Executor cap) (addr :
+  Std.Net.SocketAddress) (host : String) (opts : Options) : LeanIn.Task.EAsync
+  Error Client`, `send`, `receive`, `receiveDeferred`, `accept`, `release`,
+  `reject`, `drainReceiver`, `accounting`, `drain`, `observations` and `close`.
+
+`connect` must be called from a step on an owner lane of the supplied executor,
+and the executor's carrier loop must stay alive until `close` completes; a
+wrong-lane call returns a typed transport error
+`.transport (.net (.io ...))`. `send` returns the delivery-number its transfer
+carries; `receive` returns a `Received` on an auto-settling client and
+`receiveDeferred` an opaque `Delivery` on a deferred client; `accept`,
+`release` and `reject` apply a `SettlementDecision` to a deferred delivery and
+refuse a delivery from another client or epoch as `.protocol` before writing
+any octet, while a repeated or sender-settled decision is a no-op.
+`drainReceiver` emits the receiver Flow with the AMQP `drain` flag and no new
+credit; `drain` stops sends and reports the ledger; `accounting` reports the
+ledger without stopping; `observations` reports the ordered read-only counters;
+`close` is idempotent and returns the ledger.
+
+The protocol shape is fixed: container id `"amqp-leanin-client"`, one session
+on channel 0 with windows `(0, 64, 64)`, sender link `"send"` and receiver link
+`"receive"`, one receiver link-credit grant of 8, delivery-id starting at 0
+with a big-endian 4-octet delivery-tag, AMQP 1.0 message format 0, unsettled
+transfers, and receiver-role dispositions carrying the settlement outcome.
+When `Options.sasl` is present, the handler runs inline on the owner lane after
+the verified TLS handshake and before the driver starts its read arm or emits
+any AMQP protocol header or `open` octet; a handler failure aborts `connect`
+with its typed error.
+
+Because the adapter drives the pure engines, the package requires the root
+`lean/` package; that package builds its `Client` library from the ten engine
+modules and `Client.Profile`, keeps the `Client.Test.*` modules in a separate
+default `ClientTest` library, and sets `roots := #[]` on all eight no-root
+default libraries so a precompiled consumer can load `Client:shared`.
+
+## Client behavior contracts
+
+`tests/client/client-contract.md` states the client behavior contracts
+AC1–AC20 (including controls AC2b and AC6c), driven through the public
+`AmqpLeanIn.Client` boundary by the compiled `ClientDriver.lean` caller and the
+independent Python standard-library loopback TLS peer `peer.py` with fixed
+certificates read-only from `tests/channel/fixtures/`. Build the contract
+driver and run one scenario from `packages/amqp-leanin/tests/client`, since
+`peer.py` and the fixture paths are relative to that directory:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline \
+  --no-update-lock-file .#leanin --command bash -euc '
+cd packages/amqp-leanin
+LAKE_NO_CACHE=1 lake build
+LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract
+cd tests/client
+env -u LD_LIBRARY_PATH ../../../../lean/.lake/amqp-leanin/build/bin/amqp-leanin-client-contract AC1
+'
+```
+
+Use another `AC1`–`AC20` identifier for the other scenarios. Exit status 0 means
+the scenario's assertion holds, 1 means its own assertion failed, and 2 means a
+setup failure that never reached the assertion. The scenarios cover a loopback
+exchange with settlement and accounting, the single read arm under commands and
+receiver drain, concurrent sends and flush points including the batch
+threshold, close with an in-flight read and idempotent close, deferred
+settlement and epoch identity including cross-episode refusal, inline SASL
+before the AMQP open and a failing handler, malformed peer Flow/Begin/disposition
+refusals beside valid controls, a retained fatal failure across close, outcome
+retention across settlement, session-window exhaustion and reopen, drain of
+sends, and connect deadline and stop settlement.
+
+Limits of the client driver: the driver never recalls or cancels an accepted
+native read; `close` with a parked read returns without awaiting or cancelling
+it and skips `Channel.close` (the parked read settles inertly when the
+connection is released, the late child outcome is not asserted, and the session
+may remain unfreed on an abnormal close). The TLS carrier's sequential pump
+reports `writeNeedsRead` as a terminal `.transport .writeNeedsRead` failure.
+On failure paths that return no client and after `close` returns a stored
+fatal failure, the peer's connection-end observation is taken after the
+caller's owner-lane program completes and its executor stops. `observations`
+is a read-only diagnostic counter surface paired with peer-boundary assertions
+and never replaces them, and no scenario claims elapsed-time or
+threshold-timing guarantees.
+
+Authentication and the supervisor are still absent from this package; later
+items own those surfaces and their behavior contracts. This package and the
+client driver are unproved IO code, separate from the root `lake build`, and
+not part of the specification or covered by the endpoint conformance proof.

@@ -101,3 +101,14 @@ lean_exe «amqp-leanin-channel-contract» where
   root := `Driver
   srcDir := "tests/channel"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
+The client behavior-contract driver. It lives under `tests/client` and is a
+separate, non-default target: it links the same native archives as the channel
+target, and building or running it is the focused contract check rather than
+part of the library build.
+-/
+lean_exe «amqp-leanin-client-contract» where
+  root := `ClientDriver
+  srcDir := "tests/client"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

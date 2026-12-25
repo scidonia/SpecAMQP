@@ -21,6 +21,12 @@ require mathlib from "./.lake/packages/mathlib"
 package specamqp
 
 /-
+Rule: a library with no root module sets `roots := #[]` and keeps an explicit
+`.submodules` glob; otherwise Lake classifies its shared facet as a plugin requiring
+`initialize_<libName>`.
+-/
+
+/-
 Each library names the submodules it holds.
 
 Lake's default is a `Glob.one` of the library's own name — `roots` defaults to
@@ -34,9 +40,13 @@ imports" at job computation. Only targets that name a library were affected —
 `lake build <some-module>` and `lake build amqp-ref` never touch the module set —
 which is why every acceptance command, all of them targeted, was green.
 
-`roots` keeps its default, which is what makes the modules beneath each name
-local to its library; only the globs change, from the name alone to the
-submodules under it.
+`roots` is empty on these libraries. The default `#[name]` keeps the missing
+root module in the library's roots, which makes Lake treat the shared facet as
+a Lean plugin named after that root module; a precompiled consumer such as the
+LeanIn adapter package imports these libraries and fetches their shared facets
+as plugins, and loading one then fails with a missing initializer. With `roots`
+empty, `globs` alone keeps the modules beneath each name local to its library
+and the shared facet is an ordinary dynlib loaded for its symbols.
 
 `Glob.submodules` is the right glob *because* these libraries have no root module.
 `Glob.andSubmodules` would select the bare name too, unconditionally, and that is
@@ -48,26 +58,32 @@ outside its library.
 
 @[default_target]
 lean_lib Generated where
+  roots := #[]
   globs := #[.submodules `Generated]
 
 @[default_target]
 lean_lib Spec where
+  roots := #[]
   globs := #[.submodules `Spec]
 
 @[default_target]
 lean_lib Contracts where
+  roots := #[]
   globs := #[.submodules `Contracts]
 
 @[default_target]
 lean_lib Harness where
+  roots := #[]
   globs := #[.submodules `Harness]
 
 @[default_target]
 lean_lib Ref where
+  roots := #[]
   globs := #[.submodules `Ref]
 
 @[default_target]
 lean_lib Proofs where
+  roots := #[]
   globs := #[.submodules `Proofs]
 
 /--
@@ -79,18 +95,36 @@ dependency closure imports `Spec` rather than the proof tree, and keeps out `IO`
 and the runtime. The LeanIn adapter that owns the socket, TLS and runtime is a separate
 Lake package, and the root build does not include it.
 
-The `.submodules` glob below selects the whole `Client` tree, not just those roots, so the
-other modules it picks up lie outside that boundary and may declare `IO`. The no-`IO`
-claim above therefore applies to the named roots, not to every module under `Client/`.
-
-The same `.submodules` glob as the other root libraries, for the same reason: the tree has
-no root module, and a `Glob.one` would select a phantom `Client` module. Verification
-modules placed under `Test/` are consumers of these public modules and stay inside the
-glob, so a build of `Client` compiles them together with the vocabulary they exercise.
+The client library is split in two so a precompiled consumer of the engine modules can
+fetch the `Client` shared facet: `Client` lists the engine modules only, while `ClientTest`
+holds the `Client/Test/` consumers. Each test consumer defines its own `main`, so keeping
+them out of the `Client` library is what makes `Client:shared` linkable while a `lake
+build` of the root still builds the tests through `ClientTest`. Both libraries are
+default targets, and both use globs with empty `roots` rather than a bare root module
+because neither tree has a root module (`Glob.one` on the library name would select a
+phantom module and a plugin initializer that does not exist).
 -/
 @[default_target]
 lean_lib Client where
-  globs := #[.submodules `Client]
+  roots := #[]
+  globs := #[
+    .one `Client.State,
+    .one `Client.BrokerProfile,
+    .one `Client.Message,
+    .one `Client.Connection,
+    .one `Client.Sasl,
+    .one `Client.Session,
+    .one `Client.Link,
+    .one `Client.Transfer,
+    .one `Client.Disposition,
+    .one `Client.Settlement,
+    .submodules `Client.Profile
+  ]
+
+@[default_target]
+lean_lib ClientTest where
+  roots := #[]
+  globs := #[.submodules `Client.Test]
 
 /--
 ## The transport shell (R1, `PLAN.md` §23.1)
