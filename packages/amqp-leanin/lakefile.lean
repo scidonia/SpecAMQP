@@ -63,11 +63,12 @@ pinned Lean toolchain, the materialised LeanIn and sc_tls sources, the
 `leanin-core` sibling, and the root package's modules; building its precompiled
 modules needs the `leanin` shell's native inputs.
 
-The glob selects the root `AmqpLeanIn` module and every module beneath
-`AmqpLeanIn/`. Lake's default `Glob.one` would select only the root module, so
-`Glob.andSubmodules` includes any submodule of the library. `precompileModules`
-builds native objects for the modules, which the LeanIn `@[extern]` opaques
-require.
+The glob selects the root `AmqpLeanIn` module. There are no submodules under
+`AmqpLeanIn/` yet, so `Glob.one` is used: `Glob.andSubmodules` would require
+that directory to exist on disk, which an empty directory does not guarantee
+in a fresh checkout. Add `.andSubmodules` back when the first submodule lands.
+`precompileModules` builds native objects for the modules, which the LeanIn
+`@[extern]` opaques require.
 
 The executable is a separate, non-default target: it links the LeanIn and sc_tls
 native archives and therefore needs the `leanin` shell's libuv and OpenSSL
@@ -75,7 +76,7 @@ inputs. Building and running it is a focused check, not part of the root build.
 -/
 @[default_target]
 lean_lib AmqpLeanIn where
-  globs := #[.andSubmodules `AmqpLeanIn]
+  globs := #[.one `AmqpLeanIn]
   precompileModules := true
 
 /--
