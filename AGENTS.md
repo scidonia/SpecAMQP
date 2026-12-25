@@ -70,7 +70,8 @@ proved is the point of that track's record.
   inline SASL PLAIN over verified TLS before the AMQP open, typed authentication failures,
   and redaction of credentials in renderings and errors. The connection supervisor
   `AmqpLeanIn.Supervisor` has its behavior contract under `tests/supervisor/`,
-  and the service host is added by a later item. It is unproved IO code, a
+  and the service vocabulary and host (`AmqpLeanIn.Service`, `AmqpLeanIn.Host`)
+  have their behavior contract under `tests/service/`. It is unproved IO code, a
   separate Lake package, and not part of the root `lake build`.
 - `scripts/` — generators, the ledger, the fetch/verify script, the endpoint drivers, and
   `loopback/`'s two-process transport evidence and shim.

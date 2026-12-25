@@ -36,8 +36,11 @@ connection state. The shared vocabulary types are declared here in namespace
 `AmqpLeanIn.Client` so `AmqpLeanIn.Client` re-exposes them without a cycle.
 
 The protocol shape is fixed: one session on channel 0 with windows (0, 64, 64),
-sender link `"send"`, receiver link `"receive"`, one receiver link-credit grant
-of 8, container id `"amqp-leanin-client"`, and AMQP 1.0 message format 0.
+sender link `"send"`, receiver link `"receive"`, container id
+`"amqp-leanin-client"`, and AMQP 1.0 message format 0. The receiver link-credit
+grant is 8 when `Options.receiverCreditWindow` is `none`, and a configured window
+grants its value initially and replenishes at settlement; `Options.closeNotify`
+opt-in starts a clean TLS `close_notify` after the AMQP Close on close.
 -/
 
 namespace AmqpLeanIn.Client
@@ -123,6 +126,14 @@ structure Options where
   sasl : Option SaslHandler := none
   /-- Writer batch threshold in octets; 0 flushes every append. -/
   writeBatchBytes : Nat := 16384
+  /-- The receiver link-credit window: `none` grants the fixed default of 8 once at the
+  peer sender attach and never replenishes; `some w` grants `w` initially, bounds
+  unsettled inbound deliveries at `w` (refusing a window of 0 at connect), and emits one
+  replenishing Flow at each settlement unless the receiver is draining. -/
+  receiverCreditWindow : Option Nat := none
+  /-- Whether `close` starts a clean TLS `close_notify` after flushing the AMQP Close;
+  `false` keeps the AMQP Close byte path without a TLS shutdown. -/
+  closeNotify : Bool := false
 
 /-- A message the peer delivered on the client's receiver link. -/
 structure Received where
@@ -430,10 +441,12 @@ private structure State where
   writeBuf : ByteArray
   octetsWritten : Nat
   receivedDeliveries : Nat
+  receiverSettled : Nat
   receivedTransfers : Nat
   senderCreditLimit : Nat
   senderDeliveryCount : Nat
   windows : SpecAMQP.Spec.Session.Windows
+  receiverCreditWindow : Option Nat
   receiverInitialCount : Option Nat
   receiverDraining : Bool
   inFlightReads : Nat
@@ -642,14 +655,44 @@ private def receiverHandleOf (st : State) : Except Error Nat :=
       .error (protocolError internalErrorCondition "illegalState"
         s!"the receiver link {receiveLinkName} has no local handle to grant credit on")
 
+private def receiverInitialCredit (st : State) : Nat :=
+  match st.receiverCreditWindow with
+  | some window => window
+  | none => linkCreditGrant
+
 private def sendReceiverFlow (st : State) (initialCount : Nat) : Except Error State := do
   let handle ← receiverHandleOf st
   let fields := sessionFlowFields st ++
     [ .uint handle
     , .uint (initialCount + st.receivedDeliveries)
-    , .uint linkCreditGrant ]
+    , .uint (receiverInitialCredit st) ]
   let octets ← flowOctets st fields
   pure (appendOctets { st with receiverInitialCount := some initialCount } octets)
+
+/-- Count one newly settled inbound delivery and, for a configured receiver credit window
+that is not draining, append one replenishing receiver Flow with delivery-count
+`initialCount + receivedDeliveries` and the remaining window credit. Idempotence belongs
+to the callers: a repeated or unknown settlement never reaches this helper. -/
+private def settleReceiverCredit (st : State) : Except Error State := do
+  let settled := { st with receiverSettled := st.receiverSettled + 1 }
+  match settled.receiverCreditWindow with
+  | none => pure settled
+  | some window =>
+      if settled.receiverDraining then pure settled
+      else
+        match settled.receiverInitialCount with
+        | none =>
+            .error (protocolError internalErrorCondition "illegalState"
+              s!"the receiver link {receiveLinkName} has no peer sender attach to replenish credit on")
+        | some initialCount => do
+            let handle ← receiverHandleOf settled
+            let outstanding := settled.receivedDeliveries - settled.receiverSettled
+            let fields := sessionFlowFields settled ++
+              [ .uint handle
+              , .uint (initialCount + settled.receivedDeliveries)
+              , .uint (window - outstanding) ]
+            let octets ← flowOctets settled fields
+            pure (appendOctets settled octets)
 
 private def sendReceiverDrain (st : State) : Except Error State := do
   if st.receiverDraining then pure st
@@ -660,10 +703,14 @@ private def sendReceiverDrain (st : State) : Except Error State := do
           s!"the receiver link {receiveLinkName} has no peer sender attach to drain")
     | some initialCount => do
         let handle ← receiverHandleOf st
+        let remaining :=
+          match st.receiverCreditWindow with
+          | some window => window - (st.receivedDeliveries - st.receiverSettled)
+          | none => linkCreditGrant - st.receivedDeliveries
         let fields := sessionFlowFields st ++
           [ .uint handle
           , .uint (initialCount + st.receivedDeliveries)
-          , .uint (linkCreditGrant - st.receivedDeliveries)
+          , .uint remaining
           , .null
           , .boolean true ]
         let octets ← flowOctets st fields
@@ -754,15 +801,17 @@ private def finishAssembly (st : State) : Except Error State := do
                 { message := message, deliveryId := assembly.deliveryId,
                   deliveryTag := assembly.deliveryTag, epoch := st.epoch }
               let st1 := { st0 with receivedQueue := st0.receivedQueue ++ [received] }
-              if assembly.settledBySender then pure st1
-              else settleInbound st1 .accept assembly.deliveryId
+              if assembly.settledBySender then settleReceiverCredit st1
+              else do
+                let st2 ← settleInbound st1 .accept assembly.deliveryId
+                settleReceiverCredit st2
           | .deferred =>
               let delivery : Delivery := fun _ =>
                 { message := message, deliveryId := assembly.deliveryId,
                   deliveryTag := assembly.deliveryTag, epoch := st.epoch,
                   settledBySender := assembly.settledBySender, origin := st.origin }
               let st1 := { st0 with deferredQueue := st0.deferredQueue ++ [delivery] }
-              if assembly.settledBySender then pure st1
+              if assembly.settledBySender then settleReceiverCredit st1
               else
                 pure { st1 with
                   receivedUnsettled := st1.receivedUnsettled ++
@@ -805,10 +854,17 @@ private def handleTransfer (st : State) (frame : SpecAMQP.Spec.Frame.Frame) :
   | none =>
       match deliveryId?, deliveryTag? with
       | some deliveryId, some deliveryTag =>
-          if st.receivedDeliveries >= linkCreditGrant then
-            .error (protocolError illegalStateCondition "limit"
-              s!"the peer started delivery {deliveryId} after {st.receivedDeliveries} deliveries, and the link credit this client granted is {linkCreditGrant}")
-          else pure ()
+          match st.receiverCreditWindow with
+          | none =>
+              if st.receivedDeliveries >= linkCreditGrant then
+                .error (protocolError illegalStateCondition "limit"
+                  s!"the peer started delivery {deliveryId} after {st.receivedDeliveries} deliveries, and the link credit this client granted is {linkCreditGrant}")
+              else pure ()
+          | some window =>
+              if st.receivedDeliveries - st.receiverSettled >= window then
+                .error (protocolError illegalStateCondition "limit"
+                  s!"the peer started delivery {deliveryId} after {st.receivedDeliveries} deliveries with {st.receivedDeliveries - st.receiverSettled} unsettled, and the receiver credit window this client configured is {window}")
+              else pure ()
           let consumed : State :=
             { advanced with receivedDeliveries := st.receivedDeliveries + 1 }
           if aborted then pure consumed
@@ -1470,12 +1526,36 @@ private def handleClose (owner : Owner)
             pure (none : Option Error)
           catch e =>
             pure (some e)
+      -- With `closeNotify`, start the TLS close_notify after the AMQP Close bytes have
+      -- been flushed. `Channel.shutdown` queues close_notify and drains the session's TLS
+      -- output to the socket before it returns, so the clean TLS shutdown leaves the socket
+      -- ahead of the connection close the episode teardown performs once this handler has
+      -- resolved its reply. The connection is deliberately not closed here: the owner-lane
+      -- state updates and reply resolution below still run on this connection, and an
+      -- explicit connection close here refuses those later pinned operations. A shutdown
+      -- that cannot queue close_notify is a typed close failure, but never replaces a
+      -- stored earlier failure.
+      let shutdownErr ←
+        if owner.opts.closeNotify && !skipTeardown then do
+          let outcome ← liftPinned (AmqpLeanIn.Channel.shutdown owner.ch)
+          let failure : Option Error :=
+            match outcome with
+            | .ok .queued => none
+            | .ok .wantRead =>
+                some (protocolError illegalStateCondition "illegalState"
+                  "the TLS shutdown during close returned wantRead, so close_notify was not queued")
+            | .ok .refused =>
+                some (protocolError illegalStateCondition "illegalState"
+                  "the TLS session refused the local shutdown during close, so close_notify was not queued")
+            | .error ce => some (mapChannelError .closing ce)
+          pure failure
+        else pure (none : Option Error)
       let stNow ← getState owner
       let outcome : Except Error Accounting :=
         match stored with
         | some failure => .error failure
         | none =>
-            match firstSome [teardownErr, flushErr] with
+            match firstSome [teardownErr, flushErr, shutdownErr] with
             | some failure => .error failure
             | none => .ok (accountingOf stNow)
       setState owner { stNow with
@@ -1533,13 +1613,16 @@ private def handleCommand (owner : Owner) : Command → DM Unit
             | some _ =>
                 match settleInbound st decision deliveryId with
                 | .error e => resolveReply owner reply (.error e)
-                | .ok st1 => do
-                    setState owner st1
-                    flushAfterEvent owner
-                    let st2 ← getState owner
-                    setState owner { st2 with
-                      receivedUnsettled := st2.receivedUnsettled.filter (fun entry => !entryMatches entry) }
-                    resolveReply owner reply (.ok ())
+                | .ok st1 =>
+                    match settleReceiverCredit st1 with
+                    | .error e => resolveReply owner reply (.error e)
+                    | .ok st2 => do
+                        setState owner st2
+                        flushAfterEvent owner
+                        let st3 ← getState owner
+                        setState owner { st3 with
+                          receivedUnsettled := st3.receivedUnsettled.filter (fun entry => !entryMatches entry) }
+                        resolveReply owner reply (.ok ())
           else resolveReply owner reply (.error Error.closed)
   | .drainReceiver reply => do
       let st ← getState owner
@@ -1659,11 +1742,13 @@ private def initialHandshakeState (origin : IO.Ref Unit) (opts : Options)
     writeBuf := ByteArray.empty
     octetsWritten := 0
     receivedDeliveries := 0
+    receiverSettled := 0
     receivedTransfers := 0
     senderCreditLimit := 0
     senderDeliveryCount := 0
     windows := SpecAMQP.Spec.Session.Windows.afterSendingBegin
       SpecAMQP.Spec.Session.Windows.start 0 sessionWindow sessionWindow
+    receiverCreditWindow := opts.receiverCreditWindow
     receiverInitialCount := none
     receiverDraining := false
     inFlightReads := 0
@@ -1815,6 +1900,11 @@ once the AMQP handshake has completed. -/
 def launchClient {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (addr : Std.Net.SocketAddress) (host : String) (opts : Options) :
     LeanIn.Task.EAsync Error Control := do
+  match opts.receiverCreditWindow with
+  | some 0 =>
+      throw (protocolError illegalStateCondition "limit"
+        "the receiver credit window must be at least one, and the configured window is 0")
+  | _ => pure ()
   let control ← ioE do
     let impl ← newControlImpl e opts
     let c : Control := fun _ => impl

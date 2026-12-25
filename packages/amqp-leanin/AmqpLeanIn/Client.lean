@@ -9,7 +9,14 @@ vocabulary types, and declares the opaque handle and operations a caller uses.
 
 * `Client` is an opaque connected client handle.
 * `Options` carries the TLS, clock, connect-budget, receive-mode, epoch, SASL, and
-  batch-threshold settings.
+  batch-threshold settings, plus the additive receiver credit window
+  (`receiverCreditWindow : Option Nat := none`) and clean TLS close option
+  (`closeNotify : Bool := false`). With the defaults, the receiver link grants a fixed
+  credit of 8 once and close writes only the AMQP Close; a configured positive window
+  grants that credit initially, bounds unsettled inbound deliveries by it, replenishes
+  one credit at each settlement, and `closeNotify := true` starts a clean TLS
+  `close_notify` after the AMQP Close is flushed. A zero window is refused at `connect`
+  before any AMQP octet.
 * `Error` is a typed failure: `transport` carries the channel's own error, `closed` is
   the terminal client state, `authentication` names a SASL failure, `config` reports an
   environment policy failure, and `protocol` carries an engine or inbound-path refusal.
