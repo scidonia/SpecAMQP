@@ -60,11 +60,11 @@ proved is the point of that track's record.
   land, the client's state, broker-profile vocabulary and emitters. It imports `lean/Spec/` and
   not the proof tree, is unproved, and is planned and evidenced in `ROADMAP.md`; it is not part
   of the specification and not covered by the endpoint conformance proof.
-- `packages/amqp-leanin/` — the LeanIn adapter package: the TCP/TLS channel, the client
-  driver, and the SASL PLAIN authentication slice landed on LeanIn 0.10.1 and remain
-  unproved IO code; the LeanIn 0.34 reshape (`RECORD/LeanIn034Reshape.md`) replaces them,
-  and the pending service host, on the owner-lane shape. It is a separate Lake package
-  and not part of the root `lake build`.
+- `packages/amqp-leanin/` — the LeanIn adapter package, being reshaped onto LeanIn v0.34.0
+  and `sc_tls` v0.9.0 (`RECORD/LeanIn034Reshape.md`): it currently holds the pinned
+  `connectPinned`/`PinnedConn` echo scaffold; F2, A1, S2 and S1 add the TLS carrier, the
+  owner-lane client driver, the supervisor and the service host. It is unproved IO code,
+  a separate Lake package, and not part of the root `lake build`.
 - `scripts/` — generators, the ledger, the fetch/verify script, the endpoint drivers, and
   `loopback/`'s two-process transport evidence and shim.
 - `tests/contracts/` — the observable contracts; `fixtures/` holds planted
@@ -208,7 +208,9 @@ shell python3 scripts/gen-oasis-lean.py              # regenerate after an artif
 
 The LeanIn package builds from its own
 `packages/amqp-leanin/lakefile.lean`; the root `lake build` does not include it, so the
-aggregate gate must name it explicitly.
+aggregate gate must name it explicitly. With LeanIn 0.34 the package's default library
+build needs native inputs, so `scripts/gate.sh` runs that build in the `leanin` shell;
+the root build and contracts stay in the compiler-only `spec` shell.
 
 `scripts/fetch-oasis.sh --verify` checks the vendored bytes offline;
 `scripts/fetch-oasis.sh` (without `--verify`) is the only step that fetches, and
