@@ -1,101 +1,80 @@
 #!/usr/bin/env python3
-"""Independent loopback peer for the supervisor contracts.
+"""Independent loopback peer for the supervisor behavior contracts.
 
-The interpreted Lean caller owns every assertion. This peer binds a loopback
-TLS listener, parses the caller's protocol headers and AMQP or SASL frames, and
-reports what it observed, one flushed line per observation. It contains no
-assertion, starts no broker, and reaches no network address outside 127.0.0.1.
+The compiled caller owns every assertion. This peer binds one loopback TLS
+listener on 127.0.0.1 port 0 for the whole run, parses the caller's protocol
+headers, AMQP frames, and SASL frames, and reports what it observed as one
+flushed line per event. It contains no assertion and no outcome timer; socket
+timeouts only bound liveness so a peer that cannot complete its part reports a
+diagram event instead of hanging the caller.
 
-The AMQP value codec and the SASL frames are the ones the client and auth
-contract peers already carry: this file loads those peers by path and uses
-their parsers and encoders, so the supervisor contracts do not grow a second
-codec. The certificate and key are the fixed PEM set under
-``../channel/fixtures/``, read-only.
+The AMQP and SASL codecs are loaded from the client and auth contract peers by
+path and reused read-only. The fixed PEM fixtures under ../channel/fixtures/
+are read-only.
 
-The peer keeps one listener for the whole run and serves every connection on
-it. Each accepted TLS connection is one *attempt*; a completed AMQP handshake
-is one *parsed connection*. Reports:
+Report vocabulary (stable line shapes):
 
   READY <port>
-  ATTEMPT <n> DROP <detail>            told to expect a transient failure
-  ATTEMPT <n> TLS-FAIL <type>          TLS establishment failed
-  ATTEMPT <n> NO-AMQP                 TLS established, no AMQP/SASL header
+  ATTEMPT <n> TLS
+  ATTEMPT <n> DROP
+  ATTEMPT <n> NO-AMQP
   PROTOCOL ok
-  OPEN ok | BEGIN ok | ATTACH <name> <handle> <role>
-  CREDIT_SENT <incoming-window> <link-credit>
-  CONNECT <n>                         nth parsed AMQP session
-  INBOUND <data-hex>                  a message the peer sent
+  OPEN ok
+  BEGIN ok
+  ATTACH <name> <handle> <role>        client Attach in arrival order;
+                                       role false = sender, true = receiver
+  CREDIT_SENT <window> <credit>
+  CONNECT <n>                          nth parsed AMQP session
+  INBOUND <delivery-id> <tag-hex> <payload-hex>
   OUTBOUND <delivery-id> <tag-hex> <message-format> <data-hex> <other-sections>
-  DISPOSITION_SENT <role> <first> <last> <settled>
-  FILL_READY <count>
-  CLEAN_CLOSE_SENT
-  CLOSE_RECEIVED
-  SASL_INIT <name> <mechanism> len=<octets>
+  DISPOSITION <role> <first> <last> <settled> <state>       client disposition
+  DISPOSITION_SENT <role> <first> <last> <settled> <state>  peer disposition
+  SASL_INIT <mechanism> len=<n>        never credential bytes
+  AUTH_ACCEPTED
   AUTH_REFUSED
-  TLS_CLOSED <n>
-  REOPEN_SENT <handle> <next-incoming-id> <incoming-window> <next-outgoing-id> \
-              <outgoing-window> <delivery-count> <link-credit>
-  STATS conns=<n> attempts=<n>
-  WAIT observed=<conn|event|timeout> conns=<n> attempts=<n>
-  TRANSFER_COUNT <data-hex> <n>       parsed Transfers carrying that payload,
-                                      across every connection of the run
   RESET_DONE
-  TEARDOWN eof
-  CONNECTION <n> PEER error:<Type>
-  PEER unknown-command <line>
+  CLEAN_CLOSE_SENT
+  FAULT_SENT
+  STATS attempts=<n> conns=<n> dispositions=<n>
+  TRANSFER_COUNT <data-hex> <n>
+  WAIT observed=<event|timeout> attempts=<n> conns=<n>
 
 Commands read from standard input, one per line:
 
-  FILL <n>                 first session: send n distinct inbound deliveries,
-                           then wait for n settled dispositions and report
-                           FILL_READY n
-  RESET                    first session: send a real TCP reset, then
-                           RESET_DONE, and leave the listener open
-  REOPEN                   first session: reopen the peer's session window and
-                           send one inbound barrier
-  PROBE                    report the current counters
+  RESET                 reset the active connection and report RESET_DONE
+  FAULT                 send the malformed 4-octet frame and report FAULT_SENT
+  PROBE                 report the current counters as STATS
+  COUNT <data-hex>      report parsed Transfers carrying that Data payload
   WAIT <attempts> <conns> <ms>
-                           wait until an attempt or a parsed connection beyond
-                           the supplied baseline appears, or ms elapses, and
-                           report the counters
-  COUNT <data-hex>         report how many parsed Transfers carried exactly
-                           that Data payload, across every connection
+                        wait for an attempt or parsed connection beyond the
+                        supplied baseline, or timeout, then report WAIT
 
 Modes, selected by the first argument:
 
-  s2-c1    one session, then a real reset on RESET; the replacement session
-           completes and sends S2:C1:response
-  s2-c1a   one session with FILL/RESET; the replacement session sends
-           S2:C1a:replacement
-  s2-c1b   one session, then a clean AMQP Close; any later connection is a
-           parsed replacement
-  s2-c2a   one session and a reset; the next five attempts are dropped after
-           their protocol header, and the sixth replacement completes and
-           sends S2:C2a:recovered
-  s2-c2b   the static synthetic PLAIN pair is accepted on the first session
-           and on any attempt after the first replacement; the first
-           replacement is refused with the auth outcome
-  s2-c2c   the launch environment carries one policy variable, so the first
-           TLS session carries no AMQP bytes and is reported as TLS_CLOSED;
-           a later connection completes the AMQP handshake
-  s2-c2d   one session whose peer session window is exhausted; REOPEN reopens
-           it and sends a barrier; later Transfers are reported
-  s2-c2e   one session and a reset; any later connection is parsed
-  s2-c3    one session, then a reset on RESET; the replacement completes and
-           sends S2:C3:replacement, and its parsed Transfers are reported
-  s2-c3-staged
-           s2-c3, except that the replacement handshake reads and reports only
-           the one outgoing Attach a suppressed sender-link write leaves, then
-           sends both peer Attach replies and credit without waiting for the
-           sender Attach. It is selected only for the reconstruction red.
-  s2-c4    the first outgoing Transfer is parsed and reported, answered with a
-           settled receiver Disposition and one inbound barrier; RESET then
-           sends a real reset; the replacement sends S2:C4:replacement, and
-           every parsed Transfer is counted per payload across connections
-
-No timeout here is an assertion. Socket and accept timeouts bound liveness, so
-a peer that cannot complete its part reports a setup event instead of hanging
-the caller.
+  sc1   first session waits for RESET; attempt 2 completes and sends
+         S2C1:replacement
+  sc2   first session waits for RESET; attempts 2..6 drop after the 8-octet
+         protocol header; attempt 7 sends S2C2:recovered; RESET on attempt 7
+         leads to attempt 8 sending S2C2:recovered-again
+  sc3   first session waits for RESET; attempt 2 sends S2C3:replacement
+  sc4   first session waits for RESET; attempt 2 sends S2C4:replacement
+  sc5   attempt 1 settles the first Transfer, sends S2C5:barrier, then waits
+         for RESET; attempt 2 sends S2C5:replacement
+  sc6   attempt 1 sends unsettled S2C6:old; attempt 2 sends unsettled
+         S2C6:new
+  sc7   attempt 1 reports Transfers without dispositions and waits for RESET;
+         attempt 2 sends S2C7:replacement
+  sc8   attempt 1 settles two Transfers then sends S2C8:barrier1; attempt 2
+         settles one Transfer then sends S2C8:barrier2
+  sc9   first session waits for RESET; later attempts, if any, complete
+  sc10  first session waits for FAULT and sends the malformed frame; later
+         attempts, if any, complete
+  sc11  attempt 1 sends a clean AMQP Close and keeps reading; attempt 2 sends
+         S2C11:replacement
+  sc12  attempt 1 accepts SASL PLAIN then does the AMQP handshake; attempt 2
+         refuses SASL with sasl-code 1
+  sc13  every attempt reads application bytes expecting none and reports
+         NO-AMQP
 """
 
 import importlib.util
@@ -121,13 +100,12 @@ def _load(name, path):
     return module
 
 
-# The A1 client peer owns the AMQP codec and the A2 auth peer owns the SASL
-# frames; both are read-only contract files for their own packages.
+# The client peer owns the AMQP codec and the auth peer owns the SASL frames;
+# both are read-only contract files for their own packages.
 A1 = _load("s2_client_peer_codec", _HERE.parent / "client" / "peer.py")
 A2 = _load("s2_auth_peer_codec", _HERE.parent / "auth" / "peer.py")
 
-note = A1.note
-PROTOCOL_HEADER = A1.PROTOCOL_HEADER
+PROTOCOL_HEADER = A1.AMQP_HEADER
 SASL_HEADER = A2.SASL_HEADER
 CLOSE_DESCRIPTOR = 0x18
 
@@ -137,30 +115,50 @@ SESSION_INCOMING_WINDOW = 64
 SESSION_OUTGOING_WINDOW = 64
 LINK_CREDIT = 8
 
-C1_RESPONSE = b"S2:C1:response"
-C1A_FILL_PREFIX = "S2:C1a:fill-"
-C1A_REPLACEMENT = b"S2:C1a:replacement"
-C2A_RECOVERED = b"S2:C2a:recovered"
-C2B_THIRD = b"S2:C2b:third"
-C2C_THIRD = b"S2:C2c:third"
-C2D_BARRIER = b"S2:C2d:barrier"
-C3_REPLACEMENT = b"S2:C3:replacement"
-C4_BARRIER = b"S2:C4:barrier"
-C4_REPLACEMENT = b"S2:C4:replacement"
+CERT_FILE = _HERE.parent / "channel" / "fixtures" / "trusted-leaf.pem"
+KEY_FILE = _HERE.parent / "channel" / "fixtures" / "trusted-leaf-key.pem"
 
-# s2-c2a drops this many replacement attempts after their protocol header, so
-# the next accepted attempt is the one that completes the handshake.
-C2A_DROP_ATTEMPTS = range(2, 7)
+SC2_DROP_ATTEMPTS = range(2, 7)
+
+_note_lock = threading.Lock()
+
+
+def note(line):
+    with _note_lock:
+        print(line, flush=True)
+
+
+def diag(line):
+    print(line, file=sys.stderr, flush=True)
+
+
+def recv_exact(stream, count):
+    data = b""
+    while len(data) < count:
+        chunk = stream.recv(count - len(data))
+        if not chunk:
+            return None
+        data += chunk
+    return data
+
+
+def close_quietly(obj):
+    if obj is None:
+        return
+    try:
+        obj.close()
+    except OSError:
+        pass
 
 
 class Counters:
-    """The parsed-connection and attempt counters, under one lock so a WAIT and
-    an accepted connection cannot disagree about what has been observed."""
+    """Attempt, parsed-connection, and disposition counters under one lock."""
 
     def __init__(self):
         self.cond = threading.Condition()
         self.conns = 0
         self.attempts = 0
+        self.dispositions = 0
 
     def next_attempt(self):
         with self.cond:
@@ -176,31 +174,38 @@ class Counters:
             self.cond.notify_all()
             return conns
 
+    def disposition_parsed(self):
+        with self.cond:
+            self.dispositions += 1
+            self.cond.notify_all()
+
     def snapshot(self):
         with self.cond:
-            return self.conns, self.attempts
+            return self.conns, self.attempts, self.dispositions
 
     def wait_beyond(self, attempts, conns, timeout_s):
         deadline = time.monotonic() + timeout_s
         with self.cond:
             while True:
                 if self.attempts > attempts or self.conns > conns:
-                    return self.conns, self.attempts
+                    return self.snapshot()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return self.conns, self.attempts
+                    return self.snapshot()
                 self.cond.wait(remaining)
 
 
 class Peer:
-    def __init__(self, mode, cert_file, key_file):
+    def __init__(self, mode):
         self.mode = mode
         self.counters = Counters()
-        self.first_queue = queue.Queue()
+        self.commands = queue.Queue()
         self.dispatch_queue = queue.Queue()
         self.transfer_lock = threading.Lock()
         self.transfer_counts = {}
-        self.context = A1.server_context(cert_file, key_file)
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(str(CERT_FILE), str(KEY_FILE))
+        self.context.minimum_version = ssl.TLSVersion.TLSv1_2
         self.listener, self.port = A1.listen_v4()
 
     # -- process lifecycle -------------------------------------------------
@@ -227,12 +232,10 @@ class Peer:
                     ("WAIT", (int(parts[1]), int(parts[2]), int(parts[3]))))
             elif name == "COUNT" and len(parts) == 2:
                 self.dispatch_queue.put(("COUNT", parts[1]))
-            elif name == "FILL" and len(parts) == 2:
-                self.first_queue.put(("FILL", parts[1]))
-            elif name in ("RESET", "REOPEN"):
-                self.first_queue.put((name, None))
+            elif name in ("RESET", "FAULT"):
+                self.commands.put(name)
             else:
-                note(f"PEER unknown-command {line.strip()}")
+                diag(f"peer ignored command {line.strip()}")
 
     def _dispatch_loop(self):
         while True:
@@ -241,22 +244,24 @@ class Peer:
                 return
             name, payload = command
             if name == "PROBE":
-                conns, attempts = self.counters.snapshot()
-                note(f"STATS conns={conns} attempts={attempts}")
+                conns, attempts, dispositions = self.counters.snapshot()
+                note(f"STATS attempts={attempts} conns={conns} "
+                     f"dispositions={dispositions}")
             elif name == "WAIT":
                 from_attempts, from_conns, millis = payload
-                self.counters.wait_beyond(
-                    from_attempts, from_conns, millis / 1000.0)
-                conns, attempts = self.counters.snapshot()
+                before_attempts = from_attempts
+                before_conns = from_conns
+                conns, attempts, _ = self.counters.wait_beyond(
+                    before_attempts, before_conns, millis / 1000.0)
                 observed = ("event"
-                            if attempts > from_attempts or conns > from_conns
+                            if attempts > before_attempts or conns > before_conns
                             else "timeout")
-                note(f"WAIT observed={observed} conns={conns} "
-                     f"attempts={attempts}")
+                note(f"WAIT observed={observed} attempts={attempts} "
+                     f"conns={conns}")
             elif name == "COUNT":
                 with self.transfer_lock:
-                    count = self.transfer_counts.get(payload, 0)
-                note(f"TRANSFER_COUNT {payload} {count}")
+                    count = self.transfer_counts.get(payload.lower(), 0)
+                note(f"TRANSFER_COUNT {payload.lower()} {count}")
 
     def _accept_loop(self):
         self.listener.settimeout(0.2)
@@ -271,178 +276,200 @@ class Peer:
             threading.Thread(target=self._handle,
                              args=(conn, attempt), daemon=True).start()
 
-    # -- connection handling ----------------------------------------------
+    # -- connection lifecycle ---------------------------------------------
 
-    def _handle(self, conn, attempt):
+    def _handle(self, sock, attempt):
         try:
-            conn.settimeout(A1.SOCKET_TIMEOUT)
-            stream = self.context.wrap_socket(conn, server_side=True)
-        except Exception as exc:  # noqa: BLE001 - reported, not asserted
-            note(f"ATTEMPT {attempt} TLS-FAIL {type(exc).__name__}")
-            self._close_quietly(conn)
+            sock.settimeout(A1.SOCKET_TIMEOUT)
+            stream = self.context.wrap_socket(sock, server_side=True)
+        except Exception as exc:  # noqa: BLE001 - reported to stderr only
+            diag(f"peer attempt {attempt} TLS failed: {type(exc).__name__}")
+            close_quietly(sock)
             return
+        note(f"ATTEMPT {attempt} TLS")
+        conn = A1.Conn(stream)
         try:
-            if self.mode == "s2-c2a" and attempt in C2A_DROP_ATTEMPTS:
-                self._drop(stream, attempt)
-                return
-            if self.mode == "s2-c2b":
-                if attempt == 2:
-                    self._sasl_refusal(stream, attempt)
-                    return
-                if not self._sasl_accept(stream):
-                    return
-            if self.mode == "s2-c2c" and attempt == 1:
-                self._config_refusal(stream, attempt)
-                return
-            incoming_window = (0 if self.mode == "s2-c2d" and attempt == 1
-                               else SESSION_INCOMING_WINDOW)
-            attaches = (1 if self.mode == "s2-c3-staged" and attempt != 1
-                        else 2)
-            if not self._handshake(stream, attempt, incoming_window, attaches):
-                return
-            SERVERS[self.mode](self, stream, attempt)
+            self._serve_connection(conn, attempt)
         except (ssl.SSLError, OSError, ValueError) as exc:
-            note(f"CONNECTION {attempt} PEER error:{type(exc).__name__}")
+            diag(f"peer attempt {attempt} ended: {type(exc).__name__}: {exc}")
         finally:
-            self._close_quietly(stream)
+            close_quietly(stream)
 
-    def _handshake(self, stream, attempt, incoming_window, expects_attaches=2):
-        head = A1.recv_exact(stream, 8)
+    def _serve_connection(self, conn, attempt):
+        stream = conn.stream
+        if self.mode == "sc13":
+            self._config_probe(stream, attempt)
+            return
+        if self.mode == "sc2" and attempt in SC2_DROP_ATTEMPTS:
+            head = recv_exact(stream, 8)
+            note(f"ATTEMPT {attempt} DROP")
+            diag(f"peer attempt {attempt} drop header="
+                 f"{head.hex() if head else 'eof'}")
+            self._reset(stream)
+            return
+        if self.mode == "sc12":
+            if attempt == 1:
+                if not self._sasl_exchange(stream, accept=True):
+                    return
+            else:
+                if not self._sasl_exchange(stream, accept=False):
+                    return
+                A2.drain_to_eof(stream)
+                return
+        if not self._handshake(conn, stream):
+            return
+        SERVERS[self.mode](self, conn, stream, attempt)
+
+    def _config_probe(self, stream, attempt):
+        stream.settimeout(1.0)
+        try:
+            data = stream.recv(8)
+        except (ssl.SSLError, socket.timeout, OSError):
+            data = b""
+        if not data:
+            note(f"ATTEMPT {attempt} NO-AMQP")
+        else:
+            diag(f"peer attempt {attempt} config bytes={data.hex()}")
+            note(f"PEER config-bytes {data.hex()}")
+
+    def _sasl_exchange(self, stream, accept):
+        head = recv_exact(stream, 8)
+        if head != SASL_HEADER:
+            diag(f"peer expected SASL header, got "
+                 f"{head.hex() if head else 'eof'}")
+            return False
+        stream.sendall(SASL_HEADER)
+        stream.sendall(A2.sasl_frame(A2.sasl_mechanisms_body()))
+        received = A2.read_sasl_frame(stream)
+        if received is None or received[0] != "sasl-init":
+            diag("peer expected sasl-init")
+            return False
+        _, items = received
+        mechanism = A2.text_of(A2.field(items, 1))
+        response = A2.field(items, 2)
+        response_len = len(response[1]) if response and response[0] == "bin" else 0
+        note(f"SASL_INIT {mechanism} len={response_len}")
+        if accept:
+            stream.sendall(A2.sasl_frame(A2.sasl_outcome_body(0)))
+            note("AUTH_ACCEPTED")
+        else:
+            stream.sendall(A2.sasl_frame(A2.sasl_outcome_body(1)))
+            note("AUTH_REFUSED")
+        return True
+
+    def _handshake(self, conn, stream):
+        head = recv_exact(stream, 8)
         if head != PROTOCOL_HEADER:
-            note(f"ATTEMPT {attempt} PROTOCOL-FAIL "
-                 f"got={head.hex() if head else 'eof'}")
+            diag(f"peer expected AMQP header, got "
+                 f"{head.hex() if head else 'eof'}")
             return False
         note("PROTOCOL ok")
         stream.sendall(PROTOCOL_HEADER)
-        opened = A1.read_frame(stream)
-        if opened is None or opened[2] != "open":
-            note("OPEN fail")
+        opened = conn.read_frame()
+        if opened is None or opened["name"] != "open":
+            diag("peer expected open")
             return False
         note("OPEN ok")
         stream.sendall(A1.frame(0, A1.open_body("amqp-leanin-s2-peer")))
-        begun = A1.read_frame(stream)
-        if begun is None or begun[2] != "begin":
-            note("BEGIN fail")
+        begun = conn.read_frame()
+        if begun is None or begun["name"] != "begin":
+            diag("peer expected begin")
             return False
         note("BEGIN ok")
         stream.sendall(A1.frame(0, A1.begin_body(
             0, SESSION_INCOMING_WINDOW, SESSION_OUTGOING_WINDOW)))
-        for _ in range(expects_attaches):
-            attached = A1.read_frame(stream)
-            if attached is None or attached[2] != "attach":
-                note("ATTACH fail")
+        for _ in range(2):
+            attached = conn.read_frame()
+            if attached is None or attached["name"] != "attach":
+                diag("peer expected attach")
                 return False
-            fields = attached[3]
-            note(f"ATTACH {A1.text_of(A1.field(fields, 1))} "
-                 f"{A1.int_of(A1.field(fields, 2))} "
-                 f"{A1.bool_of(A1.field(fields, 3))}")
-        stream.sendall(A1.frame(
-            0, A1.attach_body("receive", PEER_SENDER_HANDLE, False, 0)))
-        stream.sendall(A1.frame(
-            0, A1.attach_body("send", PEER_RECEIVER_HANDLE, True)))
+            fields = attached["fields"]
+            name = A1.text_of(A1.field(fields, 1))
+            handle = A1.int_of(A1.field(fields, 2))
+            role = A1.bool_of(A1.field(fields, 3))
+            note(f"ATTACH {name} {handle} {'true' if role else 'false'}")
+        stream.sendall(A1.frame(0, A1.attach_body(
+            "receive", PEER_SENDER_HANDLE, False, 0)))
+        stream.sendall(A1.frame(0, A1.attach_body(
+            "send", PEER_RECEIVER_HANDLE, True)))
         stream.sendall(A1.frame(0, A1.flow_body(
-            0, incoming_window, 0, SESSION_OUTGOING_WINDOW,
+            0, SESSION_INCOMING_WINDOW, 0, SESSION_OUTGOING_WINDOW,
             PEER_RECEIVER_HANDLE, 0, LINK_CREDIT)))
-        note(f"CREDIT_SENT {incoming_window} {LINK_CREDIT}")
-        parsed = self.counters.connected()
-        note(f"CONNECT {parsed}")
+        note(f"CREDIT_SENT {SESSION_INCOMING_WINDOW} {LINK_CREDIT}")
+        conns = self.counters.connected()
+        note(f"CONNECT {conns}")
         return True
 
-    def _drop(self, stream, attempt):
-        head = A1.recv_exact(stream, 8)
-        note(f"ATTEMPT {attempt} DROP "
-             f"header={head.hex() if head else 'eof'}")
-        self._reset(stream)
+    # -- frame polling and reporting --------------------------------------
 
-    def _sasl_accept(self, stream):
-        """The acceptance half of the static PLAIN exchange: the caller is
-        started with both synthetic policy variables, so its first connection
-        selects PLAIN. The peer parses the header, mechanisms, and
-        initial-response, then answers with a successful outcome and lets the
-        AMQP handshake follow."""
-        head = A1.recv_exact(stream, 8)
-        if head != SASL_HEADER:
-            note(f"ATTEMPT 1 SASL-EXPECTED "
-                 f"got={head.hex() if head else 'eof'}")
-            return False
-        note("SASL header")
-        stream.sendall(SASL_HEADER)
-        stream.sendall(A2.sasl_frame(A2.sasl_mechanisms_body()))
-        received = A2.read_sasl_frame(stream)
-        if received is None:
-            note("SASL_INIT none")
-            return False
-        name, items = received
-        mechanism = A2.text_of(A2.field(items, 1))
-        response = A2.field(items, 2)
-        response_len = len(response[1]) if response[0] == "bin" else 0
-        note(f"SASL_INIT {name} {mechanism} len={response_len}")
-        stream.sendall(A2.sasl_frame(A2.sasl_outcome_body(0)))
-        note("AUTH_ACCEPTED")
-        return True
-
-    def _sasl_refusal(self, stream, attempt):
-        head = A1.recv_exact(stream, 8)
-        if head != SASL_HEADER:
-            note(f"ATTEMPT {attempt} SASL-EXPECTED "
-                 f"got={head.hex() if head else 'eof'}")
-            return
-        note("SASL header")
-        stream.sendall(SASL_HEADER)
-        stream.sendall(A2.sasl_frame(A2.sasl_mechanisms_body()))
-        received = A2.read_sasl_frame(stream)
-        if received is None:
-            note("SASL_INIT none")
-            return
-        name, items = received
-        mechanism = A2.text_of(A2.field(items, 1))
-        response = A2.field(items, 2)
-        response_len = len(response[1]) if response[0] == "bin" else 0
-        note(f"SASL_INIT {name} {mechanism} len={response_len}")
-        stream.sendall(A2.sasl_frame(A2.sasl_outcome_body(1)))
-        note("AUTH_REFUSED")
-        A1.drain_to_eof(stream)
-
-    def _config_refusal(self, stream, attempt):
-        stream.settimeout(A1.SOCKET_TIMEOUT)
-        try:
-            head = A1.recv_exact(stream, 8)
-        except (ssl.SSLError, OSError):
-            head = None
-        if head is None:
-            note(f"ATTEMPT {attempt} NO-AMQP")
-        else:
-            note(f"ATTEMPT {attempt} UNEXPECTED-header {head.hex()}")
-        note(f"TLS_CLOSED {attempt}")
-
-    # -- frame and command polling ----------------------------------------
-
-    def _poll(self, stream, use_first_commands):
-        """One event: a queued first-session command, a parsed frame, end of
-        stream, or nothing. Commands are checked before the socket so a reset
-        the caller asked for is never overtaken by an unrelated frame."""
-        if use_first_commands:
+    def _poll(self, conn, allow_commands=True):
+        if allow_commands:
             try:
-                command = self.first_queue.get_nowait()
-                return ("command", command)
+                return ("command", self.commands.get_nowait())
             except queue.Empty:
                 pass
         try:
-            if stream.pending() or select.select([stream], [], [], 0.02)[0]:
-                received = A1.read_frame(stream)
-                if received is None:
+            if conn.stream.pending() or select.select(
+                    [conn.stream], [], [], 0.02)[0]:
+                fr = conn.read_frame()
+                if fr is None:
                     return ("eof", None)
-                return ("frame", received)
+                return ("frame", fr)
         except (ssl.SSLError, OSError, ValueError):
             return ("eof", None)
         return ("idle", None)
 
+    def _handle_frame(self, conn, fr):
+        name = fr["name"]
+        if name == "transfer":
+            fields = fr["fields"]
+            delivery_id = A1.int_of(A1.field(fields, 2))
+            tag_field = A1.field(fields, 3)
+            tag = tag_field[1] if tag_field and tag_field[0] == "bin" else b""
+            message_format = A1.int_of(A1.field(fields, 4))
+            try:
+                data, others = A1.parse_message_sections(fr["payload"])
+            except ValueError as exc:
+                diag(f"peer transfer parse error: {exc}")
+                return ("bad", None)
+            note(f"OUTBOUND {delivery_id} {tag.hex()} {message_format} "
+                 f"{data.hex()} {others}")
+            key = data.hex()
+            with self.transfer_lock:
+                self.transfer_counts[key] = self.transfer_counts.get(key, 0) + 1
+            return ("transfer", {
+                "id": delivery_id, "tag": tag, "format": message_format,
+                "data": data, "others": others})
+        if name == "disposition":
+            fields = fr["fields"]
+            role = A1.role_token(A1.field(fields, 1))
+            first = A1.int_of(A1.field(fields, 2))
+            last = A1.int_of(A1.field(fields, 3))
+            settled = A1.bool_token(A1.field(fields, 4))
+            state = A1.state_marker(A1.field(fields, 5))
+            note(f"DISPOSITION {role} {first} {last} {settled} {state}")
+            self.counters.disposition_parsed()
+            return ("disposition", {"role": role, "first": first, "last": last,
+                                    "settled": settled, "state": state})
+        return (name, None)
+
     def _send_inbound(self, stream, payload, delivery_id):
         tag = delivery_id.to_bytes(4, "big")
         stream.sendall(A1.frame(
-            0, A1.transfer_body(PEER_SENDER_HANDLE, delivery_id, tag, False),
+            0, A1.transfer_body(
+                PEER_SENDER_HANDLE, delivery_id, tag, False),
             A1.data_message(payload)))
-        note(f"INBOUND {payload.hex()}")
+        note(f"INBOUND {delivery_id} {tag.hex()} {payload.hex()}")
+
+    def _send_settled_accept(self, stream, first, last):
+        items = [A1.enc_bool(True), A1.enc_uint(first), A1.enc_uint(last),
+                 A1.enc_bool(True), A1.accepted_state()]
+        stream.sendall(A1.frame(0, A1.disposition_body_items(items)))
+        role = "receiver"
+        settled = "true"
+        value, _ = A1.read_value(A1.accepted_state(), 0)
+        state = A1.state_marker(value)
+        note(f"DISPOSITION_SENT {role} {first} {last} {settled} {state}")
 
     def _reset(self, stream):
         try:
@@ -450,247 +477,208 @@ class Peer:
                 socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         except OSError:
             pass
-        self._close_quietly(stream)
+        close_quietly(stream)
 
-    @staticmethod
-    def _close_quietly(stream):
+    def _send_fault(self, conn, stream):
+        stream.sendall(b"\x00\x00\x00\x04")
+        note("FAULT_SENT")
         try:
-            stream.close()
-        except OSError:
-            pass
+            stream.settimeout(2.0)
+            while True:
+                fr = conn.read_frame()
+                if fr is None:
+                    return
+        except (ssl.SSLError, OSError, ValueError):
+            return
+
+    def _serve_passive(self, conn, stream):
+        while True:
+            kind, value = self._poll(conn, True)
+            if kind == "eof":
+                return
+            if kind == "idle":
+                continue
+            if kind == "command":
+                if value == "RESET":
+                    self._reset(stream)
+                    note("RESET_DONE")
+                    return
+                if value == "FAULT":
+                    self._send_fault(conn, stream)
+                    return
+                continue
+            if kind == "frame":
+                self._handle_frame(conn, value)
 
     # -- per-mode session scripts -----------------------------------------
 
-    def _c1_serve(self, stream, attempt):
-        if attempt == 1:
-            while True:
-                kind, value = self._poll(stream, True)
-                if kind == "eof":
-                    return
-                if kind == "command" and value[0] == "RESET":
-                    self._reset(stream)
-                    note("RESET_DONE")
-                    return
-            return
-        self._send_inbound(stream, C1_RESPONSE, 0)
-        while True:
-            kind, value = self._poll(stream, False)
-            if kind == "eof":
-                return
-            if kind == "frame" and value[2] == "transfer":
-                A1.report_transfer(value)
+    def serve_sc1(self, conn, stream, attempt):
+        if attempt == 2:
+            self._send_inbound(stream, b"S2C1:replacement", 0)
+        self._serve_passive(conn, stream)
 
-    def _c1a_serve(self, stream, attempt):
-        if attempt != 1:
-            self._send_inbound(stream, C1A_REPLACEMENT, 0)
-            while True:
-                kind, value = self._poll(stream, False)
-                if kind == "eof":
-                    return
-            return
-        while True:
-            kind, value = self._poll(stream, True)
-            if kind == "eof":
-                return
-            if kind != "command":
-                continue
-            if value[0] == "RESET":
-                self._reset(stream)
-                note("RESET_DONE")
-                return
-            if value[0] != "FILL":
-                continue
-            count = int(value[1])
-            for index in range(count):
-                payload = f"{C1A_FILL_PREFIX}{index}".encode()
-                self._send_inbound(stream, payload, index)
-            settled = 0
-            while settled < count:
-                inner_kind, inner = self._poll(stream, True)
-                if inner_kind == "eof":
-                    return
-                if inner_kind == "command" and inner[0] == "RESET":
-                    self._reset(stream)
-                    note("RESET_DONE")
-                    return
-                if inner_kind == "frame" and inner[2] == "disposition":
-                    note(f"DISPOSITION_SENT {A1.disposition_text(inner[3])}")
-                    settled += 1
-            note(f"FILL_READY {count}")
+    def serve_sc2(self, conn, stream, attempt):
+        if attempt == 7:
+            self._send_inbound(stream, b"S2C2:recovered", 0)
+        elif attempt == 8:
+            self._send_inbound(stream, b"S2C2:recovered-again", 0)
+        self._serve_passive(conn, stream)
 
-    def _c1b_serve(self, stream, attempt):
-        if attempt != 1:
-            while True:
-                kind, value = self._poll(stream, False)
-                if kind == "eof":
-                    return
-            return
-        stream.sendall(A1.frame(
-            0, A1.enc_described(CLOSE_DESCRIPTOR, A1.enc_list([]))))
-        note("CLEAN_CLOSE_SENT")
-        while True:
-            kind, value = self._poll(stream, False)
-            if kind == "eof":
-                return
-            if kind == "frame" and value[2] == "close":
-                note("CLOSE_RECEIVED")
-                return
+    def serve_sc3(self, conn, stream, attempt):
+        if attempt == 2:
+            self._send_inbound(stream, b"S2C3:replacement", 0)
+        self._serve_passive(conn, stream)
 
-    def _c2a_serve(self, stream, attempt):
-        if attempt == 1:
-            while True:
-                kind, value = self._poll(stream, True)
-                if kind == "eof":
-                    return
-                if kind == "command" and value[0] == "RESET":
-                    self._reset(stream)
-                    note("RESET_DONE")
-                    return
-            return
-        self._send_inbound(stream, C2A_RECOVERED, 0)
-        while True:
-            kind, value = self._poll(stream, False)
-            if kind == "eof":
-                return
+    def serve_sc4(self, conn, stream, attempt):
+        if attempt == 2:
+            self._send_inbound(stream, b"S2C4:replacement", 0)
+        self._serve_passive(conn, stream)
 
-    def _c2d_serve(self, stream, attempt):
-        if attempt != 1:
-            while True:
-                kind, value = self._poll(stream, False)
-                if kind == "eof":
-                    return
-            return
-        while True:
-            kind, value = self._poll(stream, True)
-            if kind == "eof":
-                return
-            if kind == "command" and value[0] == "REOPEN":
-                stream.sendall(A1.frame(
-                    0, A1.flow_body(0, 1, 0, SESSION_OUTGOING_WINDOW,
-                                    PEER_RECEIVER_HANDLE, 0, LINK_CREDIT)))
-                note(f"REOPEN_SENT {PEER_RECEIVER_HANDLE} 0 1 0 "
-                     f"{SESSION_OUTGOING_WINDOW} 0 {LINK_CREDIT}")
-                self._send_inbound(stream, C2D_BARRIER, 0)
-            elif kind == "frame" and value[2] == "transfer":
-                A1.report_transfer(value)
-
-    def _c2e_serve(self, stream, attempt):
-        if attempt != 1:
-            while True:
-                kind, value = self._poll(stream, False)
-                if kind == "eof":
-                    return
-            return
-        while True:
-            kind, value = self._poll(stream, True)
-            if kind == "eof":
-                return
-            if kind == "command" and value[0] == "RESET":
-                self._reset(stream)
-                note("RESET_DONE")
-                return
-
-    def _c3_serve(self, stream, attempt):
-        if attempt == 1:
-            while True:
-                kind, value = self._poll(stream, True)
-                if kind == "eof":
-                    return
-                if kind == "command" and value[0] == "RESET":
-                    self._reset(stream)
-                    note("RESET_DONE")
-                    return
-            return
-        self._send_inbound(stream, C3_REPLACEMENT, 0)
-        while True:
-            kind, value = self._poll(stream, False)
-            if kind == "eof":
-                return
-            if kind == "frame" and value[2] == "transfer":
-                A1.report_transfer(value)
-
-    def _count_transfer(self, received):
-        parsed = A1.report_transfer(received)
-        if parsed is None:
-            return None
-        data = parsed[2]
-        key = data.hex()
-        with self.transfer_lock:
-            self.transfer_counts[key] = self.transfer_counts.get(key, 0) + 1
-        return parsed
-
-    def _c4_serve(self, stream, attempt):
+    def serve_sc5(self, conn, stream, attempt):
         if attempt == 1:
             settled = False
+            barrier = False
             while True:
-                kind, value = self._poll(stream, True)
+                kind, value = self._poll(conn, True)
                 if kind == "eof":
                     return
-                if kind == "command" and value[0] == "RESET":
-                    self._reset(stream)
-                    note("RESET_DONE")
+                if kind == "idle":
+                    continue
+                if kind == "command":
+                    if value == "RESET":
+                        self._reset(stream)
+                        note("RESET_DONE")
+                        return
+                    continue
+                if kind == "frame":
+                    name, parsed = self._handle_frame(conn, value)
+                    if name == "transfer" and not settled and parsed is not None:
+                        did = parsed["id"]
+                        self._send_settled_accept(stream, did, did)
+                        settled = True
+                        if not barrier:
+                            self._send_inbound(stream, b"S2C5:barrier", 0)
+                            barrier = True
+            return
+        if attempt == 2:
+            self._send_inbound(stream, b"S2C5:replacement", 0)
+        self._serve_passive(conn, stream)
+
+    def serve_sc6(self, conn, stream, attempt):
+        if attempt == 1:
+            self._send_inbound(stream, b"S2C6:old", 0)
+        else:
+            self._send_inbound(stream, b"S2C6:new", 0)
+        self._serve_passive(conn, stream)
+
+    def serve_sc7(self, conn, stream, attempt):
+        if attempt == 2:
+            self._send_inbound(stream, b"S2C7:replacement", 0)
+        self._serve_passive(conn, stream)
+
+    def serve_sc8(self, conn, stream, attempt):
+        if attempt == 1:
+            transfers = []
+            while len(transfers) < 2:
+                kind, value = self._poll(conn, True)
+                if kind == "eof":
                     return
-                if (not settled and kind == "frame"
-                        and value[2] == "transfer"):
-                    parsed = self._count_transfer(value)
-                    if parsed is None:
-                        continue
-                    delivery_id = parsed[0]
-                    A1.send_outcome_disposition(
-                        stream, delivery_id, delivery_id, True,
-                        A1.accepted_state(), "accepted")
-                    self._send_inbound(stream, C4_BARRIER, 0)
-                    settled = True
+                if kind == "idle":
+                    continue
+                if kind == "command":
+                    if value == "RESET":
+                        self._reset(stream)
+                        note("RESET_DONE")
+                        return
+                    continue
+                if kind == "frame":
+                    name, parsed = self._handle_frame(conn, value)
+                    if name == "transfer" and parsed is not None:
+                        transfers.append(parsed)
+            for parsed in transfers:
+                did = parsed["id"]
+                self._send_settled_accept(stream, did, did)
+            self._send_inbound(stream, b"S2C8:barrier1", 0)
+            self._serve_passive(conn, stream)
             return
-        self._send_inbound(stream, C4_REPLACEMENT, 0)
-        while True:
-            kind, value = self._poll(stream, False)
-            if kind == "eof":
-                return
-            if kind == "frame" and value[2] == "transfer":
-                self._count_transfer(value)
+        if attempt == 2:
+            transfer = None
+            while transfer is None:
+                kind, value = self._poll(conn, True)
+                if kind == "eof":
+                    return
+                if kind == "idle":
+                    continue
+                if kind == "command":
+                    if value == "RESET":
+                        self._reset(stream)
+                        note("RESET_DONE")
+                        return
+                    continue
+                if kind == "frame":
+                    name, parsed = self._handle_frame(conn, value)
+                    if name == "transfer" and parsed is not None:
+                        transfer = parsed
+            did = transfer["id"]
+            self._send_settled_accept(stream, did, did)
+            self._send_inbound(stream, b"S2C8:barrier2", 0)
+            self._serve_passive(conn, stream)
+            return
+        self._serve_passive(conn, stream)
 
-    def _c2b_serve(self, stream, attempt):
-        if attempt == 1:
-            self._c2e_serve(stream, attempt)
-            return
-        self._send_inbound(stream, C2B_THIRD, 0)
-        while True:
-            kind, value = self._poll(stream, False)
-            if kind == "eof":
-                return
+    def serve_sc9(self, conn, stream, attempt):
+        self._serve_passive(conn, stream)
 
-    def _c2c_serve(self, stream, attempt):
+    def serve_sc10(self, conn, stream, attempt):
+        self._serve_passive(conn, stream)
+
+    def serve_sc11(self, conn, stream, attempt):
         if attempt == 1:
-            self._c2e_serve(stream, attempt)
-            return
-        self._send_inbound(stream, C2C_THIRD, 0)
-        while True:
-            kind, value = self._poll(stream, False)
-            if kind == "eof":
+            stream.sendall(A1.frame(
+                0, A1.enc_described(CLOSE_DESCRIPTOR, A1.enc_list([]))))
+            note("CLEAN_CLOSE_SENT")
+            try:
+                stream.settimeout(A1.SOCKET_TIMEOUT)
+                while True:
+                    fr = conn.read_frame()
+                    if fr is None:
+                        return
+            except (ssl.SSLError, OSError, ValueError):
                 return
+            return
+        if attempt == 2:
+            self._send_inbound(stream, b"S2C11:replacement", 0)
+        self._serve_passive(conn, stream)
+
+    def serve_sc12(self, conn, stream, attempt):
+        self._serve_passive(conn, stream)
+
+    def serve_sc13(self, conn, stream, attempt):
+        self._config_probe(stream, attempt)
 
 
 SERVERS = {
-    "s2-c1": Peer._c1_serve,
-    "s2-c1a": Peer._c1a_serve,
-    "s2-c1b": Peer._c1b_serve,
-    "s2-c2a": Peer._c2a_serve,
-    "s2-c2b": Peer._c2b_serve,
-    "s2-c2c": Peer._c2c_serve,
-    "s2-c2d": Peer._c2d_serve,
-    "s2-c2e": Peer._c2e_serve,
-    "s2-c3": Peer._c3_serve,
-    "s2-c3-staged": Peer._c3_serve,
-    "s2-c4": Peer._c4_serve,
+    "sc1": Peer.serve_sc1,
+    "sc2": Peer.serve_sc2,
+    "sc3": Peer.serve_sc3,
+    "sc4": Peer.serve_sc4,
+    "sc5": Peer.serve_sc5,
+    "sc6": Peer.serve_sc6,
+    "sc7": Peer.serve_sc7,
+    "sc8": Peer.serve_sc8,
+    "sc9": Peer.serve_sc9,
+    "sc10": Peer.serve_sc10,
+    "sc11": Peer.serve_sc11,
+    "sc12": Peer.serve_sc12,
+    "sc13": Peer.serve_sc13,
 }
 
 
 def main(argv):
-    if len(argv) == 4 and argv[1] in SERVERS:
-        Peer(argv[1], argv[2], argv[3]).run()
+    if len(argv) == 2 and argv[1] in SERVERS:
+        Peer(argv[1]).run()
         return 0
-    note("PEER error=bad arguments")
+    diag("peer bad arguments")
     return 2
 
 

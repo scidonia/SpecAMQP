@@ -123,3 +123,14 @@ lean_exe «amqp-leanin-auth-contract» where
   root := `AuthDriver
   srcDir := "tests/auth"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
+The supervisor behavior-contract driver. It lives under `tests/supervisor` and is a
+separate, non-default target: it links the same native archives as the auth target, and
+building or running it is the focused contract check rather than part of the library
+build.
+-/
+lean_exe «amqp-leanin-supervisor-contract» where
+  root := `SupervisorDriver
+  srcDir := "tests/supervisor"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

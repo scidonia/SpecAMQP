@@ -36,31 +36,34 @@ inputs to this package.
 
 The package is not part of the root `lake build`. Its default library sets
 `precompileModules := true`, so it needs the `leanin` shell's native inputs;
-build the library, the echo executable, and the channel, client and
-authentication contract drivers from the repository root with:
+build the library, the echo executable, and the channel, client,
+authentication and supervisor contract drivers from the repository root with:
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline --no-update-lock-file .#leanin --command \
-  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract'
+  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract'
 ```
 
 The first realisation of the flake needs the network; later shell entries and
 the package build are offline. `amqp-leanin-echo`,
-`amqp-leanin-channel-contract`, `amqp-leanin-client-contract` and
-`amqp-leanin-auth-contract` are non-default targets, so `lake build` alone
+`amqp-leanin-channel-contract`, `amqp-leanin-client-contract`,
+`amqp-leanin-auth-contract` and `amqp-leanin-supervisor-contract` are
+non-default targets, so `lake build` alone
 builds only the library. Lake 4.35 keeps a compiled configuration cache in the
 package's own `.lake/config`, which is not configurable; it is transient build
 state.
 
 ## API surface
 
-The package has six modules: the root `AmqpLeanIn` module holding the loopback
+The package has seven modules: the root `AmqpLeanIn` module holding the loopback
 echo smoke, `AmqpLeanIn.Error` holding the typed failure vocabulary,
 `AmqpLeanIn.Channel` holding the verified TLS byte carrier,
 `AmqpLeanIn.Driver` holding the owner-lane connection machine and the shared
 vocabulary types in namespace `AmqpLeanIn.Client`, `AmqpLeanIn.Client`
 holding the public opaque boundary that re-exports those types and operations,
-and `AmqpLeanIn.Auth` holding the SASL PLAIN credential layer.
+`AmqpLeanIn.Auth` holding the SASL PLAIN credential layer, and
+`AmqpLeanIn.Supervisor` holding the long-lived owner-lane connection supervisor
+that reconnects client episodes and re-attaches its links.
 
 `AmqpLeanIn.lean` is the package's root module and the echo smoke. It drives
 LeanIn 0.34's owner-lane transport: a dedicated listener thread serves one
@@ -334,6 +337,129 @@ redaction with affirmative controls. Every scenario is recorded in
 `21d48b3b15d42c69e5b58268bf9c50a02aa6df57`, with the base observation and
 detector-validity control recorded there.
 
+## Connection supervisor
+
+`AmqpLeanIn.Supervisor` is the long-lived owner-lane root above
+`AmqpLeanIn.Client`. The public surface is:
+
+- opaque keyed `Supervisor` and `Delivery` handles, the latter with read-only
+  accessors `message`, `deliveryId`, `deliveryTag` and `epoch`;
+- `Message := AmqpLeanIn.Client.Message`, `Received :=
+  AmqpLeanIn.Client.Received` and `AccountingEntry :=
+  AmqpLeanIn.Client.AccountingEntry`;
+- `Options` with required `clock : LeanIn.Runtime.HarnessClock` and optional
+  fields `caFile := none`, `sasl := none`, `receiveMode := .autoSettle` and
+  `writeBatchBytes := 16384`; no connect timeout or stop control is accepted,
+  because the supervisor owns close and recovery;
+- `Error` (`.client AmqpLeanIn.Client.Error | .linkDetached epoch | .closed |
+  .foreignDelivery`);
+- `Accounting { epoch, settled, outstanding, receivedUnsettled, linkDetached }`;
+- operations `connect (e : LeanIn.Runtime.Executor cap) (addr :
+  Std.Net.SocketAddress) (host : String) (opts : Options) : LeanIn.Task.EAsync
+  Error Supervisor`, `send`, `receive`, `receiveDeferred`, `accept`, `release`,
+  `reject`, `accounting`, `linkDetached` and `close`.
+
+`connect` must be called from an owner-lane step of `e`, runs the first
+`Client.connect` episode as epoch 1, and returns the typed error and no
+supervisor on an initial failure. The root runs every episode on the owner lane
+and observes it through one pending `Client.receiveDeferred` pump. A transport
+failure (a client `.transport` error) or a clean episode end (the client
+`.closed` error a peer Close surfaces) closes the failed client, merges its
+accounting, applies the on-loss policy, and reconnects on a fresh epoch after
+bounded exponential backoff of 100 ms doubling to a 1 s cap (100, 200, 400,
+800, 1000, 1000 ms), scheduled off the carrier wheel on the injected
+`HarnessClock`; the failure count resets after a successful attach.
+Authentication, configuration and protocol failures, an initial `connect`
+failure, and a failed public `send` while attached are terminal and start no
+retry.
+
+The logical link table is fixed and re-attached in retained order on every
+epoch: sender `"send"` then receiver `"receive"`, each as a fresh AMQP Attach
+with a null unsettled map; the supervisor performs no AMQP resume and keeps
+no unsettled-delivery map across epochs. On loss, both links are marked
+detached and the lost epoch's unsettled sent (`outstanding`) and received
+(`receivedUnsettled`) entries move to `linkDetached` with their origin epoch
+and exact delivery tag preserved. `accept`, `release` and `reject` refuse a
+delivery from another supervisor as `.foreignDelivery` and a delivery whose
+origin epoch was lost as `.linkDetached epoch`, before issuing any client
+request or writing any wire octet, even when a new link reuses the same
+numeric delivery tag. `linkDetached` reports whether a delivery of this
+supervisor belongs to a lost epoch. The cumulative `settled` ledger is
+idempotently merged by `(epoch, deliveryId, deliveryTag)` and reported sorted
+by `(epoch, deliveryId)` across epochs; `outstanding` and `receivedUnsettled`
+describe only the current epoch, and `Accounting.epoch` is the current or last
+epoch. `receive` works only on an auto-settling supervisor (accepting each
+inbound delivery before handing over the `Received`) and `receiveDeferred` only
+on a deferred one; the wrong mode returns a typed `.protocol` illegal-state
+error. `send` waits for the next attachment while reconnecting; a send already
+accepted on a lost epoch is not replayed. A retained terminal failure resolves
+pending operations and later sends, receives and settlements with the
+retained `.client` failure and stops further reconnects. `close` cancels any
+pending retry timer, closes the current client, resolves pending operations
+with `.closed`, returns the cumulative `Accounting` or the retained `.client`
+failure, and is idempotent; after close, `accounting`, `linkDetached` and every
+other open operation return `.closed`.
+
+## Supervisor behavior contracts
+
+`tests/supervisor/supervisor-contract.md` states the supervisor behavior
+contracts SC1–SC13, driven through the public `AmqpLeanIn.Supervisor` boundary
+by the compiled `SupervisorDriver.lean` caller (Lake target
+`amqp-leanin-supervisor-contract`, root module `SupervisorDriver`) and the
+independent Python standard-library loopback TLS peer `peer.py` with fixed
+certificates read-only from `tests/channel/fixtures/`. Build the contract
+driver and run one scenario from `packages/amqp-leanin/tests/supervisor`, since
+`peer.py` and the fixture paths are relative to that directory:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline \
+  --no-update-lock-file .#leanin --command bash -euc '
+cd packages/amqp-leanin
+LAKE_NO_CACHE=1 lake build
+LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract
+cd tests/supervisor
+env -u LD_LIBRARY_PATH -u AMQP_LEANIN_POLICY_NAME -u AMQP_LEANIN_POLICY_KEY \
+  ../../../../lean/.lake/amqp-leanin/build/bin/amqp-leanin-supervisor-contract SC1
+'
+```
+
+Use another `SC1`–`SC13` identifier for the other scenarios. `SC12` sets both
+synthetic policy variables (`AMQP_LEANIN_POLICY_NAME=S2-SYNTHETIC` and
+`AMQP_LEANIN_POLICY_KEY=S2-SYNTHETIC`), and `SC13` sets only
+`AMQP_LEANIN_POLICY_NAME=S2-SYNTHETIC` with `AMQP_LEANIN_POLICY_KEY` unset, as
+shown in `supervisor-contract.md`. Exit status 0 means the scenario's assertion
+holds, 1 means its own assertion failed, and 2 means a setup failure that never
+reached the assertion. The scenarios cover recovery at exactly 100 ms on the
+injected `HarnessClock`, the bounded backoff schedule and its reset after a
+successful attach, idle-loss detection without a pending caller operation,
+retained-order link re-attachment, settled-ledger survival without replay across
+reconnect, link-detached refusal of old deferred deliveries whose numeric tag
+is reused, retention of detached outbound entries without automatic resend,
+the cumulative sorted ledger and idempotent close, close cancelling a pending
+retry, a terminal retained protocol failure, clean-close reconnection, a
+terminal authentication refusal on a replacement, and a terminal configuration
+refusal at `connect`. Every scenario is recorded in `supervisor-contract.md`
+as new surface at base
+`f71e235238b2565229eb8468049c71c76c9eced2`, with the base observation and
+detector-validity controls recorded there.
+
+Limits of the connection supervisor: there is no AMQP resume or unsettled
+delivery map, and an old delivery tag is never settled on a new link. A failed
+public `send` while attached is terminal with no recovery, so a queued send
+that meets a fresh transport failure also ends recovery terminally. A retained
+terminal failure is surfaced by `close` and resolves pending operations with
+that `.client` failure. No timeout or stop options are accepted; retry waits
+use only the injected `HarnessClock`, and the contract evidence is a finite
+failure schedule that reaches and exceeds the 1 s cap (six recovery waits) and
+makes no unbounded lifetime or long-term backoff claim. The deferred and
+received queues are not cleared on loss: a deferred delivery already queued
+before loss can still be returned by a later `receiveDeferred` and reports
+`linkDetached` true with settlement refused, and an auto-settled `Received`
+queued before loss remains deliverable with its origin epoch; no exactly-once
+or deduplication guarantee is claimed beyond the ledger's detached-entry
+report. No CBS re-authentication, no live broker or Service Bus smoke, and no
+service host are part of these contracts.
+
 Limits of the client driver: the driver never recalls or cancels an accepted
 native read; `close` with a parked read returns without awaiting or cancelling
 it and skips `Channel.close` (the parked read settles inertly when the
@@ -348,8 +474,10 @@ and never replaces them, and no scenario claims elapsed-time or
 threshold-timing guarantees.
 
 Authentication is supplied by `AmqpLeanIn.Auth` with its behavior contracts
-under `tests/auth/`; the supervisor and the service host are still absent from
-this package, and later items own those surfaces and their behavior contracts.
+under `tests/auth/`, and the connection supervisor is `AmqpLeanIn.Supervisor`
+with its behavior contracts under `tests/supervisor/`; the service host is
+still absent from this package, and a later item owns that surface and its
+behavior contract.
 
 Limits of the authentication layer: `SaslHandler` carries only `Channel`, so
 the SASL exchange has no injected deadline or stop control and is not bounded
@@ -363,6 +491,6 @@ applies, so a write that requires peer input surfaces
 `.transport .writeNeedsRead`. The key text is carried undecoded as UTF-8, and
 no live broker or Service Bus smoke is part of these contracts.
 
-This package, the client driver and the authentication layer are unproved IO
-code, separate from the root `lake build`, and not part of the specification or
-covered by the endpoint conformance proof.
+This package, the client driver, the authentication layer and the connection
+supervisor are unproved IO code, separate from the root `lake build`, and not
+part of the specification or covered by the endpoint conformance proof.

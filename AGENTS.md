@@ -68,9 +68,10 @@ proved is the point of that track's record.
   `tests/client/`, and `AmqpLeanIn.Auth` with its behavior contract under `tests/auth/`:
   the `AMQP_LEANIN_POLICY_NAME`/`AMQP_LEANIN_POLICY_KEY` environment credential loading,
   inline SASL PLAIN over verified TLS before the AMQP open, typed authentication failures,
-  and redaction of credentials in renderings and errors. The supervisor and the service
-  host are added by later items. It is unproved IO code, a separate Lake package, and not
-  part of the root `lake build`.
+  and redaction of credentials in renderings and errors. The connection supervisor
+  `AmqpLeanIn.Supervisor` has its behavior contract under `tests/supervisor/`,
+  and the service host is added by a later item. It is unproved IO code, a
+  separate Lake package, and not part of the root `lake build`.
 - `scripts/` — generators, the ledger, the fetch/verify script, the endpoint drivers, and
   `loopback/`'s two-process transport evidence and shim.
 - `tests/contracts/` — the observable contracts; `fixtures/` holds planted
