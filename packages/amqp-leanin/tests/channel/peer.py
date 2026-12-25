@@ -1,108 +1,66 @@
 #!/usr/bin/env python3
-"""Independent loopback peer for the Channel contracts.
+"""Independent loopback TLS peer for the AmqpLeanIn.Channel contracts.
 
-The compiled caller owns every assertion; this peer only reports what it
-observed. Each observation is one line on stdout, flushed immediately:
-
-  READY <port> [addresses]
-  CONNECTION accepted | CONNECTION none
-  HANDSHAKE ok | HANDSHAKE fail
-  REQUEST <hex>          the length-prefixed request's payload, as parsed
-  RESPONSE <hex>         the length-prefixed response's payload, as sent
-  ABRUPT <length>        underlying TCP closed without TLS close_notify
-  EOF
-  RCVBUF <n>             the accepted socket's SO_RCVBUF
-  SNDCAP <n>             the kernel's send-buffer autotuning cap, read once
-                         from the third field of /proc/sys/net/ipv4/tcp_wmem
-  PREFIX <hex>           the fixed short prefix read from the stream
-  ABORTED                the reset mode's raw socket was closed abortively
-  CLIENT_HELLO           the complete TLS ClientHello record has arrived;
-                         the server handshake flight is withheld until
-                         RELEASE
-  CLOSE clean extra=<n>  recv() returned b'': clean TLS EOF; <n> is every
-                         application byte read after the request frame
-  CLOSE abrupt extra=<n> TLS EOF without the caller's close_notify
-  CLOSE error:<Type> extra=<n>
-                         any other socket or SSL failure, reported as raised
+The compiled Lean caller owns every assertion; this peer only performs an
+independent TLS end and reports what it observed, one line per observation on
+stdout, flushed immediately. Each report is either a fixed line or a line
+whose payload is the exact bytes parsed or sent, rendered as lowercase hex.
 
 Modes:
-  tls-exchange CERT KEY            verified TLS exchange, one connection
-  tls-truncate CERT KEY            send a fixed prefix and close TCP without
-                                   TLS close_notify
-  tls-close CERT KEY               verified TLS exchange, then report how the
-                                   caller's connection terminates and how many
-                                   application bytes followed the request frame
-  tls-handshake CERT KEY           TLS listener reporting handshake completion
-  tls-handshake-localhost CERT KEY TLS listener on every loopback address
-                                   the system resolver returns for localhost
-  tls-withhold CERT KEY            verified TLS listener that sends nothing
-                                   until RELEASE arrives on stdin, then sends
-                                   the fixed framed response and closes
-  tls-backpressure CERT KEY        verified TLS listener with a constrained
-                                   receive window: reads a short prefix, reports
-                                   it, stops reading until DRAIN, then reports
-                                   how the connection terminates
-  tls-reset CERT KEY               verified TLS listener with a constrained
-                                   receive window: reports the accepted
-                                   socket's SO_RCVBUF and the kernel's
-                                   send-buffer cap, reads a short prefix, waits
-                                   for ABORT, then closes the raw socket
-                                   abortively and reports ABORTED
-  tls-hello-gate CERT KEY          verified TLS listener that reports
-                                   CLIENT_HELLO and withholds its handshake
-                                   flight until RELEASE arrives on stdin
-  plain                            plain TCP listener draining one connection
+  tls-exchange CERT KEY         TLS server on loopback: read PAYLOAD_A, send
+                                PAYLOAD_B, report REQUEST/RESPONSE
+  tls-client-exchange PORT CA   TLS client to 127.0.0.1 PORT: verify with CA
+                                (hostname localhost), send PAYLOAD_A, read
+                                PAYLOAD_B, report SENT/RECEIVED
+  tls-handshake CERT KEY        TLS server reporting HANDSHAKE ok/fail
+  tls-abrupt PORT CA            TLS client to 127.0.0.1 PORT: verify with CA,
+                                send TRUNC_PREFIX, then close raw TCP without
+                                close_notify
+  tls-truncate CERT KEY         TLS server: send TRUNC_PREFIX, then close raw
+                                TCP without close_notify
+  tls-withhold CERT KEY         TLS server: after handshake, send no
+                                application byte; stdin CHECK_OPEN sends a
+                                fixed post-deadline probe and reports OPEN
+                                ok/fail; stdin RELEASE reports how the caller's
+                                connection ends
+  tls-hello-gate CERT KEY       TLS server that reports CLIENT_HELLO once the
+                                complete ClientHello record has arrived and
+                                withholds its handshake flight until stdin
+                                RELEASE; after handshake it reads PAYLOAD_B,
+                                reports REQUEST, observes the caller's
+                                close_notify (CLOSE clean), then answers with
+                                its own close_notify
 
-Only loopback addresses are bound. Socket timeouts bound teardown; no
-assertion depends on elapsed time, and no certificate is generated here.
+Only loopback addresses are bound or dialled. Socket timeouts bound accept and
+teardown; no assertion depends on elapsed time, and no certificate is generated
+here. Both payloads are fixed here and in Driver.lean.
 """
 
-import selectors
 import socket
 import ssl
-import struct
 import sys
 
-# The caller sends a big-endian 32-bit length followed by this many payload
-# bytes; the peer sends the same framing back. Both constants are contract
-# inputs, fixed here and in driver.lean.
-RESPONSE_PAYLOAD = bytes(((i * 7) + 3) & 0xFF for i in range(32))
-TRUNCATION_PREFIX = b"short!!"
+PAYLOAD_A_SIZE = 70000
+PAYLOAD_A = bytes(((i * 37) + 11) & 0xFF for i in range(PAYLOAD_A_SIZE))
+PAYLOAD_B_SIZE = 33333
+PAYLOAD_B = bytes(((i * 53) + 7) & 0xFF for i in range(PAYLOAD_B_SIZE))
+TRUNC_PREFIX_SIZE = 64
+TRUNC_PREFIX = bytes(((i * 19) + 5) & 0xFF for i in range(TRUNC_PREFIX_SIZE))
+POST_DEADLINE_PROBE = b"post-deadline-probe"
 
-ACCEPT_TIMEOUT = 15.0
-SOCKET_TIMEOUT = 10.0
-TRUNCATION_SOCKET_TIMEOUT = 30.0
-
-# F29/F30's in-flight write boundary: the listener's receive capacity is
-# constrained before listen, and the caller's fixed 64 KiB payload cannot drain
-# into the kernel after the peer stops reading. This prefix length is fixed
-# here and in driver.lean; the peer reports exactly these parsed bytes.
-BACKPRESSURE_RCVBUF = 2048
-BACKPRESSURE_MAXSEG = 536
-BACKPRESSURE_PREFIX_SIZE = 1024
-
-# F37's reset boundary: the accepted stream's receive buffer is constrained
-# before listen and the accepted socket's value is reported, so the caller can
-# size its write beyond that budget plus the send-buffer cap. The prefix length
-# is fixed here and in driver.lean; the timeout only bounds setup and teardown.
-RESET_RCVBUF = 2048
-RESET_PREFIX_SIZE = 1024
-RESET_SOCKET_TIMEOUT = 60.0
-
-# The kernel's send-buffer autotuning cap, reported so the caller never reads
-# the filesystem. Its third whitespace-separated field is the maximum bytes the
-# kernel will buffer for one socket's sending path.
-SNDCAP_PATH = "/proc/sys/net/ipv4/tcp_wmem"
+ACCEPT_TIMEOUT = 20.0
+SOCKET_TIMEOUT = 15.0
+HELLO_PEEK_TIMEOUT = 20.0
 
 
 def note(line):
     print(line, flush=True)
 
 
-def recv_exact(sock, count):
+def recv_exact(stream, count):
     data = b""
     while len(data) < count:
-        chunk = sock.recv(count - len(data))
+        chunk = stream.recv(count - len(data))
         if not chunk:
             return None
         data += chunk
@@ -113,109 +71,18 @@ def listen_v4():
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
-    srv.listen(8)
+    srv.listen(4)
     return srv, srv.getsockname()[1]
 
 
-def listen_backpressure():
-    """A listener whose accepted stream has a small receive window.
-
-    The limits are installed before `listen` so they apply to the accepted
-    connection; the caller's fixed 64 KiB write then fills the sender's buffers
-    and stays in flight after the peer stops reading. This is the F29/F30
-    backpressure setup, not an assertion about measured capacity.
-    """
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, BACKPRESSURE_RCVBUF)
-    srv.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, BACKPRESSURE_MAXSEG)
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(8)
-    return srv, srv.getsockname()[1]
-
-
-def listen_reset():
-    """A listener whose accepted stream has F37's constrained receive buffer.
-
-    The receive-buffer limit is installed before `listen` so the accepted
-    socket inherits it; the caller validates the value this socket reports.
-    """
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, RESET_RCVBUF)
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(8)
-    return srv, srv.getsockname()[1]
-
-
-def report_sndcap():
-    """Report the kernel's send-buffer autotuning cap once, as `SNDCAP <n>`.
-
-    The third whitespace-separated field of `/proc/sys/net/ipv4/tcp_wmem` is the
-    cap the caller sizes its payload against. Reading it here keeps the
-    filesystem out of the caller, which only consumes and validates this report.
-    A missing file, a short record, or a third field that is not a positive
-    integer is reported as `SNDCAP invalid`; the caller treats either as a setup
-    failure.
-    """
+def accept_one(srv):
+    srv.settimeout(ACCEPT_TIMEOUT)
     try:
-        with open(SNDCAP_PATH, encoding="ascii") as handle:
-            fields = handle.read().split()
-        value = int(fields[2])
-    except (OSError, IndexError, ValueError):
-        note("SNDCAP invalid")
-        return
-    if value <= 0:
-        note("SNDCAP invalid")
-        return
-    note(f"SNDCAP {value}")
-
-
-def listen_localhost():
-    """Bind every loopback address localhost resolves to, on one port."""
-    infos = socket.getaddrinfo("localhost", 0, socket.AF_UNSPEC,
-                               socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
-    seen = []
-    for family, socktype, proto, _name, sockaddr in infos:
-        host = sockaddr[0]
-        if (family, host) not in seen:
-            seen.append((family, host))
-    first = None
-    port = None
-    listeners = []
-    hosts = []
-    for family, host in seen:
-        srv = socket.socket(family, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            srv.bind((host, 0 if port is None else port))
-        except OSError:
-            srv.close()
-            continue
-        if port is None:
-            port = srv.getsockname()[1]
-            first = srv
-        srv.listen(8)
-        listeners.append(srv)
-        hosts.append(host)
-    if first is None:
-        raise RuntimeError("no loopback address for localhost")
-    return listeners, port, hosts
-
-
-def accept_any(listeners):
-    sel = selectors.DefaultSelector()
-    for srv in listeners:
-        sel.register(srv, selectors.EVENT_READ)
-    try:
-        events = sel.select(ACCEPT_TIMEOUT)
-        if not events:
-            return None
-        srv = events[0][0].fileobj
         conn, _ = srv.accept()
-        return conn
-    finally:
-        sel.close()
+    except socket.timeout:
+        srv.close()
+        return None
+    return conn
 
 
 def server_context(cert_file, key_file):
@@ -225,375 +92,234 @@ def server_context(cert_file, key_file):
     return ctx
 
 
+def client_context(ca_file):
+    ctx = ssl.create_default_context(cafile=ca_file)
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+def close_quietly(*objs):
+    for obj in objs:
+        if obj is None:
+            continue
+        try:
+            obj.close()
+        except OSError:
+            pass
+
+
 def tls_exchange(cert_file, key_file):
     srv, port = listen_v4()
     note(f"READY {port}")
-    srv.settimeout(ACCEPT_TIMEOUT)
-    try:
-        conn, _ = srv.accept()
-    except socket.timeout:
-        note("CONNECTION none")
+    conn = accept_one(srv)
+    if conn is None:
+        note("ERROR accept")
         return
-    note("CONNECTION accepted")
+    conn.settimeout(SOCKET_TIMEOUT)
+    stream = None
     try:
-        stream = server_context(cert_file, key_file).wrap_socket(conn, server_side=True)
-    except Exception:
-        note("HANDSHAKE fail")
-        try:
-            conn.close()
-        except OSError:
-            pass
+        stream = server_context(cert_file, key_file).wrap_socket(
+            conn, server_side=True)
+    except Exception as exc:
+        note(f"ERROR handshake {type(exc).__name__}")
+        close_quietly(conn, srv)
         return
     note("HANDSHAKE ok")
     stream.settimeout(SOCKET_TIMEOUT)
     try:
-        head = recv_exact(stream, 4)
-        if head is None:
-            note("REQUEST absent")
+        request = recv_exact(stream, PAYLOAD_A_SIZE)
+        if request is None:
+            note("ERROR request absent")
+            close_quietly(stream, srv)
             return
-        size = int.from_bytes(head, "big")
-        payload = recv_exact(stream, size)
-        if payload is None:
-            note("REQUEST absent")
-            return
-        note(f"REQUEST {payload.hex()}")
-        stream.sendall(len(RESPONSE_PAYLOAD).to_bytes(4, "big") + RESPONSE_PAYLOAD)
-        note(f"RESPONSE {RESPONSE_PAYLOAD.hex()}")
+        note(f"REQUEST {request.hex()}")
+        stream.sendall(PAYLOAD_B)
+        note(f"RESPONSE {PAYLOAD_B.hex()}")
+        # Hold the connection for the caller's own close/teardown; the outcome
+        # of the caller's later teardown is not this mode's report.
+        try:
+            while True:
+                chunk = stream.recv(4096)
+                if not chunk:
+                    break
+        except Exception:
+            pass
+    except Exception as exc:
+        note(f"ERROR exchange {type(exc).__name__}")
+    finally:
+        close_quietly(stream, srv)
+
+
+def tls_client_exchange(port, ca_file):
+    raw = None
+    stream = None
+    try:
+        raw = socket.create_connection(("127.0.0.1", port),
+                                       timeout=SOCKET_TIMEOUT)
+        raw.settimeout(SOCKET_TIMEOUT)
+        stream = client_context(ca_file).wrap_socket(
+            raw, server_hostname="localhost")
+    except Exception as exc:
+        note(f"ERROR handshake {type(exc).__name__}")
+        close_quietly(raw, stream)
+        return
+    note("HANDSHAKE ok")
+    stream.settimeout(SOCKET_TIMEOUT)
+    try:
+        stream.sendall(PAYLOAD_A)
+        note(f"SENT {PAYLOAD_A.hex()}")
+        response = recv_exact(stream, PAYLOAD_B_SIZE)
+        if response is None:
+            note("ERROR response absent")
+        else:
+            note(f"RECEIVED {response.hex()}")
+    except Exception as exc:
+        note(f"ERROR exchange {type(exc).__name__}")
+    finally:
+        close_quietly(stream, raw)
+
+
+def tls_handshake(cert_file, key_file):
+    srv, port = listen_v4()
+    note(f"READY {port}")
+    conn = accept_one(srv)
+    if conn is None:
+        note("ERROR accept")
+        return
+    conn.settimeout(SOCKET_TIMEOUT)
+    stream = None
+    try:
+        stream = server_context(cert_file, key_file).wrap_socket(
+            conn, server_side=True)
+    except Exception as exc:
+        note("HANDSHAKE fail")
+        close_quietly(conn, srv)
+        return
+    note("HANDSHAKE ok")
+    stream.settimeout(SOCKET_TIMEOUT)
+    try:
         while True:
             chunk = stream.recv(4096)
             if not chunk:
                 break
-        note("EOF")
     except Exception:
         pass
     finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
+        close_quietly(stream, srv)
 
 
-def tls_close(cert_file, key_file, sentinel_size=0):
-    """Verified TLS exchange, then report how the caller's connection ends.
-
-    After the fixed framed request/response exchange, F27 optionally reads a
-    fixed-size pre-close sentinel, adds those bytes to the same `extra` counter
-    used for subsequent application data, and acknowledges the parsed sentinel
-    and counted size. It then reads application data until the TLS connection
-    terminates. Ragged-EOF suppression is disabled, so `recv()` returning b""
-    is clean TLS EOF, an `ssl.SSLEOFError` is a transport end without
-    `close_notify`, and any other `OSError` is reported separately.
-    """
-    srv, port = listen_v4()
-    note(f"READY {port}")
-    srv.settimeout(ACCEPT_TIMEOUT)
+def tls_abrupt(port, ca_file):
+    raw = None
+    stream = None
     try:
-        conn, _ = srv.accept()
-    except socket.timeout:
-        note("CONNECTION none")
-        srv.close()
-        return
-    note("CONNECTION accepted")
-    conn.settimeout(SOCKET_TIMEOUT)
-    try:
-        stream = server_context(cert_file, key_file).wrap_socket(
-            conn, server_side=True, suppress_ragged_eofs=False)
-    except Exception:
-        note("HANDSHAKE fail")
-        try:
-            conn.close()
-        except OSError:
-            pass
-        srv.close()
+        raw = socket.create_connection(("127.0.0.1", port),
+                                       timeout=SOCKET_TIMEOUT)
+        raw.settimeout(SOCKET_TIMEOUT)
+        stream = client_context(ca_file).wrap_socket(
+            raw, server_hostname="localhost")
+    except Exception as exc:
+        note(f"ERROR handshake {type(exc).__name__}")
+        close_quietly(raw, stream)
         return
     note("HANDSHAKE ok")
-    srv.close()
     stream.settimeout(SOCKET_TIMEOUT)
-    extra = 0
     try:
-        head = recv_exact(stream, 4)
-        if head is None:
-            note("REQUEST absent")
-        else:
-            size = int.from_bytes(head, "big")
-            payload = recv_exact(stream, size)
-            if payload is None:
-                note("REQUEST absent")
-            else:
-                note(f"REQUEST {payload.hex()}")
-                stream.sendall(len(RESPONSE_PAYLOAD).to_bytes(4, "big") + RESPONSE_PAYLOAD)
-                note(f"RESPONSE {RESPONSE_PAYLOAD.hex()}")
-        if sentinel_size:
-            sentinel = b""
-            while len(sentinel) < sentinel_size:
-                chunk = stream.recv(sentinel_size - len(sentinel))
-                if chunk == b"":
-                    break
-                sentinel += chunk
-                extra += len(chunk)
-            if len(sentinel) == sentinel_size:
-                note(f"SENTINEL {sentinel.hex()} extra={extra}")
-            else:
-                note(f"SENTINEL partial={sentinel.hex()} extra={extra}")
-        while True:
-            chunk = stream.recv(4096)
-            if chunk == b"":
-                note(f"CLOSE clean extra={extra}")
-                break
-            extra += len(chunk)
-    except ssl.SSLEOFError:
-        note(f"CLOSE abrupt extra={extra}")
-    except OSError as exc:
-        note(f"CLOSE error:{type(exc).__name__} extra={extra}")
-    finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
+        stream.sendall(TRUNC_PREFIX)
+        note(f"PREFIX {TRUNC_PREFIX.hex()}")
+        raw2 = socket.socket(fileno=stream.detach())
+        raw2.close()
+        note(f"ABRUPT {TRUNC_PREFIX_SIZE}")
+    except Exception as exc:
+        note(f"ERROR abrupt {type(exc).__name__}")
+        close_quietly(stream, raw)
 
 
 def tls_truncate(cert_file, key_file):
     srv, port = listen_v4()
     note(f"READY {port}")
-    srv.settimeout(ACCEPT_TIMEOUT)
-    try:
-        conn, _ = srv.accept()
-    except socket.timeout:
-        note("CONNECTION none")
-        srv.close()
+    conn = accept_one(srv)
+    if conn is None:
+        note("ERROR accept")
         return
-    note("CONNECTION accepted")
-    conn.settimeout(TRUNCATION_SOCKET_TIMEOUT)
+    conn.settimeout(SOCKET_TIMEOUT)
+    stream = None
     try:
         stream = server_context(cert_file, key_file).wrap_socket(
             conn, server_side=True)
-    except Exception:
-        note("HANDSHAKE fail")
-        try:
-            conn.close()
-        except OSError:
-            pass
-        srv.close()
+    except Exception as exc:
+        note(f"ERROR handshake {type(exc).__name__}")
+        close_quietly(conn, srv)
         return
     note("HANDSHAKE ok")
+    stream.settimeout(SOCKET_TIMEOUT)
     try:
-        stream.settimeout(TRUNCATION_SOCKET_TIMEOUT)
-        stream.sendall(TRUNCATION_PREFIX)
-        # Detach before closing so the TLS layer cannot send close_notify.
+        stream.sendall(TRUNC_PREFIX)
+        note(f"PREFIX {TRUNC_PREFIX.hex()}")
         raw = socket.socket(fileno=stream.detach())
         raw.close()
-    except Exception:
-        note("TRUNCATION fail")
-        try:
-            stream.close()
-        except OSError:
-            pass
         srv.close()
-        return
-    srv.close()
-    note(f"ABRUPT {len(TRUNCATION_PREFIX)}")
+        note(f"ABRUPT {TRUNC_PREFIX_SIZE}")
+    except Exception as exc:
+        note(f"ERROR truncate {type(exc).__name__}")
+        close_quietly(stream, srv)
 
 
 def tls_withhold(cert_file, key_file):
-    """Handshake, withhold application bytes, then answer an explicit RELEASE.
-
-    The caller owns the read and every assertion. Until the RELEASE line
-    arrives this mode sends nothing, so a pending read stays pending; the
-    socket timeout bounds setup and teardown only, and the stdin wait is
-    ended by the caller's line or by the caller killing this process.
-    """
     srv, port = listen_v4()
     note(f"READY {port}")
-    srv.settimeout(ACCEPT_TIMEOUT)
-    try:
-        conn, _ = srv.accept()
-    except socket.timeout:
-        note("CONNECTION none")
-        srv.close()
+    conn = accept_one(srv)
+    if conn is None:
+        note("ERROR accept")
         return
-    note("CONNECTION accepted")
     conn.settimeout(SOCKET_TIMEOUT)
-    try:
-        stream = server_context(cert_file, key_file).wrap_socket(
-            conn, server_side=True)
-    except Exception:
-        note("HANDSHAKE fail")
-        try:
-            conn.close()
-        except OSError:
-            pass
-        srv.close()
-        return
-    note("HANDSHAKE ok")
-    srv.close()
-    stream.settimeout(SOCKET_TIMEOUT)
-    try:
-        line = sys.stdin.readline()
-        if line.strip() != "RELEASE":
-            note("RELEASE invalid")
-        else:
-            payload = len(RESPONSE_PAYLOAD).to_bytes(4, "big") + RESPONSE_PAYLOAD
-            try:
-                stream.sendall(payload)
-                sent = len(RESPONSE_PAYLOAD)
-            except Exception:
-                sent = 0
-            note(f"RELEASED {sent}")
-    except Exception:
-        note("RELEASE fail")
-    finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
-        note("EOF")
-
-
-def tls_backpressure(cert_file, key_file):
-    """Verified TLS with constrained receive capacity, then a terminal report.
-
-    After the handshake the peer reads one short application prefix and
-    reports exactly those parsed bytes. It then stops reading until the caller
-    writes `DRAIN`, so a caller's fixed 64 KiB write can remain in flight while
-    the caller checks its task cell and triggers the interruption. After
-    `DRAIN` it reads to the connection's end and reports clean TLS EOF, an
-    abrupt transport end, or another socket failure.
-    """
-    srv, port = listen_backpressure()
-    note(f"READY {port}")
-    srv.settimeout(ACCEPT_TIMEOUT)
-    try:
-        conn, _ = srv.accept()
-    except socket.timeout:
-        note("CONNECTION none")
-        srv.close()
-        return
-    note("CONNECTION accepted")
-    conn.settimeout(SOCKET_TIMEOUT)
+    stream = None
     try:
         stream = server_context(cert_file, key_file).wrap_socket(
             conn, server_side=True, suppress_ragged_eofs=False)
-    except Exception:
-        note("HANDSHAKE fail")
-        try:
-            conn.close()
-        except OSError:
-            pass
-        srv.close()
+    except Exception as exc:
+        note(f"ERROR handshake {type(exc).__name__}")
+        close_quietly(conn, srv)
         return
     note("HANDSHAKE ok")
-    srv.close()
     stream.settimeout(SOCKET_TIMEOUT)
-    extra = 0
     try:
-        prefix = recv_exact(stream, BACKPRESSURE_PREFIX_SIZE)
-        if prefix is None:
-            note("PREFIX absent")
-            return
-        note(f"PREFIX {prefix.hex()}")
-        line = sys.stdin.readline()
-        if line.strip() != "DRAIN":
-            note("DRAIN invalid")
         while True:
-            chunk = stream.recv(65536)
-            if chunk == b"":
-                note(f"CLOSE clean extra={extra}")
+            line = sys.stdin.readline()
+            if not line:
+                note("ERROR stdin closed")
                 break
-            extra += len(chunk)
-    except (ssl.SSLEOFError, ConnectionResetError):
-        note(f"CLOSE abrupt extra={extra}")
-    except OSError as exc:
-        note(f"CLOSE error:{type(exc).__name__} extra={extra}")
+            command = line.strip()
+            if command == "CHECK_OPEN":
+                try:
+                    stream.sendall(POST_DEADLINE_PROBE)
+                    note("OPEN ok")
+                except Exception as exc:
+                    note(f"OPEN fail:{type(exc).__name__}")
+            elif command == "RELEASE":
+                try:
+                    while True:
+                        chunk = stream.recv(4096)
+                        if not chunk:
+                            note("CLOSED clean")
+                            break
+                except ssl.SSLEOFError:
+                    note("CLOSED abrupt")
+                except socket.timeout:
+                    note("CLOSED timeout")
+                except OSError as exc:
+                    note(f"CLOSED error:{type(exc).__name__}")
+                break
+            elif command == "DONE":
+                break
+            else:
+                note(f"ERROR command {command}")
     finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
-
-
-def tls_reset(cert_file, key_file):
-    """Verified TLS with a constrained receive buffer, then an abortive reset.
-
-    After the handshake the peer reports the accepted socket's `SO_RCVBUF` and
-    the kernel's send-buffer cap (read once, here), reads one fixed short
-    application prefix, and reports exactly those parsed bytes. It then sends
-    nothing until the caller writes `ABORT`, which it does only while the
-    public write is still pending. On `ABORT` the peer detaches TLS, applies
-    abortive `SO_LINGER(1, 0)` to the raw socket, and closes it, ending the
-    connection with a TCP reset and no `close_notify`; it then reports
-    `ABORTED`. The socket timeout bounds setup and teardown only.
-    """
-    srv, port = listen_reset()
-    note(f"READY {port}")
-    srv.settimeout(ACCEPT_TIMEOUT)
-    try:
-        conn, _ = srv.accept()
-    except socket.timeout:
-        note("CONNECTION none")
-        srv.close()
-        return
-    note("CONNECTION accepted")
-    conn.settimeout(RESET_SOCKET_TIMEOUT)
-    try:
-        stream = server_context(cert_file, key_file).wrap_socket(
-            conn, server_side=True, suppress_ragged_eofs=False)
-    except Exception:
-        note("HANDSHAKE fail")
-        try:
-            conn.close()
-        except OSError:
-            pass
-        srv.close()
-        return
-    note("HANDSHAKE ok")
-    srv.close()
-    stream.settimeout(RESET_SOCKET_TIMEOUT)
-    try:
-        note(f"RCVBUF {stream.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)}")
-        report_sndcap()
-        prefix = recv_exact(stream, RESET_PREFIX_SIZE)
-    except OSError as exc:
-        note(f"PREFIX fail:{type(exc).__name__}")
-        try:
-            stream.close()
-        except OSError:
-            pass
-        return
-    if prefix is None:
-        note("PREFIX absent")
-        try:
-            stream.close()
-        except OSError:
-            pass
-        return
-    note(f"PREFIX {prefix.hex()}")
-    line = sys.stdin.readline()
-    if line.strip() != "ABORT":
-        note("ABORT invalid")
-        try:
-            stream.close()
-        except OSError:
-            pass
-        return
-    try:
-        raw = socket.socket(fileno=stream.detach())
-        raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
-                       struct.pack("ii", 1, 0))
-        raw.close()
-    except OSError as exc:
-        note(f"ABORT fail:{type(exc).__name__}")
-        return
-    note("ABORTED")
+        close_quietly(stream, srv)
 
 
 def recv_peek_waited(conn, count):
-    """Wait for `count` bytes without consuming them from the socket.
-
-    `MSG_PEEK` leaves the prefix in the receive queue, so a short peek must
-    never be extended by appending a later peek: that repeats the same leading
-    bytes and can reach `count` without the full record having arrived. Only a
-    single peek that already returns `count` bytes satisfies the wait.
-    """
+    """Wait for `count` bytes without consuming them (one MSG_PEEK call)."""
     while True:
         chunk = conn.recv(count, socket.MSG_PEEK | socket.MSG_WAITALL)
         if not chunk:
@@ -603,185 +329,106 @@ def recv_peek_waited(conn, count):
 
 
 def tls_hello_gate(cert_file, key_file):
-    """Report the ClientHello, withhold the server flight, then handshake.
-
-    The caller's TLS stack sends its ClientHello and waits. This peer peeks the
-    complete first handshake record without consuming it, reports
-    `CLIENT_HELLO`, and sends no server byte until `RELEASE` arrives on
-    standard input. It then wraps the same socket for the server side of the
-    handshake and reports how the caller's connection terminates.
-    """
     srv, port = listen_v4()
     note(f"READY {port}")
-    srv.settimeout(ACCEPT_TIMEOUT)
-    try:
-        conn, _ = srv.accept()
-    except socket.timeout:
-        note("CONNECTION none")
-        srv.close()
+    conn = accept_one(srv)
+    if conn is None:
+        note("ERROR accept")
         return
-    note("CONNECTION accepted")
-    conn.settimeout(SOCKET_TIMEOUT)
+    conn.settimeout(HELLO_PEEK_TIMEOUT)
     try:
         header = recv_peek_waited(conn, 5)
     except OSError as exc:
-        note(f"CLIENT_HELLO fail:{type(exc).__name__}")
-        conn.close()
-        srv.close()
+        note(f"ERROR clienthello {type(exc).__name__}")
+        close_quietly(conn, srv)
         return
     if header is None or header[0] != 0x16:
-        note("CLIENT_HELLO absent")
-        conn.close()
-        srv.close()
+        note("ERROR clienthello absent")
+        close_quietly(conn, srv)
         return
     record_len = int.from_bytes(header[3:5], "big")
     try:
         hello = recv_peek_waited(conn, 5 + record_len)
     except OSError as exc:
-        note(f"CLIENT_HELLO fail:{type(exc).__name__}")
-        conn.close()
-        srv.close()
+        note(f"ERROR clienthello {type(exc).__name__}")
+        close_quietly(conn, srv)
         return
     if hello is None:
-        note("CLIENT_HELLO absent")
-        conn.close()
-        srv.close()
+        note("ERROR clienthello absent")
+        close_quietly(conn, srv)
         return
     note("CLIENT_HELLO")
     line = sys.stdin.readline()
     if line.strip() != "RELEASE":
-        note("RELEASE invalid")
-        conn.close()
-        srv.close()
+        note("ERROR release")
+        close_quietly(conn, srv)
         return
+    conn.settimeout(SOCKET_TIMEOUT)
+    stream = None
     try:
         stream = server_context(cert_file, key_file).wrap_socket(
             conn, server_side=True, suppress_ragged_eofs=False)
-    except Exception:
-        note("HANDSHAKE fail")
-        try:
-            conn.close()
-        except OSError:
-            pass
-        srv.close()
+    except Exception as exc:
+        note(f"ERROR handshake {type(exc).__name__}")
+        close_quietly(conn, srv)
         return
     note("HANDSHAKE ok")
-    srv.close()
     stream.settimeout(SOCKET_TIMEOUT)
-    extra = 0
     try:
-        while True:
+        request = recv_exact(stream, PAYLOAD_B_SIZE)
+        if request is None:
+            note("ERROR request absent")
+            close_quietly(stream, srv)
+            return
+        note(f"REQUEST {request.hex()}")
+        try:
             chunk = stream.recv(4096)
             if chunk == b"":
-                note(f"CLOSE clean extra={extra}")
-                break
-            extra += len(chunk)
-    except ssl.SSLEOFError:
-        note(f"CLOSE abrupt extra={extra}")
-    except OSError as exc:
-        note(f"CLOSE error:{type(exc).__name__} extra={extra}")
+                note("CLOSE clean")
+            else:
+                note("ERROR unexpected data")
+        except ssl.SSLEOFError:
+            note("CLOSE abrupt")
+        except socket.timeout:
+            note("CLOSE timeout")
+        except OSError as exc:
+            note(f"CLOSE error:{type(exc).__name__}")
+    except Exception as exc:
+        note(f"ERROR exchange {type(exc).__name__}")
     finally:
         try:
-            stream.close()
-        except OSError:
-            pass
-
-
-def tls_handshake(cert_file, key_file, localhost=False):
-    if localhost:
-        listeners, port, hosts = listen_localhost()
-        note(f"READY {port} {','.join(hosts)}")
-    else:
-        srv, port = listen_v4()
-        listeners = [srv]
-        note(f"READY {port}")
-    conn = accept_any(listeners)
-    for srv in listeners:
-        srv.close()
-    if conn is None:
-        note("CONNECTION none")
-        return
-    note("CONNECTION accepted")
-    conn.settimeout(SOCKET_TIMEOUT)
-    try:
-        stream = server_context(cert_file, key_file).wrap_socket(conn, server_side=True)
-        note("HANDSHAKE ok")
-        stream.settimeout(SOCKET_TIMEOUT)
-        try:
-            while True:
-                chunk = stream.recv(4096)
-                if not chunk:
-                    break
-            note("EOF")
+            raw = stream.unwrap()
+            raw.close()
         except Exception:
-            pass
-        try:
-            stream.close()
-        except OSError:
-            pass
-    except Exception:
-        note("HANDSHAKE fail")
-        try:
-            conn.close()
-        except OSError:
-            pass
-
-
-def plain():
-    srv, port = listen_v4()
-    note(f"READY {port}")
-    srv.settimeout(ACCEPT_TIMEOUT)
-    try:
-        conn, _ = srv.accept()
-    except socket.timeout:
-        note("CONNECTION none")
-        return
-    note("CONNECTION accepted")
-    conn.settimeout(SOCKET_TIMEOUT)
-    try:
-        while True:
-            chunk = conn.recv(4096)
-            if not chunk:
-                break
-        note("EOF")
-    except Exception:
-        pass
-    finally:
-        try:
-            conn.close()
-        except OSError:
-            pass
+            close_quietly(stream, srv)
 
 
 def main(argv):
     if len(argv) < 2:
-        note("PEER error=missing mode")
+        note("ERROR arguments")
         return 2
     mode = argv[1]
-    if mode == "tls-exchange" and len(argv) == 4:
-        tls_exchange(argv[2], argv[3])
-    elif mode == "tls-handshake" and len(argv) == 4:
-        tls_handshake(argv[2], argv[3])
-    elif mode == "tls-truncate" and len(argv) == 4:
-        tls_truncate(argv[2], argv[3])
-    elif mode == "tls-close" and len(argv) in (4, 5):
-        sentinel_size = int(argv[4]) if len(argv) == 5 else 0
-        tls_close(argv[2], argv[3], sentinel_size)
-    elif mode == "tls-handshake-localhost" and len(argv) == 4:
-        tls_handshake(argv[2], argv[3], localhost=True)
-    elif mode == "tls-withhold" and len(argv) == 4:
-        tls_withhold(argv[2], argv[3])
-    elif mode == "tls-backpressure" and len(argv) == 4:
-        tls_backpressure(argv[2], argv[3])
-    elif mode == "tls-reset" and len(argv) == 4:
-        tls_reset(argv[2], argv[3])
-    elif mode == "tls-hello-gate" and len(argv) == 4:
-        tls_hello_gate(argv[2], argv[3])
-    elif mode == "plain" and len(argv) == 2:
-        plain()
-    else:
-        note(f"PEER error=bad arguments for {mode}")
-        return 2
+    try:
+        if mode == "tls-exchange" and len(argv) == 4:
+            tls_exchange(argv[2], argv[3])
+        elif mode == "tls-client-exchange" and len(argv) == 4:
+            tls_client_exchange(int(argv[2]), argv[3])
+        elif mode == "tls-handshake" and len(argv) == 4:
+            tls_handshake(argv[2], argv[3])
+        elif mode == "tls-abrupt" and len(argv) == 4:
+            tls_abrupt(int(argv[2]), argv[3])
+        elif mode == "tls-truncate" and len(argv) == 4:
+            tls_truncate(argv[2], argv[3])
+        elif mode == "tls-withhold" and len(argv) == 4:
+            tls_withhold(argv[2], argv[3])
+        elif mode == "tls-hello-gate" and len(argv) == 4:
+            tls_hello_gate(argv[2], argv[3])
+        else:
+            note(f"ERROR arguments {mode}")
+            return 2
+    except Exception as exc:
+        note(f"ERROR top {type(exc).__name__}")
+        return 1
     return 0
 
 
