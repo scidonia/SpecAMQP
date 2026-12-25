@@ -174,38 +174,69 @@ private inductive DeliveryEvent where
   | delivery (delivery : AmqpLeanIn.Supervisor.Delivery)
   | halt
 
+private structure QueueState (α : Type) where
+  items : List α := []
+  waiter : Option (LeanIn.Task.Join Unit) := none
+  closed : Bool := false
+
 private structure Queue (α : Type) where
-  mutex : Std.Mutex (List α × Option (LeanIn.Task.Join Unit))
+  mutex : Std.Mutex (QueueState α)
   push : LeanIn.Task.Item → BaseIO Unit
 
 private inductive QTake (α : Type) where
   | item (value : α)
   | idle (join : LeanIn.Task.Join Unit)
+  | closed
+
+private inductive PushOutcome where
+  | accepted (waiter : Option (LeanIn.Task.Join Unit))
+  | refused
 
 private def queueNew {α : Type} (push : LeanIn.Task.Item → BaseIO Unit) : IO (Queue α) := do
-  let mutex ← Std.Mutex.new ((([] : List α), (none : Option (LeanIn.Task.Join Unit))))
+  let mutex ← Std.Mutex.new ({} : QueueState α)
   pure { mutex := mutex, push := push }
 
-private def queuePush {α : Type} (queue : Queue α) (value : α) : IO Unit := do
-  let waiter? ← queue.mutex.atomically do
-    let (items, waiter) ← get
-    set (items ++ [value], (none : Option (LeanIn.Task.Join Unit)))
-    pure waiter
-  match waiter? with
-  | some join => resolveJoin join queue.push ()
-  | none => pure ()
+private def queuePush {α : Type} (queue : Queue α) (value : α) : IO Bool := do
+  let outcome ← queue.mutex.atomically do
+    let st ← get
+    if st.closed then pure PushOutcome.refused
+    else
+      set { st with items := st.items ++ [value], waiter := none }
+      pure (PushOutcome.accepted st.waiter)
+  match outcome with
+  | .refused => pure false
+  | .accepted waiter? => do
+      match waiter? with
+      | some join => resolveJoin join queue.push ()
+      | none => pure ()
+      pure true
 
 private def queueTake {α : Type} (queue : Queue α) : IO (QTake α) := do
   queue.mutex.atomically do
-    let (items, _) ← get
-    match items with
+    let st ← get
+    match st.items with
     | value :: rest =>
-        set (rest, (none : Option (LeanIn.Task.Join Unit)))
+        set { st with items := rest, waiter := none }
         pure (QTake.item value)
     | [] =>
-        let join ← LeanIn.Task.Join.new (α := Unit)
-        set (([] : List α), some join)
-        pure (QTake.idle join)
+        if st.closed then pure QTake.closed
+        else
+          let join ← LeanIn.Task.Join.new (α := Unit)
+          set { st with waiter := some join }
+          pure (QTake.idle join)
+
+private def queueClose {α : Type} (queue : Queue α) : IO (List α) := do
+  let (items, waiter?) ← queue.mutex.atomically do
+    let st : QueueState α ← get
+    set { st with
+      items := ([] : List α),
+      waiter := (none : Option (LeanIn.Task.Join Unit)),
+      closed := true }
+    pure (st.items, st.waiter)
+  match waiter? with
+  | some join => resolveJoin join queue.push ()
+  | none => pure ()
+  pure items
 
 /-! ## Handler jobs -/
 
@@ -259,8 +290,9 @@ private structure HostLock where
   closeCell : Option (LeanIn.Task.Join (Except Error (List SourceAccounting))) := none
   closeResult : Option (Except Error (List SourceAccounting)) := none
   draining : Bool := false
-  activeDrains : List (LeanIn.Task.Join DrainOutcome) := []
-  drainTimers : List (LeanIn.Runtime.HarnessClock × Nat) := []
+  drainGen : Nat := 0
+  activeDrains : List (Nat × LeanIn.Task.Join (Except Error DrainOutcome)) := []
+  drainTimers : List (Nat × LeanIn.Runtime.HarnessClock × Nat) := []
   admitted : List (String × Nat) := []
   drainReplied : List Bool := []
   suspended : List Bool := []
@@ -277,29 +309,43 @@ private structure PoolCtl where
   done : LeanIn.Task.Join (Except IO.Error Unit)
 
 private def fireDrainExpiry (lock : Std.Mutex HostLock)
-    (push : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
+    (push : LeanIn.Task.Item → BaseIO Unit) (gen : Nat) : IO Unit := do
   let wake? ← lock.atomically do
     let s ← get
-    if s.activeDrains.isEmpty then pure none
+    let cells := (s.activeDrains.filter (fun entry => entry.1 == gen)).map
+      (fun entry => entry.2)
+    if cells.isEmpty then pure none
     else
       let pending := pendingNames s.admitted
-      let cells := s.activeDrains
-      let timers := s.drainTimers
+      let timers := s.drainTimers.filter (fun entry => entry.1 == gen)
       set { s with
-        activeDrains := [],
-        drainTimers := [],
+        activeDrains := s.activeDrains.filter (fun entry => entry.1 != gen),
+        drainTimers := s.drainTimers.filter (fun entry => entry.1 != gen),
         suspended := suspendPending s.admitted s.suspended }
       pure (some (cells, pending, timers))
   match wake? with
   | none => pure ()
   | some (cells, pending, timers) =>
-      for (clock, id) in timers do
+      for (_, clock, id) in timers do
         try LeanIn.Runtime.HarnessClock.cancelTimer clock id catch _ => pure ()
-      let outcome : DrainOutcome :=
-        if pending.isEmpty then .settled else .deadlineExpired pending
+      let outcome : Except Error DrainOutcome :=
+        .ok (if pending.isEmpty then .settled else .deadlineExpired pending)
       for cell in cells do
         let _ ← LeanIn.Task.Join.resolveFirst? cell push outcome
         pure ()
+
+/-- Remove one drain generation's cells and cancel its timers, used when the drain
+is refused by a source instead of completing. -/
+private def cancelDrainGen (lock : Std.Mutex HostLock) (gen : Nat) : IO Unit := do
+  let timers ← lock.atomically do
+    let s ← get
+    let timers := s.drainTimers.filter (fun entry => entry.1 == gen)
+    set { s with
+      activeDrains := s.activeDrains.filter (fun entry => entry.1 != gen),
+      drainTimers := s.drainTimers.filter (fun entry => entry.1 != gen) }
+    pure timers
+  for (_, clock, id) in timers do
+    try LeanIn.Runtime.HarnessClock.cancelTimer clock id catch _ => pure ()
 
 private def drainCompleteCheck (lock : Std.Mutex HostLock)
     (push : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
@@ -308,7 +354,7 @@ private def drainCompleteCheck (lock : Std.Mutex HostLock)
     if s.activeDrains.isEmpty then pure none
     else if (s.admitted.all (fun pair => pair.2 == 0)) &&
         (s.drainReplied.all (fun replied => replied)) then
-      let cells := s.activeDrains
+      let cells := (s.activeDrains.map (fun entry => entry.2))
       let timers := s.drainTimers
       set { s with activeDrains := [], drainTimers := [] }
       pure (some (cells, timers))
@@ -316,10 +362,10 @@ private def drainCompleteCheck (lock : Std.Mutex HostLock)
   match wake? with
   | none => pure ()
   | some (cells, timers) =>
-      for (clock, id) in timers do
+      for (_, clock, id) in timers do
         try LeanIn.Runtime.HarnessClock.cancelTimer clock id catch _ => pure ()
       for cell in cells do
-        let _ ← LeanIn.Task.Join.resolveFirst? cell push DrainOutcome.settled
+        let _ ← LeanIn.Task.Join.resolveFirst? cell push (.ok DrainOutcome.settled)
         pure ()
 
 private def closeWaiterCheck (lock : Std.Mutex HostLock) : IO Unit := do
@@ -408,6 +454,19 @@ private partial def pumpLoop (src : SrcShared) :
           let _ ← ioSup (queuePush src.deliveries .halt)
           pure ()
 
+private def resolveCommandClosed (src : SrcShared) : Command → IO Unit
+  | .accounting reply =>
+      resolveJoin reply src.callerPush (.error (AmqpLeanIn.Supervisor.Error.client .closed))
+  | .drainReceiver reply =>
+      resolveJoin reply src.callerPush (.error (AmqpLeanIn.Supervisor.Error.client .closed))
+  | .close reply =>
+      resolveJoin reply src.callerPush (.error (AmqpLeanIn.Supervisor.Error.client .closed))
+
+private def closeSourceCommandsIO (src : SrcShared) : IO Unit := do
+  let items ← queueClose src.commands
+  for command in items do
+    resolveCommandClosed src command
+
 private def settleCommand {α : Type} (src : SrcShared)
     (reply : LeanIn.Task.Join (Except AmqpLeanIn.Supervisor.Error α))
     (result : Except AmqpLeanIn.Supervisor.Error α) :
@@ -417,6 +476,7 @@ private def settleCommand {α : Type} (src : SrcShared)
 private partial def commandLoop (src : SrcShared) :
     LeanIn.Task.EAsync AmqpLeanIn.Supervisor.Error Unit := do
   match ← ioSup (queueTake src.commands) with
+  | .closed => pure ()
   | .idle join =>
       let _ ← awaitSup join
       commandLoop src
@@ -539,6 +599,7 @@ private partial def serveLoop (src : SrcShared)
             processDelivery src delivery rest worker
   | [] =>
       match ← ioSup (queueTake src.deliveries) with
+      | .closed => pure ()
       | .idle join =>
           let _ ← awaitSup join
           serveLoop src []
@@ -675,13 +736,23 @@ private def sourceThreadBody (source : AmqpLeanIn.Service.Source)
     (owners : Array (LeanIn.Runtime.StreamJobOwner Job Unit))
     (ctl : SourceCtl) : IO (Except IO.Error Unit) := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  let result ← LeanIn.Runtime.runFresh e
-    (sourceBody e source options callerPush lock owners ctl.index ctl.ready
-      ctl.servingRef ctl.srcRef)
+  let result ←
+    try
+      LeanIn.Runtime.runFresh e
+        (sourceBody e source options callerPush lock owners ctl.index ctl.ready
+          ctl.servingRef ctl.srcRef)
+    catch err =>
+      pure (.error (.client (.transport (.net (.io (toString err))))))
   let mapped : Except Error Unit :=
     match result with
     | .ok () => .ok ()
     | .error err => .error (.source source.name err)
+  -- Resolve ready first with the same outcome: a no-op after sourceBody resolved it
+  -- ok, and the error a start-time exception otherwise leaves Host.start waiting on.
+  let _ ← LeanIn.Task.Join.resolveFirst? ctl.ready callerPush mapped
+  match ← ctl.srcRef.get with
+  | some src => closeSourceCommandsIO src
+  | none => pure ()
   let _ ← LeanIn.Task.Join.resolveFirst? ctl.done callerPush mapped
   pure (.ok ())
 
@@ -819,13 +890,17 @@ private partial def rollbackSources (ctls : List SourceCtl) (pool : PoolCtl)
       | some src =>
           let reply ← ioHost (LeanIn.Task.Join.new
             (α := Except AmqpLeanIn.Supervisor.Error AmqpLeanIn.Supervisor.Accounting))
-          ioHost (queuePush src.commands (.close reply))
-          let doneValue? ← ioHost (LeanIn.Task.Join.value? ctl.done)
-          if doneValue?.isNone then
-            let _ ← awaitHost reply
+          let accepted ← ioHost (queuePush src.commands (.close reply))
+          if accepted then
+            let doneValue? ← ioHost (LeanIn.Task.Join.value? ctl.done)
+            if doneValue?.isNone then
+              let _ ← awaitHost reply
+              let _ ← awaitHost ctl.done
+              pure ()
+            else pure ()
+          else
             let _ ← awaitHost ctl.done
             pure ()
-          else pure ()
       | none =>
           let _ ← awaitHost ctl.done
           pure ()
@@ -898,9 +973,14 @@ private def accountingCore (impl : HostImpl)
     for ctl in impl.sources do
       let reply ← ioHost (LeanIn.Task.Join.new
         (α := Except AmqpLeanIn.Supervisor.Error AmqpLeanIn.Supervisor.Accounting))
-      match ← ioHost ctl.srcRef.get with
-      | some src => ioHost (queuePush src.commands (.accounting reply))
-      | none => ioHost (resolveJoin reply push (.error (.client .closed)))
+      let accepted ← match ← ioHost ctl.srcRef.get with
+        | some src => ioHost (queuePush src.commands (.accounting reply))
+        | none => pure false
+      if !accepted then
+        let _ ← ioHost (resolveJoin reply push
+          (.error (AmqpLeanIn.Supervisor.Error.client .closed)))
+        pure ()
+      else pure ()
       replies := replies ++ [(ctl.name, reply)]
     let mut rows : List SourceAccounting := []
     for (name, reply) in replies do
@@ -913,46 +993,61 @@ private def accountingCore (impl : HostImpl)
 private def drainCore (impl : HostImpl)
     (push : LeanIn.Task.Item → BaseIO Unit) :
     LeanIn.Task.EAsync Error DrainOutcome := do
-  let cell ← ioHost (LeanIn.Task.Join.new (α := DrainOutcome))
+  let cell ← ioHost (LeanIn.Task.Join.new (α := Except Error DrainOutcome))
   let started ← ioHost (impl.lock.atomically do
     let s ← get
-    if s.closing || s.closed then pure false
+    if s.closing || s.closed then pure none
     else
+      let gen := s.drainGen + 1
       match impl.options.drainDeadline with
       | none =>
           set { s with
             draining := true,
-            activeDrains := s.activeDrains ++ [cell] }
-          pure true
+            drainGen := gen,
+            drainReplied := s.drainReplied.map (fun _ => false),
+            activeDrains := s.activeDrains ++ [(gen, cell)] }
+          pure (some gen)
       | some offset =>
-          let mut timers : List (LeanIn.Runtime.HarnessClock × Nat) := []
+          let mut timers : List (Nat × LeanIn.Runtime.HarnessClock × Nat) := []
           for ctl in impl.sources do
-            if (getAll ctl.index (("", 0)) s.admitted).2 > 0 then
-              let now ← LeanIn.Runtime.HarnessClock.now ctl.clock
-              let instant := now + offset.toInt.toNat * 1000000
-              let id ← LeanIn.Runtime.HarnessClock.scheduleId ctl.clock instant
-                (fireDrainExpiry impl.lock push)
-              timers := timers ++ [(ctl.clock, id)]
+            let now ← LeanIn.Runtime.HarnessClock.now ctl.clock
+            let instant := now + offset.toInt.toNat * 1000000
+            let id ← LeanIn.Runtime.HarnessClock.scheduleId ctl.clock instant
+              (fireDrainExpiry impl.lock push gen)
+            timers := timers ++ [(gen, ctl.clock, id)]
           set { s with
             draining := true,
-            activeDrains := s.activeDrains ++ [cell],
+            drainGen := gen,
+            drainReplied := s.drainReplied.map (fun _ => false),
+            activeDrains := s.activeDrains ++ [(gen, cell)],
             drainTimers := s.drainTimers ++ timers }
-          pure true)
-  if !started then throw .closed
-  else
-    for ctl in impl.sources do
-      let reply ← ioHost (LeanIn.Task.Join.new
-        (α := Except AmqpLeanIn.Supervisor.Error Unit))
-      match ← ioHost ctl.srcRef.get with
-      | some src => ioHost (queuePush src.commands (.drainReceiver reply))
-      | none => ioHost (resolveJoin reply push (.error (.client .closed)))
-      let _ ← awaitHost reply
-      let _ ← ioHost (impl.lock.atomically do
-        let s ← get
-        set { s with drainReplied := mapAt ctl.index (fun _ => true) s.drainReplied })
-      let _ ← ioHost (drainCompleteCheck impl.lock push)
-      pure ()
-    awaitHost cell
+          pure (some gen))
+  match started with
+  | none => throw .closed
+  | some gen =>
+      for ctl in impl.sources do
+        let reply ← ioHost (LeanIn.Task.Join.new
+          (α := Except AmqpLeanIn.Supervisor.Error Unit))
+        let accepted ← match ← ioHost ctl.srcRef.get with
+          | some src => ioHost (queuePush src.commands (.drainReceiver reply))
+          | none => pure false
+        if !accepted then do
+          let _ ← ioHost (cancelDrainGen impl.lock gen)
+          throw (.source ctl.name (.client .closed))
+        else do
+          match ← awaitHost reply with
+          | .ok () =>
+              let _ ← ioHost (impl.lock.atomically do
+                let s ← get
+                set { s with drainReplied := mapAt ctl.index (fun _ => true) s.drainReplied })
+              let _ ← ioHost (drainCompleteCheck impl.lock push)
+              pure ()
+          | .error err =>
+              let _ ← ioHost (cancelDrainGen impl.lock gen)
+              throw (.source ctl.name err)
+      match ← awaitHost cell with
+      | .ok outcome => pure outcome
+      | .error err => throw err
 
 private inductive CloseClaim where
   | done (result : Except Error (List SourceAccounting))
@@ -984,38 +1079,37 @@ private def closeCore (impl : HostImpl)
   | .done result => finishClose result
   | .pending cell => finishClose (← awaitHost cell)
   | .claimed cell =>
-      let anyAdmitted ← ioHost (impl.lock.atomically do
+      let join ← ioHost (LeanIn.Task.Join.new (α := Bool))
+      let wait? ← ioHost (impl.lock.atomically do
         let s ← get
-        pure (s.admitted.any (fun pair => pair.2 > 0)))
-      if anyAdmitted then do
-        let join ← ioHost (LeanIn.Task.Join.new (α := Bool))
-        let timers ← ioHost (impl.lock.atomically do
-          let s ← get
-          if s.admitted.all (fun pair => pair.2 == 0) then pure []
-          else
-            set { s with closeWaiters := s.closeWaiters ++ [(join, push)] }
-            match impl.options.drainDeadline with
-            | none => pure []
-            | some offset =>
-                let mut timers : List (LeanIn.Runtime.HarnessClock × Nat) := []
-                for ctl in impl.sources do
-                  if (getAll ctl.index (("", 0)) s.admitted).2 > 0 then
-                    let now ← LeanIn.Runtime.HarnessClock.now ctl.clock
-                    let instant := now + offset.toInt.toNat * 1000000
-                    let id ← LeanIn.Runtime.HarnessClock.scheduleId ctl.clock instant
-                      (resolveJoin join push false)
-                    timers := timers ++ [(ctl.clock, id)]
-                pure timers)
-        let _ ← ioHost (closeWaiterCheck impl.lock)
-        let settled ← awaitHost join
-        for (clock, id) in timers do
-          ioHost (try LeanIn.Runtime.HarnessClock.cancelTimer clock id catch _ => pure ())
-        if !settled then
-          let _ ← ioHost (impl.lock.atomically do
-            let s ← get
-            set { s with suspended := suspendPending s.admitted s.suspended })
-          pure ()
-        else pure ()
+        if s.admitted.all (fun pair => pair.2 == 0) then pure none
+        else
+          set { s with closeWaiters := s.closeWaiters ++ [(join, push)] }
+          match impl.options.drainDeadline with
+          | none => pure (some ([] : List (LeanIn.Runtime.HarnessClock × Nat)))
+          | some offset =>
+              let mut timers : List (LeanIn.Runtime.HarnessClock × Nat) := []
+              for ctl in impl.sources do
+                if (getAll ctl.index (("", 0)) s.admitted).2 > 0 then
+                  let now ← LeanIn.Runtime.HarnessClock.now ctl.clock
+                  let instant := now + offset.toInt.toNat * 1000000
+                  let id ← LeanIn.Runtime.HarnessClock.scheduleId ctl.clock instant
+                    (resolveJoin join push false)
+                  timers := timers ++ [(ctl.clock, id)]
+              pure (some timers))
+      match wait? with
+      | none => pure ()
+      | some timers =>
+          let _ ← ioHost (closeWaiterCheck impl.lock)
+          let settled ← awaitHost join
+          for (clock, id) in timers do
+            ioHost (try LeanIn.Runtime.HarnessClock.cancelTimer clock id catch _ => pure ())
+          if !settled then
+            let _ ← ioHost (impl.lock.atomically do
+              let s ← get
+              set { s with suspended := suspendPending s.admitted s.suspended })
+            pure ()
+          else pure ()
       let waiters ← ioHost (impl.lock.atomically do
         let s ← get
         let waiters := s.admission.waiters
@@ -1030,7 +1124,12 @@ private def closeCore (impl : HostImpl)
           (α := Except AmqpLeanIn.Supervisor.Error AmqpLeanIn.Supervisor.Accounting))
         match ← ioHost ctl.srcRef.get with
         | some src =>
-            ioHost (queuePush src.commands (.close reply))
+            let accepted ← ioHost (queuePush src.commands (.close reply))
+            if !accepted then
+              let _ ← ioHost (resolveJoin reply push
+                (.error (AmqpLeanIn.Supervisor.Error.client .closed)))
+              pure ()
+            else pure ()
             let doneValue? ← ioHost (LeanIn.Task.Join.value? ctl.done)
             if doneValue?.isNone then
               match ← awaitHost reply with
@@ -1068,7 +1167,7 @@ private def closeCore (impl : HostImpl)
           closeCell := none,
           drainTimers := [] }
         pure timers)
-      for (clock, id) in drainTimers do
+      for (_, clock, id) in drainTimers do
         ioHost (try LeanIn.Runtime.HarnessClock.cancelTimer clock id catch _ => pure ())
       ioHost (resolveJoin cell push result)
       finishClose result

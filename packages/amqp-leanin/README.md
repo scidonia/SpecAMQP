@@ -37,33 +37,39 @@ inputs to this package.
 The package is not part of the root `lake build`. Its default library sets
 `precompileModules := true`, so it needs the `leanin` shell's native inputs;
 build the library, the echo executable, and the channel, client,
-authentication and supervisor contract drivers from the repository root with:
+authentication, supervisor and service contract drivers from the repository root
+with:
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline --no-update-lock-file .#leanin --command \
-  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract'
+  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract'
 ```
 
 The first realisation of the flake needs the network; later shell entries and
 the package build are offline. `amqp-leanin-echo`,
 `amqp-leanin-channel-contract`, `amqp-leanin-client-contract`,
-`amqp-leanin-auth-contract` and `amqp-leanin-supervisor-contract` are
-non-default targets, so `lake build` alone
+`amqp-leanin-auth-contract`, `amqp-leanin-supervisor-contract` and
+`amqp-leanin-service-contract` are non-default targets, so `lake build` alone
 builds only the library. Lake 4.35 keeps a compiled configuration cache in the
 package's own `.lake/config`, which is not configurable; it is transient build
 state.
 
 ## API surface
 
-The package has seven modules: the root `AmqpLeanIn` module holding the loopback
+The package has nine modules: the root `AmqpLeanIn` module holding the loopback
 echo smoke, `AmqpLeanIn.Error` holding the typed failure vocabulary,
 `AmqpLeanIn.Channel` holding the verified TLS byte carrier,
 `AmqpLeanIn.Driver` holding the owner-lane connection machine and the shared
 vocabulary types in namespace `AmqpLeanIn.Client`, `AmqpLeanIn.Client`
 holding the public opaque boundary that re-exports those types and operations,
-`AmqpLeanIn.Auth` holding the SASL PLAIN credential layer, and
+`AmqpLeanIn.Auth` holding the SASL PLAIN credential layer,
 `AmqpLeanIn.Supervisor` holding the long-lived owner-lane connection supervisor
-that reconnects client episodes and re-attaches its links.
+that reconnects client episodes and re-attaches its links,
+`AmqpLeanIn.Service` holding the service configuration vocabulary
+(`FailureDisposition`, `Handler`, `Source` and `Options`), and
+`AmqpLeanIn.Host` holding the multi-source service host that serves each
+configured source on its own owner-lane supervisor with bounded handler
+admission on worker carriers.
 
 `AmqpLeanIn.lean` is the package's root module and the echo smoke. It drives
 LeanIn 0.34's owner-lane transport: a dedicated listener thread serves one
@@ -179,8 +185,8 @@ The public surface is:
 - `Message := SpecAMQP.Client.Message`;
 - `Options` with `clock : LeanIn.Runtime.Clock` and optional fields `caFile :=
   none`, `timeout := none`, `stop := none`, `receiveMode := .autoSettle`,
-  `epoch := 1`, `sasl := none`, and `writeBatchBytes := 16384` (`0` flushes
-  every append);
+  `epoch := 1`, `sasl := none`, `writeBatchBytes := 16384` (`0` flushes
+  every append), `receiverCreditWindow := none`, and `closeNotify := false`;
 - `ReceiveMode` (`.autoSettle | .deferred`), `SettlementDecision` (`.accept |
   .release | .reject`), and `Error` (`.transport AmqpLeanIn.Error | .closed |
   .authentication mechanism outcome | .config | .protocol condition reasonClass
@@ -211,9 +217,26 @@ credit; `drain` stops sends and reports the ledger; `accounting` reports the
 ledger without stopping; `observations` reports the ordered read-only counters;
 `close` is idempotent and returns the ledger.
 
+`Options.receiverCreditWindow` selects the receiver link-credit behavior and
+defaults to `none`, which keeps the fixed grant of 8 once with no replenishment
+and a bound of 8 started deliveries. `some w` grants `w` at the peer sender
+attach, refuses a configured `w = 0` at `connect` as the typed protocol
+illegal-state limit error, bounds unsettled inbound deliveries at `w` and
+refuses a transfer beyond the window before settlement, and emits one
+replenishing receiver Flow at each settlement (sender-settled, auto-settled and
+deferred settlements each count once) with the delivery-count and remaining
+credit, until the receiver drains; a repeated or no-op settlement of an
+already-settled delivery writes no Flow. `Options.closeNotify` defaults to
+`false`, which keeps the AMQP Close byte path with no TLS shutdown; `true`
+starts a clean TLS `close_notify` after the AMQP Close is flushed and leaves
+the channel and connection close to episode teardown. Both defaults preserve
+the existing client behavior contracts.
+
 The protocol shape is fixed: container id `"amqp-leanin-client"`, one session
 on channel 0 with windows `(0, 64, 64)`, sender link `"send"` and receiver link
-`"receive"`, one receiver link-credit grant of 8, delivery-id starting at 0
+`"receive"`, a receiver link-credit grant of 8 once when
+`receiverCreditWindow` is `none` or the configured window `some w` replenished
+at settlement, delivery-id starting at 0
 with a big-endian 4-octet delivery-tag, AMQP 1.0 message format 0, unsettled
 transfers, and receiver-role dispositions carrying the settlement outcome.
 When `Options.sasl` is present, the handler runs inline on the owner lane after
@@ -348,8 +371,10 @@ detector-validity control recorded there.
   AmqpLeanIn.Client.Received` and `AccountingEntry :=
   AmqpLeanIn.Client.AccountingEntry`;
 - `Options` with required `clock : LeanIn.Runtime.HarnessClock` and optional
-  fields `caFile := none`, `sasl := none`, `receiveMode := .autoSettle` and
-  `writeBatchBytes := 16384`; no connect timeout or stop control is accepted,
+  fields `caFile := none`, `sasl := none`, `receiveMode := .autoSettle`,
+  `writeBatchBytes := 16384`, `receiverCreditWindow := none` and
+  `closeNotify := false`; the two client options are passed through to every
+  connection epoch, and no connect timeout or stop control is accepted,
   because the supervisor owns close and recovery;
 - `Error` (`.client AmqpLeanIn.Client.Error | .linkDetached epoch | .closed |
   .foreignDelivery`);
@@ -357,7 +382,7 @@ detector-validity control recorded there.
 - operations `connect (e : LeanIn.Runtime.Executor cap) (addr :
   Std.Net.SocketAddress) (host : String) (opts : Options) : LeanIn.Task.EAsync
   Error Supervisor`, `send`, `receive`, `receiveDeferred`, `accept`, `release`,
-  `reject`, `accounting`, `linkDetached` and `close`.
+  `reject`, `accounting`, `linkDetached`, `drainReceiver` and `close`.
 
 `connect` must be called from an owner-lane step of `e`, runs the first
 `Client.connect` episode as epoch 1, and returns the typed error and no
@@ -394,8 +419,14 @@ on a deferred one; the wrong mode returns a typed `.protocol` illegal-state
 error. `send` waits for the next attachment while reconnecting; a send already
 accepted on a lost epoch is not replayed. A retained terminal failure resolves
 pending operations and later sends, receives and settlements with the
-retained `.client` failure and stops further reconnects. `close` cancels any
-pending retry timer, closes the current client, resolves pending operations
+retained `.client` failure and stops further reconnects. `drainReceiver` is
+idempotent: a repeated call while already draining writes no second drain
+Flow. When the connection is lost or reattaching it retains the drain intent
+and issues the client `drainReceiver` immediately after the replacement
+attaches and before pumping replacement deliveries, so the replacement
+session's initial Flow is followed by one drain Flow with `drain=true` and no
+new credit, and later settlements emit no replenishing Flow. `close` cancels
+any pending retry timer, closes the current client, resolves pending operations
 with `.closed`, returns the cumulative `Accounting` or the retained `.client`
 failure, and is idempotent; after close, `accounting`, `linkDetached` and every
 other open operation return `.closed`.
@@ -457,8 +488,156 @@ before loss can still be returned by a later `receiveDeferred` and reports
 `linkDetached` true with settlement refused, and an auto-settled `Received`
 queued before loss remains deliverable with its origin epoch; no exactly-once
 or deduplication guarantee is claimed beyond the ledger's detached-entry
-report. No CBS re-authentication, no live broker or Service Bus smoke, and no
-service host are part of these contracts.
+report. No CBS re-authentication and no live broker or Service Bus smoke are
+part of these contracts; the service host has its own contract under
+`tests/service/`.
+
+## Service host
+
+`AmqpLeanIn.Service` holds the configuration vocabulary and `AmqpLeanIn.Host`
+the host that serves a configured list of sources:
+
+- `FailureDisposition` (`.release | .reject`), the owner's policy for a failed
+  handler's deferred delivery; neither policy accepts it;
+- `Handler := AmqpLeanIn.Client.Message → LeanIn.Task.EAsync
+  AmqpLeanIn.Client.Error Unit`; a normal return settles the delivery
+  accepted, a typed `Client.Error` settles it by the failure disposition, and a
+  raw `IO.Error` escaping the handler is mapped to a typed
+  `.protocol "amqp:internal-error" "unsupported"` client failure and handled
+  the same way;
+- `Source` with `name : String`, `host : String`, `port : UInt16`,
+  `clock : LeanIn.Runtime.HarnessClock`, `handler : Handler` and
+  `prepare : AmqpLeanIn.Supervisor.Supervisor → LeanIn.Task.EAsync
+  AmqpLeanIn.Client.Error Unit := fun _ => pure ()`; `prepare` runs once on the
+  source's owner lane with the connected supervisor handle before the source
+  serves;
+- `Options` with `caFile : Option System.FilePath := none`, `concurrency : Nat
+  := 1`, `failureDisposition := .release` and `drainDeadline : Option
+  Std.Time.Millisecond.Offset := none`.
+
+`AmqpLeanIn.Host` exposes:
+
+- opaque keyed `Host`;
+- `Error` (`.source source error | .closed | .config message | .protocol
+  condition reasonClass message`), where `.source` names the configured source
+  and carries its `AmqpLeanIn.Supervisor.Error`;
+- `DrainOutcome` (`.settled | .deadlineExpired (sources : List String)`);
+- `SourceAccounting { source : String, accounting :
+  AmqpLeanIn.Supervisor.Accounting }`, one row per configured source in
+  configuration order; its `settled` and `outstanding` ledgers are the source
+  supervisor's sender-side ledger, and an admitted inbound delivery appears in
+  `receivedUnsettled` until the owner settles it, so inbound acceptance is
+  observed at the peer's receiver dispositions;
+- operations `start (sources : List AmqpLeanIn.Service.Source) (options :
+  AmqpLeanIn.Service.Options) : LeanIn.Task.EAsync Error Host`, `accounting`,
+  `drain` and `close`.
+
+`start` must be called from an owner-lane step of the caller's executor (for
+example a `Runtime.runFresh` driver). It refuses zero concurrency and duplicate
+source names with `.config` before any thread starts; sources start in
+configuration order, each awaited ready before the next; and a failing source
+start or `prepare` rolls back the already-started sources and returns `.source`.
+An empty source list is accepted: accounting is empty, drain settles
+immediately, and close returns an empty ledger. `start` owns one dedicated OS
+thread per source, running a one-worker executor whose owner lane runs
+`AmqpLeanIn.Supervisor.connect` with the source's `HarnessClock`, deferred
+receive, receiver credit window `some 1`, `closeNotify := true` and
+`writeBatchBytes := 16384`. Every supervisor operation for a source runs on
+that source's owner lane; host operations reach a source only through its
+command mailbox and resolve replies with the caller's captured resume push.
+
+The host owns one dedicated handler-pool OS thread with an executor of
+`Options.concurrency` workers, one `WorkerBinding.forWorker` per worker and a
+capacity-one `StreamJobOwner` mailbox per worker. Inbound deliveries are
+received deferred with the window-one credit, so a link has at most one
+unsettled delivery in flight; a delivery is admitted only after reserving one
+of the host-wide `Options.concurrency` admission slots, and the worker runs
+the handler inline on its carrier and resolves a per-job reply join with the
+source's captured push. The source owner applies the outcome in order on its
+owner lane — accept on success, `release` or `reject` per
+`Options.failureDisposition` on failure, never accept — and the settlement
+releases the window credit and an admission slot. Ordering is one in-flight
+delivery per ordered link, with parallelism across sources bounded by
+`Options.concurrency`.
+
+`drain` stops admission, posts `Supervisor.drainReceiver` to every source, and
+returns `.settled` only after admitted handlers have returned and their
+deliveries settled. With `Options.drainDeadline := some d`, a timer of `d`
+milliseconds is armed on each pending source's injected `HarnessClock`; when it
+fires, `drain` returns `.deadlineExpired` naming the sources that still had
+admitted work, does not settle their unreturned deliveries, and ignores late
+handler replies. The default `none` makes no product duration claim. Draining
+does not itself close connections.
+
+`close` is idempotent through one shared result cell: the first caller bounds
+the drain wait, posts the owner-lane close command to every source, joins the
+source threads, seals the handler mailboxes, stops the handler executor and
+joins its carriers, then reports the final accounting rows or the first typed
+source error. Each source close runs `Supervisor.close`, `Client.close` and the
+driver close state machine, which detaches links, ends the session, writes and
+flushes the AMQP Close, then starts and drains this side's TLS
+`close_notify`; the channel and connection close follows in episode teardown.
+The peer therefore observes `CLOSE_RECEIVED` followed by a clean TLS end of
+stream in immediate order under a harness liveness bound. A repeated close
+returns the stored result; after close, `accounting` and `drain` return
+`.closed`.
+
+Limits of the service host: there is no AMQP resume or unsettled-delivery map
+and no redelivery of a lost-epoch delivery; settlement of such a delivery is
+refused by the supervisor. The handler reports only
+success or failure — the disposition is host policy rather than a
+handler-chosen transfer state — and there is no handler transaction grouping,
+CBS re-authentication, or Service Bus WebSocket/live smoke. `Host.start`
+requires a running caller owner-lane step and owns its per-source threads and
+handler pool, one handler worker per concurrency unit. `Host` introduces no
+per-source reconnect extension beyond the supervisor's existing policy. There
+is no product close deadline: close bounds its drain wait with the configured
+drain deadline (armed only for sources holding admitted work when close
+begins), and a harness liveness watchdog bounds a scenario's await; with
+`drainDeadline := none`, close waits for admitted handlers without a product
+deadline. The source command mailbox is bounded by the caller's finite
+outstanding host operations.
+
+## Service behavior contracts
+
+`tests/service/service-contract.md` states the service behavior contracts
+SV1–SV13b, driven through the public `AmqpLeanIn.Client`,
+`AmqpLeanIn.Supervisor`, `AmqpLeanIn.Service` and `AmqpLeanIn.Host`
+boundaries by the compiled `ServiceDriver.lean` caller (Lake target
+`amqp-leanin-service-contract`, root module `ServiceDriver`) and the
+independent Python standard-library loopback TLS peer `peer.py` with fixed
+certificates read-only from `tests/channel/fixtures/`. Build the contract
+driver and run one scenario from `packages/amqp-leanin/tests/service`, since
+`peer.py` and the fixture paths are relative to that directory:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline \
+  --no-update-lock-file .#leanin --command bash -euc '
+cd packages/amqp-leanin
+LAKE_NO_CACHE=1 lake build
+LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract
+cd tests/service
+env -u LD_LIBRARY_PATH -u AMQP_LEANIN_POLICY_NAME -u AMQP_LEANIN_POLICY_KEY \
+  ../../../../lean/.lake/amqp-leanin/build/bin/amqp-leanin-service-contract SV1
+'
+```
+
+Use another `SV1`–`SV13b` identifier for the other scenarios. Exit status 0
+means the scenario's assertion holds, 1 means its own assertion failed, and 2
+means a setup failure that never reached the assertion. The scenarios cover
+multi-source serving and accounting, bounded host-wide concurrency with
+handlers on worker carriers and `prepare` on the source owner lane, window-one
+receiver credit released only at settlement, one in-flight delivery per link
+with parallelism across links, release and reject failure policies with a
+success control, deferred settlement preserved across the handler handoff,
+drain stopping credit and settling admitted handlers, typed drain-deadline
+expiry under the injected `HarnessClock`, idempotent close with the peer's
+`CLOSE_RECEIVED` then clean TLS end of stream, idempotent supervisor
+`drainReceiver` retained across reattachment, and the client receiver credit
+window's replenishment and over-window refusal paired with a default-option
+control. Every scenario is recorded in `service-contract.md` as new surface at
+base `a178156f52206199ccca123e25336efdb9eb2c7b`, with the base observations and
+detector-validity controls recorded there.
 
 Limits of the client driver: the driver never recalls or cancels an accepted
 native read; `close` with a parked read returns without awaiting or cancelling
@@ -474,10 +653,10 @@ and never replaces them, and no scenario claims elapsed-time or
 threshold-timing guarantees.
 
 Authentication is supplied by `AmqpLeanIn.Auth` with its behavior contracts
-under `tests/auth/`, and the connection supervisor is `AmqpLeanIn.Supervisor`
-with its behavior contracts under `tests/supervisor/`; the service host is
-still absent from this package, and a later item owns that surface and its
-behavior contract.
+under `tests/auth/`, the connection supervisor is `AmqpLeanIn.Supervisor` with
+its behavior contracts under `tests/supervisor/`, and the service vocabulary
+and host are `AmqpLeanIn.Service` and `AmqpLeanIn.Host` with their behavior
+contracts under `tests/service/`.
 
 Limits of the authentication layer: `SaslHandler` carries only `Channel`, so
 the SASL exchange has no injected deadline or stop control and is not bounded
@@ -491,6 +670,7 @@ applies, so a write that requires peer input surfaces
 `.transport .writeNeedsRead`. The key text is carried undecoded as UTF-8, and
 no live broker or Service Bus smoke is part of these contracts.
 
-This package, the client driver, the authentication layer and the connection
-supervisor are unproved IO code, separate from the root `lake build`, and not
-part of the specification or covered by the endpoint conformance proof.
+This package, the client driver, the authentication layer, the connection
+supervisor and the service host are unproved IO code, separate from the root
+`lake build`, and not part of the specification or covered by the endpoint
+conformance proof.
