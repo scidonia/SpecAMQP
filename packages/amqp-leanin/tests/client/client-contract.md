@@ -1,470 +1,628 @@
 # Client contract
 
-`AmqpLeanIn.Client` is one connected peer behind an opaque handle: `connect`
-completes the AMQP handshake over a verified TLS channel, `send` writes one
-format-0 message on the client's sender link, `receive` returns one message the
-peer delivered on the client's receiver link, and `accounting`, `drain`, and
-`close` report the unsettled-delivery ledger. Every failure is a typed
-`AmqpLeanIn.Client.Error`.
+`AmqpLeanIn.Client` is one connected AMQP 1.0 peer behind an opaque keyed
+handle: `connect` runs one owner-lane episode over a verified TLS channel,
+`send` and `receive`/`receiveDeferred` carry messages over the pure connection,
+session, link, transfer, disposition and settlement engines, `accept`/`release`
+/`reject` settle deferred deliveries, `drainReceiver` emits the receiver drain
+Flow, `drain` stops sends, and `accounting`, `observations` and `close` report
+the delivery ledger, the read-arm and flush counters, and the terminal close
+state. Every failure is a typed `AmqpLeanIn.Client.Error`.
 
-These scenarios drive that public boundary only. The actor is the Lean caller in
-`driver.lean`, interpreted over the built package modules with `lean --run` and
-importing only `AmqpLeanIn.Client`; it is not a separately compiled executable.
-The peer is the independent Python standard-library listener `peer.py`;
-certificate and key material is the fixed PEM set under `../channel/fixtures/`,
-read-only. Nothing here reaches a non-loopback address, generates a certificate,
-or asserts on elapsed time.
+These scenarios drive that public boundary only. The actor is the compiled Lean
+caller `ClientDriver.lean`, built as `amqp-leanin-client-contract` and started
+with one scenario identifier `AC1`–`AC20` (including controls `AC2b` and
+`AC6c`) as its only argument. The independent peer is the Python
+standard-library TLS server `peer.py` on loopback. Certificate and key material
+is the fixed PEM set under `../channel/fixtures/`, read-only. Nothing here
+reaches a non-loopback address, generates a certificate, uses randomness, or
+asserts on elapsed time; `HarnessClock` supplies virtual time where a deadline
+or stop is armed, and peer socket timeouts only bound accept, setup, teardown
+and deadlock liveness.
 
-The peer's accept and socket timeouts bound accept, read, and teardown liveness:
-a peer that cannot complete a setup reports the failure, and that failure is a
-setup failure because the scenario's relations were never reached. No timeout is
-an outcome assertion. C1a and C1d supply `connect` an injected `HarnessClock`; no
-scenario reads elapsed time, and the OS-selected ephemeral loopback port is not
-a contract value.
+## Fixed buffers
 
-## Wire shape
+`ClientDriver.lean` and `peer.py` both define the same fixed payloads:
 
-The peer parses and writes actual AMQP 1.0 frames rather than byte patterns: the
-protocol header, then framed Open, Begin, Attach, Flow, Transfer, and
-Disposition performatives on channel 0. It attaches a sender endpoint named
-`receive` on handle 30 for the caller's receiver link, and a receiver endpoint
-named `send` on handle 20 for the caller's sender link. Its begin announces
-`next-outgoing-id=0`, `incoming-window=64`, and `outgoing-window=64` unless a
-scenario names another `next-outgoing-id`; every flow it writes carries the
-mandatory session fields.
+* `MSG_A` — 41 bytes `(29*i + 7) mod 256`;
+* `MSG_B` — 67 bytes `(37*i + 19) mod 256`;
+* `MSG_D` — 23 bytes `(13*i + 3) mod 256`;
+* `MSG_D0`–`MSG_D3` — 19, 31, 43 and 59 bytes with patterns
+  `(17*i + 5)`, `(23*i + 11)`, `(31*i + 13)`, `(41*i + 17)`;
+* `MSG_BAR1` — 17 bytes `(7*i + 1) mod 256`;
+* `MSG_BAR2` — 29 bytes `(11*i + 2) mod 256`;
+* `MSG_FATAL` — 11 bytes `(3*i + 9) mod 256`;
+* `MSG_EPOCH1` — 19 bytes `(17*i + 5) mod 256`;
+* `MSG_EPOCH2` — 31 bytes `(23*i + 11) mod 256`.
 
-The peer reports parsed values, not verdicts: `OUTBOUND` carries the
-delivery-number, delivery-tag, message-format, the octets of every Data section,
-and the count of non-Data sections it parsed from the caller's Transfer;
-`INBOUND` carries the payload it sent; `RECEIVER_FLOW` and `BEGIN_SENT` carry
-the parsed fields the caller binds; an unreadable message is reported as
-`OUTBOUND parse-fail` rather than guessed at. The caller compares parsed numbers
-and decoded byte sequences, so a token-preserving near miss cannot satisfy a
-relation.
+The payloads differ in length and content, so an echo cannot satisfy the
+response relations. Messages are AMQP 1.0 format-0 with one Data section.
+The peer carries parsed or sent payload octets as lowercase hex; the caller
+decodes the line and compares whole byte sequences and parsed numeric fields.
 
-A message is the AMQP 1.0 format-0 section sequence. C1's request and response
-differ, so the response relation cannot be satisfied by an echo of the request.
-C2's two messages differ in both length and pattern: A is 4096 bytes of
-`(i*29+7) mod 256`, B is 6144 bytes of `(i*37+19) mod 256`.
+## Peer modes and reports
+
+`peer.py` binds `127.0.0.1` with an OS-assigned ephemeral port, reads
+`../channel/fixtures/trusted-leaf.pem` and `trusted-leaf-key.pem`, and runs the
+server side of the AMQP 1.0 or SASL dialogue. Its modes are:
+
+* `amqp-exchange` (AC1), `amqp-hold-command` (AC2), `amqp-hold-drain` (AC2b),
+  `amqp-concurrent` (AC3), `amqp-gated-flush` (AC4), `amqp-threshold` (AC5),
+  `amqp-close-inflight` (AC6), `amqp-close-disposition-control` (AC6c),
+  `amqp-deferred` (AC7), `amqp-epoch-pair` (AC8), `sasl-amqp-ok` (AC9),
+  `sasl-amqp-reject` (AC10), `amqp-no-sasl` (AC11), `amqp-flow-matrix` (AC12),
+  `amqp-begin-matrix` (AC13), `amqp-disposition-matrix` (AC14),
+  `amqp-fatal-handle` (AC15), `amqp-outcome-settlement` (AC16),
+  `amqp-window-reopen` (AC17), `amqp-drain` (AC18), and
+  `amqp-withhold-handshake` (AC19 and AC20).
+
+The peer parses the caller's actual frames and reports parsed values; it makes
+no assertions. Report lines are `READY <port>`, `OUTBOUND <id> <tag-hex>
+<format> <data-hex> <other-sections>`, `INBOUND <id> <tag-hex> <payload-hex>`,
+`DISPOSITION` and `DISPOSITION_SENT` with `role=`, `first=`, `last=`,
+`settled=` and `state=` fields, `FLOW`/`INITIAL_FLOW`/`DRAIN_FLOW` numeric
+fields, `CHECK` counters, `CLOSE_HOLD`/`CLOSE_FINAL` close traces (the deferred
+mode's `CLOSE_HOLD` also reports the parsed Transfer count), `SASL_INIT`
+and ordered `TRACE`/`EVENT` observations, `HEADER_RECEIVED`, `BEFORE_CLOSE`,
+`FATAL_SENT`, and `TEARDOWN eof|closed|timeout`. The state marker names a
+described delivery state as `described:<code>:list:<count>`; an absent state
+is `-`. Peer stdin control lines (`SETTLE`, `RELEASE`, `CHECK`, `GO`,
+`FATAL`, `STILL_OPEN`, `AFTER_CLOSE`, `REOPEN`, `READ`, `FINISH`) gate peer
+actions for deterministic ordering.
+
+The wire shape is fixed: one session on channel 0, session windows
+`(0, 64, 64)`, sender link `"send"`, receiver link `"receive"`, one receiver
+link-credit grant of 8, container id `"amqp-leanin-client"`; each Transfer uses
+delivery-id starting at 0, a big-endian 4-octet delivery-tag, message-format 0
+and `settled=false`; receiver settlement emits a receiver-role Disposition with
+the decision's outcome marker. The peer attaches a sender endpoint `"receive"`
+on handle 30 and a receiver endpoint `"send"` on handle 20.
 
 ## Running one scenario
 
-The caller is interpreted against the built `AmqpLeanIn` modules. The package's
-default build compiles those modules; the `lean` interpreter then needs the
-native dependency libraries loaded for LeanIn's socket shim and for the TLS
-stack. The dependency copies the shell provisions carry sources but no build
-output, so the command builds each dependency's shared library before the
-caller runs. The command below runs C1; set `A1_CASE` to another scenario
-identifier to select it.
+Build the package library and the non-default contract target, then run one
+scenario from `packages/amqp-leanin/tests/client`:
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline \
   --no-update-lock-file .#leanin --command bash -euc '
 cd packages/amqp-leanin
 LAKE_NO_CACHE=1 lake build
-D=../../lean/.lake/amqp-leanin/packages
-(cd "$D/LeanIn" && LAKE_NO_CACHE=1 lake build LeanIn:shared)
-(cd "$D/sc_tls" && LAKE_NO_CACHE=1 lake build Tls:shared && \
-  LAKE_NO_CACHE=1 lake build openssl:shared)
+LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract
 cd tests/client
-L=$PWD/../../../../lean/.lake/amqp-leanin/packages/LeanIn/.lake/build/lib
-S=$PWD/../../../../lean/.lake/amqp-leanin/packages/sc_tls/.lake/build/lib
-A1_CASE=C1 LAKE_NO_CACHE=1 lake --dir ../.. env lean \
-  --load-dynlib="$S/libopenssl.so" --load-dynlib="$S/libtls_Tls.so" \
-  --load-dynlib="$L/libnetuv.so" --load-dynlib="$L/libleanin_LeanIn.so" \
-  --run driver.lean
+env -u LD_LIBRARY_PATH ../../../../lean/.lake/amqp-leanin/build/bin/amqp-leanin-client-contract AC1
 '
 ```
 
-Neither `AmqpLeanIn:shared` nor the root `Client:shared` target is used: the root
-`Client` library's `Client/Test/*` consumers each define `main`, so those shared
-links fail with duplicate symbols. The interpreter reads the package's own
-modules from its build output and needs no package shared library, only the
-native dependency libraries above.
-
-Exit status 0 means the scenario's `Then` holds, 1 means its own assertion
-failed, and 2 means a setup failure that never reached the assertion.
+Use another scenario identifier with the same command. Exit status 0 means the
+scenario's `Then` holds, 1 means its own assertion failed, and 2 means a setup
+failure that never reached the assertion. The driver runs from `tests/client`,
+so `peer.py` and the `../channel/fixtures/` paths are relative to that
+directory.
+
+## Limits
+
+The driver never recalls an accepted native read; when a read is parked at
+`close`, the episode returns without calling `Channel.close`, the parked read
+settles inertly when the connection is released, and the late child outcome is
+not an asserted public value. The TLS carrier's sequential pump reports
+`writeNeedsRead` as a terminal mapped transport failure; no scenario asserts a
+duplex write past that condition. `Client.observations` is a read-only counter
+surface paired with real peer-boundary observations and never replaces them.
+No scenario claims record or timing granularity for threshold flushes, and
+none reads elapsed time.
+
+On failure paths that return no client (AC10 SASL rejection, AC19/AC20 connect
+deadline or stop) and after `close` returns a stored fatal failure (AC15), the
+peer's `TEARDOWN`/connection-end observation is taken after the caller's
+owner-lane program completes and its executor stops; the contract makes no
+claim of peer EOF before executor stop.
+
+### AC1
+
+**A loopback exchange completes with settlement and accounting through the public client.**
+
+**Actor:** a compiled `AmqpLeanIn.Client` caller on an owner-lane episode.
+
+**Given:** `peer.py amqp-exchange` serves the fixed trusted certificate on
+loopback; the caller configures host `localhost`, trusts the fixed CA file and
+sets epoch 5. The caller sends one Data message carrying `MSG_A`; the peer
+holds `MSG_B`.
+
+**When:** the caller invokes `connect`, `send`, `accounting`, `receive` and
+`close`, releasing the peer's settlement with `SETTLE` after the outbound
+Transfer is parsed.
+
+**Then:** the peer-parsed Transfer delivery-id equals the id `send` returned,
+its tag equals the big-endian 4-octet encoding of that id, message-format is 0,
+the Data payload equals `MSG_A`, and no non-Data section is present. Before
+settlement, `accounting` lists the sent entry outstanding with that id and tag
+and no outcome. The peer's settled receiver-role accepted disposition moves
+the entry to `settled` with the peer-reported tag and the Value decoded from
+the peer-reported accepted marker, and removes it from `outstanding`.
+`receive` returns a `Received` whose Data payload equals the same-run
+peer-reported inbound `MSG_B`, whose delivery-id and tag equal the peer-sent
+fields, and whose epoch is 5; the peer parses the caller's settled accepted
+receiver-role disposition for that inbound delivery. `close` returns the same
+ledger with no invented settlement, and the peer observes the two link Detach
+frames, session End and connection Close.
+
+### AC2
+
+**One read arm is in flight and a command neither starts nor replaces it.**
+
+**Actor:** a compiled `AmqpLeanIn.Client` caller with the peer withholding
+delivery data.
+
+**Given:** `peer.py amqp-hold-command` grants sender credit and withholds
+delivery data until `RELEASE`.
+
+**When:** the caller connects, reads `observations` O1, sends `MSG_A`, reads
+the peer-parsed Transfer and `observations` O2, sends `RELEASE`, receives the
+peer delivery and reads `observations` O3.
+
+**Then:** O1 has `inFlightReads = 1`, `maxInFlightReads = 1`,
+`readStarts = 1` and `readCompletions = 0`. After the send returns and the peer
+reports the Transfer, O2 still has those values: the command neither started a
+second read nor completed or cancelled the parked one. After the delivery,
+`receive` returns the peer-reported `MSG_B` with matching id and tag; O3 has
+`readCompletions = 1`, `maxInFlightReads = 1` and `1 ≤ readStarts ≤ 2`, and the
+peer-parsed Transfer and auto-settle Disposition bind the exchange.
+
+### AC2b
+
+**Per-link receiver drain work does not start or replace the parked read.**
+
+**Actor:** a compiled `AmqpLeanIn.Client` caller in deferred mode.
+
+**Given:** `peer.py amqp-hold-drain` completes the handshake, grants credit,
+reports the caller's initial receiver Flow and withholds delivery data until
+`RELEASE`.
+
+**When:** the caller connects, reads observations O1, calls `drainReceiver`,
+reads the peer-parsed drain Flow and observations O2, sends `RELEASE`,
+receives the deferred delivery and reads observations O3.
+
+**Then:** O1 has `inFlightReads = 1`, `maxInFlightReads = 1`,
+`readStarts = 1`, `readCompletions = 0`. The peer-parsed drain Flow has the
+drain flag true, delivery-count equal to the peer sender initial-delivery-count
+plus received deliveries (0), link-credit equal to the granted 8 minus
+received deliveries (8), and the same handle as the peer-parsed initial
+receiver Flow. O2 is unchanged: no second start or cancellation occurred. The
+deferred `Delivery` carries the peer-reported `MSG_D` payload, peer-sent
+delivery id and tag, and configured epoch; O3 has `readCompletions = 1` and
+`maxInFlightReads = 1`.
+
+### AC3
+
+**Concurrent callers are serialized by the owner-lane writer and bind to their ids.**
 
-### C1
+**Actor:** a compiled `AmqpLeanIn.Client` caller with two send computations
+released concurrently through separate gates.
 
-**A loopback exchange carries the caller's message to the peer and the peer's
-distinct message back unchanged.**
+**Given:** `peer.py amqp-concurrent` grants credit and parses two Transfers.
 
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
+**When:** the caller connects, releases the two gated `send` calls of `MSG_A`
+and `MSG_B`, reads the peer-parsed Transfers, then calls `accounting` and
+`close`.
 
-**Given:** `peer.py amqp-exchange` is ready on `127.0.0.1`, presenting
-`../channel/fixtures/trusted-leaf.pem` and
-`../channel/fixtures/trusted-leaf-key.pem` signed by
-`../channel/fixtures/trusted-ca.pem`, and the caller trusts that CA file. The
-caller holds a message with one Data section carrying the fixed bytes
-`A1:C1:request`; the peer holds a distinct Data message carrying
-`A1:C1:response`.
+**Then:** the returned ids are distinct and equal to `{0, 1}`. Each
+peer-parsed Transfer carries an id equal to one returned id, a tag equal to
+the big-endian encoding of that id, message-format 0, the complete Data
+payload bound to that id, and no non-Data section; the peer order is 0 then 1,
+and the two payloads appear once each. `accounting` and `close` list the two
+outstanding sent entries sorted by id with exact tags and epoch, and no
+invented settlement.
 
-**When:** the caller invokes `connect("127.0.0.1", port, { caFile := ... })`,
-`sends` that message, then calls `receive` once.
+### AC4
 
-**Then:** the peer's parsed report of the Transfer binds to the caller on every
-field: the delivery-number equals the id `send` returned, the message-format is
-`0`, the parsed Data payload equals `A1:C1:request`, and no non-Data section
-was carried. The message `receive` returns is exactly one section whose
-descriptor is the declared Data descriptor and whose payload equals the
-same-run `INBOUND` payload the peer reported after sending it — not a
-caller-side copy of the expected response. A different payload, an additional
-non-Data section, or an empty message fails the assertion; a different Data
-payload or a missing section fails it too. If connect, send, or receive fails, or
-the peer cannot parse the outbound message, that is a setup failure because the
-relations were never reached.
+**End-of-turn and before-parking flushes are observed at the peer.**
 
-### C1a
+**Actor:** a compiled `AmqpLeanIn.Client` caller with the default batch
+threshold 16384.
 
-**A connection whose peer grants no sender-link credit ends under the caller's
-budget as the typed deadline.**
+**Given:** `peer.py amqp-gated-flush` waits for the caller's 8-byte AMQP
+protocol header before sending its handshake flight, reports ordered client
+frame events and withholds its inbound delivery until `RELEASE`.
 
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
+**When:** the caller connects, reads observations O1, sends `MSG_A`, reads the
+peer events and observations O2, releases the peer, receives `MSG_B`, reads
+the disposition event and observations O3, and closes.
 
-**Given:** `peer.py amqp-zero-credit` is ready on `127.0.0.1` with the same TLS
-fixtures. It completes Open, Begin, and both attaches, and waits until it sees
-the caller's receiver-link flow before reporting `READY_ZERO`. The caller
-supplies a `HarnessClock` through `connect`'s `Options.clock` and a 1000 ms
-connection budget through `Options.timeout`.
+**Then:** the peer event trace is header, Open container
+`"amqp-leanin-client"`, Begin on channel 0, sender `"send"` attach, receiver
+`"receive"` attach, receiver Flow, Transfer bound to the returned id/tag and
+`MSG_A`, and the caller's receiver-role accepted disposition for the peer
+inbound delivery. The header event precedes the peer's AMQP bytes. O1 has
+`preParkFlushes ≥ 1` and `turnFlushes ≥ 1`; O2 has
+`turnFlushes = O1.turnFlushes + 1` and unchanged `preParkFlushes`; O3 has
+`turnFlushes = O2.turnFlushes + 1`. No elapsed time is asserted.
 
-**When:** the caller starts `connect` behind a `Task.Join` gate, waits for
-`READY_ZERO`, drains the already-queued setup, releases the peer over its piped
-standard input, and waits for `ZERO_FLOW_PROCESSED`. Then the peer has sent a
-receiver flow on its handle 20 — `next-incoming-id=0`, `incoming-window=64`,
-`next-outgoing-id=0`, `outgoing-window=64`, `delivery-count=0`,
-`link-credit=0` — followed by one inbound delivery on handle 30, and its
-`ZERO_FLOW_PROCESSED` report follows the caller's settled `.receiver`
-Disposition for that delivery. Because both frames share one stream, that
-disposition is the boundary-visible proof that the preceding zero-credit flow
-was processed. The caller then advances the injected clock past the connection
-budget and inspects the stored `connect` result.
+### AC5
 
-**Then:** `connect` returns exactly `.error (.transport (.net .deadline))`,
-matched by constructor. A returned client is the assertion's failure even though
-the peer completed the handshake; no elapsed time is read and the budget is
-advanced explicitly. A missing `READY_ZERO`, a rejected release, or a missing
-settlement report is a setup failure that never reached the assertion.
+**A threshold flush differs from a large threshold on identical payloads and octet counts bind to the peer.**
 
-### C1b
+**Actor:** a compiled `AmqpLeanIn.Client` caller running two episodes with
+`MSG_A`.
 
-**A Transfer on a channel the session did not map is refused, not delivered.**
+**Given:** `peer.py amqp-threshold` serves two sequential loopback connections
+and parses each connection's complete ordered client frame sequence and total
+application octets at the Transfer barrier.
 
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
+**When:** episode E1 connects and sends with `writeBatchBytes = 0`; episode E2
+connects and sends with `writeBatchBytes = 1048576`; each reads its
+observations before and after the send and closes.
 
-**Given:** `peer.py amqp-foreign-channel` completes positive-credit setup and
-then sends one valid Transfer on channel 1 using its sender handle 30, carrying
-the distinct Data payload `A1:C1b:foreign-item`.
+**Then:** both episodes show the frame sequence `header,open,begin,
+attach:send,attach:receive,receiver_flow,transfer` and the same bound Transfer
+fields and `MSG_A` payload, and each episode's `octetsWritten` equals that
+episode's peer-reported client octets at the Transfer barrier. E1 has
+`thresholdFlushes ≥ 1` after connect and one more on send. E2 has
+`thresholdFlushes = 0` after connect and after send, while its `turnFlushes`
+increases on send. No batch-size or timing claim is made.
+
+### AC6
+
+**Close returns with an in-flight read and an unsettled ledger without inventing settlement.**
+
+**Actor:** a compiled `AmqpLeanIn.Client` caller in deferred mode.
 
-**When:** the caller calls `receive` on the connected client.
+**Given:** `peer.py amqp-close-inflight` completes the handshake, sends its
+sender attach, credit Flow and one deferred `MSG_D` in that flight, then
+withholds all further bytes and holds the socket open until `RELEASE`.
 
-**Then:** `receive` returns exactly the typed protocol refusal
-`protocol(framing-error, illegalState)`. A message carrying the foreign payload
-is the assertion's failure. A connect failure is a setup failure.
+**When:** the caller connects, reads observations O1, receives `MSG_D`
+deferred, sends `MSG_A`, reads the peer's parsed Transfer, calls `close`,
+reads the peer's withheld close trace, calls a second `close`, `accounting`
+and `send`, then sends `RELEASE`.
 
-### C1c
+**Then:** O1 has `inFlightReads = 1`, `readStarts = 1`, `readCompletions = 0`.
+`close` returns an `Accounting` whose `outstanding` has the sent entry (id 0,
+tag `00000000`, epoch 9, no outcome), whose `receivedUnsettled` has the
+peer-sent deferred entry (id/tag from the peer, epoch 9, no outcome), and
+whose `settled` is empty. While the peer is still withholding, its parsed
+client trace is exactly two Detach frames, session End and connection Close,
+with zero Disposition frames and no error; the close return happened before
+`RELEASE`. After `RELEASE`, the peer reports the connection end. The second
+close returns an entry-by-entry identical ledger (`settled`, `outstanding` and
+`receivedUnsettled` entries equal), the peer's total client octets are
+unchanged and no extra frame is parsed, while `accounting` and `send` return
+`Error.closed`.
 
-**The peer's Begin initializes the receiver Flow this client emits in answer.**
+### AC6c
 
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
+**A caller settlement produces exactly one peer-parsed disposition on the same detector as AC6.**
 
-**Given:** `peer.py amqp-begin-seven` sends Begin with `next-outgoing-id=7`,
-`incoming-window=64`, and `outgoing-window=64`, attaches sender handle 30 with
-`initial-delivery-count=0`, and reports the caller's receiver Flow before it
-grants positive sender credit.
+**Actor:** a compiled `AmqpLeanIn.Client` caller in deferred mode.
 
-**When:** the caller connects, then reads the peer's parsed `BEGIN_SENT` and
-`RECEIVER_FLOW` reports.
+**Given:** `peer.py amqp-close-disposition-control` sends one deferred
+`MSG_D` and uses the same disposition parser as AC6.
 
-**Then:** the receiver Flow's parsed `next-incoming-id` equals the peer Begin's
-parsed `next-outgoing-id`. Both operands are the peer's parsed fields, so a
-hardcoded or stale value fails the relation rather than a token check. A connect
-failure or a peer that does not report both parsed frames is a setup failure.
+**When:** the caller connects, takes `MSG_D` with `receiveDeferred`, calls
+`accept` and then `close`.
 
-### C1d
+**Then:** the peer parses exactly one client Disposition with role receiver,
+`first = last = deliveryId` bound to the peer-sent id, settled true and state
+equal to the declared accepted marker (descriptor 36, empty list). `close`
+returns an `Accounting` with `settled`, `outstanding` and `receivedUnsettled`
+all empty and no error.
 
-**A stop resolved during the credit wait cancels the connection.**
+### AC7
 
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
+**Deferred decisions, repeat no-ops, drain and close preserve the unsettled ledger and epoch.**
 
-**Given:** `peer.py amqp-zero-credit-stop` completes the zero-credit setup and
-the settled-disposition barrier used by C1a, reporting `READY_ZERO` and
-`ZERO_FLOW_PROCESSED`. The caller supplies an injected `HarnessClock`, a 1000 ms
-budget, and an unresolved `Options.stop`.
+**Actor:** a compiled `AmqpLeanIn.Client` caller in deferred mode with epoch 7.
 
-**When:** after `ZERO_FLOW_PROCESSED`, the caller resolves the stop handle over
-its piped control, and the peer then grants positive sender credit on handle 20.
+**Given:** `peer.py amqp-deferred` sends four distinct deliveries `D0`–`D3`
+with ids 0–3, tags `00000000`–`00000003`, and parses client dispositions.
 
-**Then:** `connect` returns exactly `.error (.transport (.net .cancelled))`,
-matched by constructor, never a client. The positive credit is what ends the
-credit wait, so the cancellation must be observed after that wait; no elapsed
-time is asserted. A missing barrier or a rejected release is a setup failure.
+**When:** the caller connects, takes the four deliveries, reads `accounting`
+A0, calls `accept(D0)`, `release(D1)`, `reject(D2)`, calls `accept(D0)` again,
+reads `accounting` A1, calls `drain` and then `send`, calls `close`, and the
+peer reports counts after a `CHECK`.
 
-### C2
+**Then:** each `Delivery` binds its message Data, id, tag and epoch to the
+peer report. A0 lists ids 0–3 in `receivedUnsettled` sorted by id with matched
+tags/epoch and no outcome, with `settled` and `outstanding` empty. Each of the
+three decisions writes exactly one receiver-role settled Disposition for its
+delivery id, with state marker matching accepted, released and rejected
+respectively; no disposition is written for `D3`. The repeated accept returns
+ok, emits no extra octet, leaves the peer disposition count at 3, and A1 has
+only `D3` unsettled with epoch and tag preserved. `drain` returns an
+Accounting with `settled` and `outstanding` empty and only `D3` unsettled with
+epoch and tag preserved; the subsequent `send` returns exactly `Error.closed`
+and the peer parses zero Transfers (reported at the `CLOSE_HOLD` barrier);
+`close` keeps `D3` unsettled with epoch 7 and empty settled/outstanding; the
+peer observes Detach/End/Close and no disposition for `D3`.
 
-**Concurrent public senders produce complete, parseable messages at the peer,
-each equal to one distinct caller input.**
+### AC8
 
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
+**Connection epoch identity is preserved and another episode's delivery is refused before any octet.**
 
-**Given:** `peer.py amqp-concurrent` completes positive-credit setup. The caller
-holds two single-frame messages: A is 4096 bytes of `(i*29+7) mod 256` and B is
-6144 bytes of `(i*37+19) mod 256`.
+**Actor:** two compiled `AmqpLeanIn.Client` callers in deferred mode with
+epochs 11 and 22.
 
-**When:** two public `send` computations are started behind separate `Task.Join`
-gates and released together, and the caller then reads the peer's parsed
-`OUTBOUND` reports.
+**Given:** `peer.py amqp-epoch-pair` serves two connections and sends
+`MSG_EPOCH1` to client 1 and `MSG_EPOCH2` to client 2.
 
-**Then:** each returned delivery-id binds to the peer-parsed message carrying
-that exact id, each parsed payload equals its own caller input, and each message
-has message-format `0` with no non-Data section. The two ids are distinct, so
-the binding is order-independent. A peer report whose message equals neither
-input, an unparseable message, or fewer than two complete messages is the
-assertion's failure: the promise is complete messages at the loopback boundary,
-not merely two writes.
+**When:** both clients connect and receive their deliveries, each calls
+`accounting`, both cross-episode accepts are attempted (`client2.accept(D1)`
+and `client1.accept(D2)`), peer counters are checked, then each client accepts
+its own delivery and both close.
 
-### C2a
+**Then:** each `Delivery` binds its message, id, tag and configured epoch to
+its own peer's report; each client's `accounting.receivedUnsettled` entry
+binds that client's peer-sent id, tag and configured epoch with `settled` and
+`outstanding` empty. Both cross-episode accepts return exactly
+`.protocol (amqp:illegal-state, "illegalState", message)` with condition from
+the generated `illegal-state` choice; neither writes an octet or disposition
+on either peer connection. The same peer disposition detector then reports
+exactly one accepted receiver-role disposition bound to each delivery id for
+the two own-client accepts (its parsed count is 1 per connection after those
+accepts and remains 1 at connection end, with no extra disposition frame
+before teardown), removing both `receivedUnsettled` entries. Both close
+ledgers are empty and no cross-episode disposition appears.
 
-**An exhausted peer session window refuses a send before any Transfer, and a
-reopened window lets the next send through unchanged.**
+### AC9
 
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
+**SASL is negotiated inline over verified TLS strictly before the AMQP open.**
 
-**Given:** `peer.py amqp-window` completes Begin `0/64/64` and sends a handle-20
-Flow with `next-incoming-id=0`, `incoming-window=0`, `next-outgoing-id=0`,
-`outgoing-window=64`, `delivery-count=0`, and `link-credit=8`, so link credit is
-positive while the session window is exhausted.
+**Actor:** a compiled `AmqpLeanIn.Client` caller whose test `SaslHandler` uses
+the pure `Client.Sasl` engine and a fixed test credential.
 
-**When:** the caller connects, captures a first `send` of message A, releases the
-peer over its piped control, waits for a public `receive` of the peer's inbound
-barrier delivery, then sends distinct message B. The peer replies to the release
-with a valid flow whose only changed session field is `incoming-window=1`, then
-parses exactly one outbound Transfer.
+**Given:** `peer.py sasl-amqp-ok` offers PLAIN, parses the SASL exchange and
+then runs the AMQP server side; the fixed initial response is
+`\x00tester\x00fixed-secret`.
 
-**Then:** the first `send` returns exactly
-`protocol(illegal-state, limit)` and wrote no Transfer; the second `send` returns
-a delivery-id that equals the peer-parsed id, whose message-format is `0`, whose
-payload equals B, and which carries no non-Data section. Both send results are
-retained so the assertion is reached even when the first call incorrectly
-succeeds. A connect failure, a failed barrier `receive`, or a missing peer report
-is a setup failure.
+**When:** the caller connects with `Options.sasl`, then sends `MSG_A`,
+receives `MSG_B` and closes.
 
-### C2b
+**Then:** the peer's ordered trace is `sasl-header, sasl-mechanisms,
+sasl-init, sasl-outcome, amqp-header, amqp-open`, with TLS completion reported
+before the first SASL byte; the parsed `sasl-init` mechanism is PLAIN and its
+initial-response bytes equal the fixed response. The exchange then binds the
+Transfer id/tag/format/payload and the received message id/tag/epoch/payload,
+and `close` succeeds.
 
-**A Flow without a numeric next-incoming-id after the peer's Begin is refused.**
+### AC10
 
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
+**A failing SASL handler aborts before any AMQP octet.**
 
-**Given:** `peer.py amqp-flow-missing-next-incoming` completes valid
-Open/Begin/Attach setup and sends a handle-20 Flow whose `next-incoming-id` is
-unset, with `incoming-window=64`, `next-outgoing-id=0`, `outgoing-window=64`,
-`delivery-count=0`, and `link-credit=8`.
+**Actor:** a compiled `AmqpLeanIn.Client` caller with the test handler and a
+rejecting peer.
 
-**When:** the caller calls `connect`.
+**Given:** `peer.py sasl-amqp-reject` completes TLS, offers PLAIN, parses the
+header and initiation, sends a non-success outcome and watches for further
+bytes or connection end.
 
-**Then:** `connect` returns exactly `protocol(invalid-field, malformed)` and no
-client, so the invalid field is refused before the session window or link credit
-is applied. A returned client, or a refusal of another condition, is the
-assertion's failure.
+**When:** the caller invokes `connect` with `Options.sasl`.
 
-### C2c
+**Then:** `connect` returns exactly
+`.error (.authentication "PLAIN" "invalid-credentials")` and no client. The
+peer trace records the SASL exchange, then reads post-outcome bytes to
+connection end and reports `octets=0`, `amqp_header=0` and `amqp_open=0`; the
+`amqp_header`/`amqp_open` counts come from parsing the received bytes with the
+same `AMQP_HEADER` constant and `Conn.read_frame` parser that reports
+`amqp-header`/`amqp-open` in AC9 and AC11. The peer observes the connection end
+after the caller's program completes and its executor stops (see Limits).
 
-**A Flow naming the peer's receiver endpoint requires a numeric
-delivery-count.**
+### AC11
 
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
+**A no-handler client sends the AMQP header first and no SASL event.**
 
-**Given:** `peer.py amqp-flow-missing-delivery-count` completes valid setup and
-sends a handle-20 Flow with all four mandatory session fields
-(`next-incoming-id=0`, `incoming-window=64`, `next-outgoing-id=0`,
-`outgoing-window=64`), `link-credit=8`, and `delivery-count` unset.
+**Actor:** a compiled `AmqpLeanIn.Client` caller with `Options.sasl := none`.
 
-**When:** the caller calls `connect`.
+**Given:** `peer.py amqp-no-sasl` reports the first client application bytes
+and the ordered event trace.
 
-**Then:** `connect` returns exactly `protocol(invalid-field, malformed)` and no
-client. A returned client is the assertion's failure: the peer's count is
-required, not substituted from the client's local delivery count.
+**When:** the caller connects, sends `MSG_A`, receives `MSG_B` and closes.
 
-### C2d
+**Then:** the first application bytes equal `AMQP\x00\x01\x00\x00`; the trace
+is exactly `amqp-header, amqp-open` with zero SASL events; the exchange binds
+Transfer and received fields as in AC1; and `close` succeeds.
 
-**A present peer link-credit value must be numeric.**
+### AC12
 
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
+**A malformed peer Flow matrix is refused with exact typed errors beside a valid control.**
 
-**Given:** `peer.py amqp-flow-string-credit` completes valid setup and sends a
-handle-20 Flow with all four mandatory session fields, `delivery-count=0`, and a
-present `link-credit` encoded as the AMQP string `"8"`.
+**Actor:** a compiled `AmqpLeanIn.Client` caller connecting once per exchange.
 
-**When:** the caller calls `connect`.
+**Given:** `peer.py amqp-flow-matrix` serves sequential loopback exchanges on
+one listener, each with valid Open/Begin/Attaches and then one Flow variant.
 
-**Then:** `connect` returns exactly `protocol(invalid-field, malformed)` and no
-client. A framing-level malformed refusal or a returned client is the
-assertion's failure. An absent or null `link-credit` is a different case — no
-credit update — and is not this scenario.
+**When:** the caller connects for each of ten defect variants: missing
+`next-incoming-id`, missing `next-outgoing-id`, missing `incoming-window`,
+missing `outgoing-window`, string `next-outgoing-id` `"64"`, string handle
+`"20"`, numeric handle 99, handle unset with link fields set, receiver-route
+missing `delivery-count`, and receiver-route string `link-credit` `"8"`; then
+the caller connects to a valid control Flow with all session fields numeric,
+`delivery-count=0`, `link-credit=8`, and closes.
 
-### C2e
+**Then:** each exchange's exact peer report is required before its result is
+judged. The unknown-handle variant returns
+`.protocol (amqp:session:unattached-handle, "illegalState", message)`; the
+other nine defect variants return
+`.protocol (amqp:invalid-field, "malformed", message)` and no client. The
+control returns a client and `close` succeeds. Each variant is asserted
+separately and remaining variants still run after a failure.
 
-**A missing or nonnumeric mandatory session-window field on the peer's Begin or
-Flow is refused as an invalid field, and every variant is asserted separately.**
+### AC13
 
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
+**A missing Begin `next-outgoing-id` is refused and a valid Begin initializes the receiver Flow.**
 
-**Given:** `peer.py amqp-session-field-matrix` listens once and serves seven
-consecutive TLS exchanges on that port. In the first six it completes valid
-Open/Begin/Attach setup and sends a handle-20 receiver Flow with
-`next-incoming-id=0`, `delivery-count=0`, `link-credit=8`, and numeric session
-windows, except that exactly one of `next-outgoing-id`, `incoming-window`, and
-`outgoing-window` is wrong: each is left unset in one exchange and encoded as
-the AMQP string `"64"` in another. In the seventh it answers the caller's Begin
-with an otherwise valid Begin whose `next-outgoing-id` is unset and whose
-windows are numeric.
+**Actor:** a compiled `AmqpLeanIn.Client` caller connecting once per exchange.
 
-**When:** the caller invokes `connect("127.0.0.1", port, { caFile := ... })`
-seven times, once per exchange, each against the same peer port.
+**Given:** `peer.py amqp-begin-matrix` serves two sequential exchanges; the
+first answers the caller's Begin with `next-outgoing-id` unset, and the second
+sends numeric `next-outgoing-id=7`, `incoming-window=64`, `outgoing-window=64`
+and completes setup.
 
-**Then:** every call returns exactly `protocol(invalid-field, malformed)` and no
-client. The caller first requires that exchange's exact peer report line — its
-performative, the one wrong field, and whether it was unset or the string
-`"64"` — then checks that exchange's `connect` result, so each of the seven
-assertions is reached and reported on its own line. A report naming a different
-field or marker is that exchange's setup failure, not its assertion. A returned
-client, a framing-error refusal, or any other condition is that exchange's
-assertion failure. If the peer does not report an exchange, that exchange is a
-setup failure on its own line; the remaining exchanges still run.
-
-Run it with `A1_CASE=C2e` through the focused command above.
-
-### C2f
-
-**A Flow whose handle does not name a retained peer route is refused with the
-route's own typed error, and a valid handle-less session Flow updates the
-session window a later send obeys.**
-
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
-
-**Given:** `peer.py amqp-flow-handle-routing` listens once and serves four
-consecutive TLS exchanges. In each of the first three it completes otherwise
-valid Open/Begin/Attach setup and sends one Flow whose mandatory session fields
-are valid (`next-incoming-id=0`, `incoming-window=64`, `next-outgoing-id=0`,
-`outgoing-window=64`) and which differs only in its handle: an unknown numeric
-handle `99`, an AMQP string `"20"`, or no handle at all with `delivery-count=0`
-and `link-credit=8` set. Each such Flow is followed by a valid handle-20 Flow
-with `delivery-count=0` and `link-credit=8`. In the fourth it grants positive
-sender credit, parses the caller's control Transfer, and then sends a handle-less
-Flow with `next-incoming-id=1`, `incoming-window=0`, `next-outgoing-id=0`,
-`outgoing-window=64`, and every link field unset, followed by a distinct inbound
-barrier; after the caller's `REOPEN` line it sends a valid handle-20 Flow with
-`next-incoming-id=1`, `incoming-window=64`, `next-outgoing-id=1`,
-`outgoing-window=64`, `delivery-count=1`, and `link-credit=8`, followed by a
-second barrier.
-
-**When:** the caller connects once per routing exchange, requires that
-exchange's exact `FLOW_SENT` report for the malformed Flow and then its exact
-`CREDIT_FLOW_SENT` report for the following valid Flow before inspecting the
-`connect` result. In the fourth it connects, sends `A1:C2f:control` and requires
-the peer's parsed Transfer, receives the first barrier, calls public `send` with
-`A1:C2f:blocked`, releases the peer, receives the second barrier, and sends
-`A1:C2f:after-reopen`.
+**When:** the caller connects on both exchanges, reads the peer-parsed Begin
+and receiver Flow, and closes the second client.
 
 **Then:** the first `connect` returns exactly
-`protocol(amqp:session:unattached-handle, illegalState)`, the second and third
-exactly `protocol(invalid-field, malformed)`, and none returns a client. Each
-routing exchange is asserted and reported on its own line; a peer report naming
-a different handle, value, or type is that exchange's setup failure, and the
-remaining exchanges still run. In the positive control the refused `send`
-returns exactly `protocol(illegal-state, limit)` and the peer's report of
-exactly the next Transfer carries `A1:C2f:after-reopen` and that send's returned
-delivery-number. The observed control-then-after-reopen Transfer sequence is
-the same-detector affirmative control showing the refused send wrote no
-Transfer; no elapsed time is read. A missing or unparseable peer report is a
-setup failure that never reached the assertion. Run it with `A1_CASE=C2f`.
+`.protocol (amqp:invalid-field, "malformed", message)` and no client. The
+second returns a client, and the peer-parsed client receiver Flow's
+`next-incoming-id` equals the peer-parsed Begin `next-outgoing-id` (= 7), with
+both operands taken from the peer reports; `close` succeeds.
 
-### C3
+### AC14
 
-**Two sequential sends are accounted exactly, an unsettled accepted disposition
-records ID 0's outcome without settling it, and a later settled disposition moves
-ID 0 to settled while retaining that outcome.**
+**Malformed peer dispositions are refused before a barrier and a valid disposition is accepted.**
 
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
+**Actor:** a compiled `AmqpLeanIn.Client` caller.
 
-**Given:** `peer.py amqp-outcome-settlement` completes positive-credit setup,
-reads the two Transfers the caller sends, and reports each parsed `OUTBOUND`
-line with its delivery-number and four-octet tag. The caller's first message
-carries `A1:C3:first` and the second `A1:C3:second`. The peer holds two distinct
-barrier deliveries, `A1:C3:barrier-1` and `A1:C3:barrier-2`.
+**Given:** `peer.py amqp-disposition-matrix` serves a fresh loopback connection
+per variant plus a valid control exchange.
 
-**When:** the caller sends both messages, binds each peer-parsed delivery-number
-and tag to the id `send` returned and to the big-endian four-octet tag derived
-from that id, then calls public `drain`. It tells the peer to continue over the
-piped control line; the peer sends a receiver-role disposition with
-`first=last=0`, `settled=false`, and the declared `accepted` state — descriptor
-36 wrapping an empty list — followed by barrier 1. The caller calls `receive` and
-then `accounting`. It then tells the peer to settle; the peer sends a
-receiver-role disposition `first=last=0`, `settled=true`, with no state, followed
-by barrier 2. The caller calls `receive` and finally `close`.
+**When:** after the caller signals each malformed variant, the peer sends one
+defective disposition and a distinct barrier delivery: receiver-role
+`first=1,last=0`; unset role; unset `first`; and `last` encoded as string
+`"0"`. In the control the caller sends `MSG_A`, the peer returns a valid
+settled accepted disposition for the returned id and a barrier delivery, and
+the caller receives and closes.
 
-**Then:** `drain` reports exactly two outstanding records — ID 0 with tag
-`00000000` and no outcome, ID 1 with tag `00000001` and no outcome — and no
-settled record. The peer's first `DISPOSITION_SENT` line reports role
-`receiver`, range `0..0`, `settled=False`, and the accepted-state marker; the
-caller binds that range to its returned ID 0 and that marker to the value it
-decoded from the wire. After `receive`, `accounting` reports both deliveries
-outstanding, ID 0 with exactly
-`some (.described (.ulong 36) (.list []))` and ID 1 with no outcome. The peer's
-second `DISPOSITION_SENT` line reports role `receiver`, range `0..0`,
-`settled=True`, and no state. The `Accounting` that `close` returns has ID 0
-settled and retaining the accepted state, and ID 1 outstanding without one; each
-entry's delivery-number, exact tag, and outcome are compared as a structure, not
-by token presence. A peer that reports a different id, tag, role, range, or
-state is the assertion's failure; a connect, send, or barrier failure is a setup
-failure. Run it with `A1_CASE=C3`.
+**Then:** the first variant's `receive` returns exactly
+`.protocol (amqp:invalid-field, "malformed", message)` and no barrier; the
+other three return exactly
+`.protocol (amqp:connection:framing-error, "malformed", message)` and no
+barrier. In the control, `receive` returns the peer-reported barrier payload
+with matching delivery fields, and `close` reports the sent entry settled with
+the peer tag and the Value decoded from the peer state marker. Each variant is
+asserted separately.
 
-### C3a
+### AC15
 
-**A disposition whose inclusive range runs from 1 to 0 is refused as an invalid
-field, so the barrier delivery behind it is never returned.**
+**A fatal inbound frame failure is retained through close.**
 
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
+**Actor:** a compiled `AmqpLeanIn.Client` caller.
 
-**Given:** `peer.py amqp-reverse-range` completes positive-credit setup and reads
-two Transfers. After the caller's control line it sends a receiver-role
-disposition with `first=1`, `last=0`, `settled=true`, and no state, then one
-valid barrier Transfer carrying `A1:C3a:barrier`.
+**Given:** `peer.py amqp-fatal-handle` completes positive setup, then on the
+`FATAL` control sends one channel-0 Transfer naming unknown handle 99 with
+fixed data.
 
-**When:** the caller sends two messages, releases the peer, requires its
-`DISPOSITION_SENT` line to report `receiver 1..0 True` with no state, then calls
-public `receive`.
-
-**Then:** `receive` returns exactly `protocol(invalid-field, malformed)` before
-any range is applied. A returned message — the barrier — is the assertion's
-failure, as is any other typed condition. A connect failure, a send failure, or a
-peer report of a different disposition is a setup failure. Run it with
-`A1_CASE=C3a`.
-
-### C4
-
-**After a fatal inbound frame, public close tears the channel down so the peer
-sees EOF, reports the original typed failure, and a later accounting reports the
-terminal close.**
-
-**Actor:** a Lean caller of `AmqpLeanIn.Client`.
-
-**Given:** `peer.py amqp-fatal-handle` completes positive-credit setup. After the
-caller's control line it sends one channel-0 Transfer naming the peer handle
-`99`, which no attached sender endpoint holds, and then reads the connection to
-its end.
-
-**When:** the caller requires the peer's `FATAL_SENT handle=99` report, calls
-public `receive`, then public `close`, then public `accounting`.
+**When:** after `connect`, the caller signals `FATAL`, calls `receive`, checks
+the peer still sees the connection open before close, calls `close`, signals
+`AFTER_CLOSE`, and calls `accounting`.
 
 **Then:** `receive` returns exactly
-`protocol(amqp:session:unattached-handle, illegalState)` — the
-`unattached-handle` session error the driver's inbound route reports with reason
-class `illegalState`. `close` returns the complete stored error — the same
-condition, reason class, and diagnostic message — the original stored failure
-rather than a cleanup failure. The peer's bounded read reports exactly
-`TEARDOWN eof`, observed only after the channel is closed through the writer; a
-`TEARDOWN closed` or a missing report is the assertion's failure, not a setup
-failure. `accounting` then returns exactly `Error.closed`. A delivered message,
-another typed condition, or a client returned by `receive` is the assertion's
-failure; a connect failure is a setup failure. Run it with `A1_CASE=C4`.
+`.protocol (amqp:session:unattached-handle, "illegalState", message)`.
+`close` returns the same stored error with the same condition, reason class
+and exact message; the peer's bounded read reports the connection end after
+the caller's program completes and its executor stops (see Limits), and never
+a timeout. `accounting` after close returns exactly `Error.closed`.
+
+### AC16
+
+**A peer disposition retains its outcome while unsettled and moves it to settled without loss.**
+
+**Actor:** a compiled `AmqpLeanIn.Client` caller.
+
+**Given:** `peer.py amqp-outcome-settlement` parses two Transfers, then sends
+an unsettled accepted disposition for delivery 0 followed by barrier 1, and
+later a settled disposition for delivery 0 with no state followed by barrier 2.
+
+**When:** the caller sends `MSG_A` and `MSG_B`, calls `drain`, releases the
+first peer phase, calls `receive` and `accounting`, releases the second phase,
+calls `receive` and finally `close`.
+
+**Then:** `drain` returns exactly ids 0 and 1 outstanding sorted, with tags
+`00000000` and `00000001`, epoch 6, and no outcomes. After the unsettled
+disposition and barrier 1, `accounting` still has both entries outstanding,
+id 0 carrying the Value decoded from the peer-reported accepted marker and id
+1 none. After the settled disposition and barrier 2, `close` reports id 0 in
+`settled` with tag `00000000` and the retained accepted outcome, and id 1 in
+`outstanding` with tag `00000001` and no outcome. Both barriers equal their
+peer-reported payloads.
+
+### AC17
+
+**An exhausted session window refuses a send and a handle-less Flow reopen admits the next send.**
+
+**Actor:** a compiled `AmqpLeanIn.Client` caller.
+
+**Given:** `peer.py amqp-window-reopen` completes setup with sender credit 8
+and a Flow whose session `incoming-window=0`, then sends barrier `D1`; on the
+`REOPEN` control it sends a handle-less session Flow with
+`incoming-window=64`, `next-incoming-id=1` and no link fields, then barrier
+`D2`.
+
+**When:** the caller connects, receives `D1`, sends `MSG_A`, signals `REOPEN`,
+receives `D2`, sends `MSG_B`, closes, and the peer reports its final Transfer
+count.
+
+**Then:** `receive` returns `D1` matching the peer report; the send of `MSG_A`
+returns exactly `.protocol (amqp:illegal-state, "limit", message)` and the
+peer's transfer list has no Transfer for it. The handle-less Flow is accepted,
+`receive` returns `D2` matching the peer report, and the send of `MSG_B`
+returns an id whose Big-endian tag, format 0, Data payload `MSG_B` and no
+non-Data section match the peer's one parsed Transfer; `close` succeeds. The
+final peer Transfer count is 1.
+
+### AC18
+
+**Drain stops sends while receiver drain is idempotent and the receiver keeps receiving.**
+
+**Actor:** a compiled `AmqpLeanIn.Client` caller in auto-settle mode with
+epoch 8.
+
+**Given:** `peer.py amqp-drain` parses the initial receiver Flow, grants
+sender credit, parses the first Transfer and withholds delivery `MSG_D` until
+`RELEASE`.
+
+**When:** the caller connects, sends `MSG_A`, calls `drainReceiver` twice,
+sends a second message after `drain`, calls `drain`, releases the peer,
+receives `MSG_D`, and closes; the peer answers `CHECK` controls.
+
+**Then:** the peer-parsed drain Flow has the same handle as the initial
+receiver Flow, drain flag true, delivery-count equal to the peer sender
+initial-delivery-count plus received deliveries (0), and link-credit 8; the
+second `drainReceiver` returns ok and writes no new frame or second drain Flow.
+`drain` returns an Accounting with `settled` and `receivedUnsettled` empty and
+the sent entry id 0/tag `00000000`/epoch 8/outcome none outstanding, no
+invented settlement; the subsequent `send` returns exactly
+`Error.closed` and the peer parses no Transfer for it (Transfer count stays 1).
+After the release, `receive` returns `MSG_D` matching the peer report and the
+peer parses its auto-settle disposition; `close` preserves epoch 8 and the
+outstanding sent entry.
+
+### AC19
+
+**A connect budget expires as typed `deadline` under an injected `HarnessClock`.**
+
+**Actor:** a compiled `AmqpLeanIn.Client` caller with
+`Options.clock = HarnessClock.clock` and `Options.timeout = 1000 ms`.
+
+**Given:** `peer.py amqp-withhold-handshake` completes TLS, reads the eight
+client AMQP header octets, reports `HEADER_RECEIVED`, then withholds its own
+protocol header and Open.
+
+**When:** the caller starts `connect`, waits for the peer header report,
+advances the injected virtual clock past the budget, and awaits the result.
+
+**Then:** `connect` returns exactly `.error (.transport .deadline)` matched
+structurally and no client. The peer header report is the setup input that
+shows the handshake read was reached; the peer's connection-end report is
+observed after the caller's program completes and its executor stops (see
+Limits), and no elapsed time is asserted.
+
+### AC20
+
+**A stop resolved during the handshake wait returns typed `cancelled` and sends no Open.**
+
+**Actor:** a compiled `AmqpLeanIn.Client` caller with an unresolved stop task
+and a `HarnessClock`.
+
+**Given:** `peer.py amqp-withhold-handshake` reports the client's AMQP header
+and withholds its own protocol header and Open.
+
+**When:** the caller starts `connect`, waits for the peer header report,
+resolves the stop task once the read has parked on the stop observer, and
+awaits the result.
+
+**Then:** `connect` returns exactly `.error (.transport .cancelled)` matched
+structurally and no client. The peer trace contains the client header and zero
+AMQP Open bytes after the stop, with zero extra application octets, and the
+peer observes the connection end/teardown after the caller's program completes
+and its executor stops (see Limits). No elapsed time is asserted and the
+timeout is not the cause.

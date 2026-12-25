@@ -61,11 +61,13 @@ proved is the point of that track's record.
   not the proof tree, is unproved, and is planned and evidenced in `ROADMAP.md`; it is not part
   of the specification and not covered by the endpoint conformance proof.
 - `packages/amqp-leanin/` — the LeanIn adapter package, being reshaped onto LeanIn v0.34.0
-  and `sc_tls` v0.9.0 (`RECORD/LeanIn034Reshape.md`): it currently holds the pinned
-  `connectPinned`/`PinnedConn` echo scaffold and the pinned TLS byte carrier over sc_tls
-  sessions (`AmqpLeanIn.Channel`, `AmqpLeanIn.Error`); A1, A2, S2 and S1 add the
-  owner-lane client driver, SASL PLAIN credentials, the supervisor and the service host.
-  It is unproved IO code, a separate Lake package, and not part of the root `lake build`.
+  and `sc_tls` v0.9.0 (`RECORD/LeanIn034Reshape.md`): it holds the pinned
+  `connectPinned`/`PinnedConn` echo scaffold, the pinned TLS byte carrier over sc_tls
+  sessions (`AmqpLeanIn.Channel`, `AmqpLeanIn.Error`), and the owner-lane client driver
+  (`AmqpLeanIn.Client`, `AmqpLeanIn.Driver`) with its behavior contract under
+  `tests/client/`; SASL PLAIN credentials, the supervisor and the service host are added
+  by later items. It is unproved IO code, a separate Lake package, and not part of the
+  root `lake build`.
 - `scripts/` — generators, the ledger, the fetch/verify script, the endpoint drivers, and
   `loopback/`'s two-process transport evidence and shim.
 - `tests/contracts/` — the observable contracts; `fixtures/` holds planted
