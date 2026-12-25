@@ -315,11 +315,15 @@ env -u LD_LIBRARY_PATH ../../../../lean/.lake/amqp-leanin/build/bin/amqp-leanin-
 '
 ```
 
-Use another `AUTH1`–`AUTH8` identifier for the other scenarios. Exit status 0
+For each other scenario, use the command and environment settings shown in
+`tests/auth/auth-contract.md`: AUTH2–AUTH4 and AUTH6 need
+`AMQP_LEANIN_POLICY_NAME` and `AMQP_LEANIN_POLICY_KEY` set, while AUTH1 and
+AUTH8 run with both unset. Exit status 0
 means the scenario's assertion holds, 1 means its own assertion failed, and 2
 means a setup failure that never reached the assertion. AUTH5 runs one process
-per environment row, with rows `R1`–`R9` selected by the `A2_AUTH_ROW`
-environment variable; AUTH7 also checks a parent-shell capture of combined
+per environment row, with rows `R1`–`R9` set as shown in the contract page and
+selected by the `A2_AUTH_ROW` environment variable; AUTH7 also checks a
+parent-shell capture of combined
 stdout and stderr against the sentinel key. The scenarios cover credential
 loading and the PLAIN message as observed at the peer, inline ordering after
 verified TLS and before AMQP open, challenge refusal, the four non-ok
