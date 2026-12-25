@@ -380,6 +380,34 @@ vectors.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#proposal",
+      "reason": "A1's precompiled package library imports the root Client engines, so Lake builds the Client library's shared facet; the root lakefile's Client glob also includes Client/Test/*, whose seven entry points define main and fail the shared link. A1 therefore needs a narrow edit to lean/lakefile.lean splitting Client/Test/* into their own default-target library while keeping the root build and client tests unchanged.",
+      "changes": [
+        {
+          "item": "A1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/amqp-leanin/AmqpLeanIn/Client.lean",
+            "packages/amqp-leanin/AmqpLeanIn/Driver.lean",
+            "packages/amqp-leanin/tests/client",
+            "packages/amqp-leanin/lakefile.lean",
+            "packages/amqp-leanin/README.md"
+          ],
+          "to": [
+            "packages/amqp-leanin/AmqpLeanIn/Client.lean",
+            "packages/amqp-leanin/AmqpLeanIn/Driver.lean",
+            "packages/amqp-leanin/tests/client",
+            "packages/amqp-leanin/lakefile.lean",
+            "packages/amqp-leanin/README.md",
+            "lean/lakefile.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/amqp-servicebus",
@@ -851,7 +879,8 @@ vectors.
         "packages/amqp-leanin/AmqpLeanIn/Driver.lean",
         "packages/amqp-leanin/tests/client",
         "packages/amqp-leanin/lakefile.lean",
-        "packages/amqp-leanin/README.md"
+        "packages/amqp-leanin/README.md",
+        "lean/lakefile.lean"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
@@ -1180,4 +1209,4 @@ A conversation with the live leanin, sc-http-lean, and nats-lean sessions on 202
 
 A spike on 2026-12-25 then built and measured that shape on public LeanIn v0.34.0 / `sc_tls` v0.9.0 APIs (`RECORD/LeanIn034Spike.md`): one owner-lane connection loop reached 25 µs p50 loopback ping-pong and ~40–44 MB/s on one connection (50k frames, window 64), parked completely when idle (one turn, zero CPU ticks over 500 ms), pumped TLS with truncation distinguished from `close_notify`, and a bounded `Mpsc` handler handoff cost ~+16 µs p50 / +20 µs average over inline handling. The spike also recorded the build facts a downstream package needs (`precompileModules`, explicit `leanin-core` `require`, link arguments, `main` at the root namespace) and the open policy choices (TLS duplex serialisation, `servePinned` versus `Runtime.runFresh`).
 
-The reshape plan is `RECORD/LeanIn034Reshape.md`, and the DAG's amendment revision 4 records the revised F1/F2/A1/A2/S2/S1 items. Revision 5 shares `packages/amqp-leanin/lakefile.lean` and `packages/amqp-leanin/README.md` across F2, A1, A2, S2 and S1: each slice extends the package's library glob or targets and updates its pins and API surface, so those two paths are an advisory shared surface rather than F1's alone. It runs as ordered slices, each landing its own evidence: slice 0 (revised F1) pins LeanIn v0.34.0 (`49e73fd5...`) and `sc_tls` v0.9.0 (`d6496a88...`), updates the flake, provisioning, `lakefile.lean` (`precompileModules`, `leanin-core`, link arguments) and gate, removes the superseded 0.10.1 modules, and replaces the echo smoke with a `connectPinned`/`PinnedConn` loopback echo; then F2 (pinned TLS carrier over `sc_tls` sessions), A1 (owner-lane client driver), A2 (SASL PLAIN credentials inline on the owner lane before the AMQP open), S2 (supervisor over `connectPinned` episodes), and S1 (service host over owner-lane source machines with bounded `Mpsc` handler handoff). Each slice's tests and contracts are re-pinned for the new mechanism, the spike's four measurements become package bench baselines, and an upstream limitation in our own Scidonia dependencies (LeanIn, sc-tls-lean, sc-http-lean, leanin-nats) is raised with the owning repository rather than worked around locally. `wi/s1` is retired as a delivery branch and kept frozen as reference until its deferred-settlement, drain-flow and close-contract evidence is harvested into the new S1.
+The reshape plan is `RECORD/LeanIn034Reshape.md`, and the DAG's amendment revision 4 records the revised F1/F2/A1/A2/S2/S1 items. Revision 5 shares `packages/amqp-leanin/lakefile.lean` and `packages/amqp-leanin/README.md` across F2, A1, A2, S2 and S1: each slice extends the package's library glob or targets and updates its pins and API surface, so those two paths are an advisory shared surface rather than F1's alone. Revision 6 grants A1 a narrow edit to `lean/lakefile.lean` splitting `Client/Test/*` (whose entry points define `main`) out of the root `Client` library into their own default-target `ClientTest` library, so `Client` is a linkable shared facet for the precompiled adapter while the root build and client tests are unchanged. It runs as ordered slices, each landing its own evidence: slice 0 (revised F1) pins LeanIn v0.34.0 (`49e73fd5...`) and `sc_tls` v0.9.0 (`d6496a88...`), updates the flake, provisioning, `lakefile.lean` (`precompileModules`, `leanin-core`, link arguments) and gate, removes the superseded 0.10.1 modules, and replaces the echo smoke with a `connectPinned`/`PinnedConn` loopback echo; then F2 (pinned TLS carrier over `sc_tls` sessions), A1 (owner-lane client driver), A2 (SASL PLAIN credentials inline on the owner lane before the AMQP open), S2 (supervisor over `connectPinned` episodes), and S1 (service host over owner-lane source machines with bounded `Mpsc` handler handoff). Each slice's tests and contracts are re-pinned for the new mechanism, the spike's four measurements become package bench baselines, and an upstream limitation in our own Scidonia dependencies (LeanIn, sc-tls-lean, sc-http-lean, leanin-nats) is raised with the owning repository rather than worked around locally. `wi/s1` is retired as a delivery branch and kept frozen as reference until its deferred-settlement, drain-flow and close-contract evidence is harvested into the new S1.
