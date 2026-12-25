@@ -27,6 +27,10 @@ Reports:
   CLOSE_RECEIVED conn=<n> dispositions=<n> flows=<n>
                                     the per-connection counts when a client Close
                                     is parsed; conn is its CONNECT number
+  RESET_DONE conn=<n> dispositions=<n> flows=<n>
+                                    the per-connection counts when RESET drops
+                                    the active connection; conn is its CONNECT
+                                    number
   STATS attempts=<n> conns=<n> dispositions=<n> flows=<n>
                                     the run totals in reply to PROBE
 
@@ -36,12 +40,16 @@ Commands read from standard input, one per line:
                                     write one unsettled inbound delivery on the
                                     session and report INBOUND
   PROBE                             report the current counters as STATS
+  RESET                             drop the active connection and report
+                                    RESET_DONE with its parsed counts
 
 Modes, selected by the first argument:
 
   sv13    one session for the receiver credit window replenishment scenario
   sv13b   sequential sessions for a positive-control receiver and the receiver
           credit window bound scenario
+  sv11    sequential sessions for the supervisor drainReceiver retention
+          scenario; RESET drops the first session so the caller reconnects
 """
 
 import importlib.util
@@ -50,6 +58,7 @@ import queue
 import select
 import socket
 import ssl
+import struct
 import sys
 import threading
 
@@ -205,6 +214,8 @@ class Peer:
                 self.commands.put(("SEND", (delivery_id, payload)))
             elif name == "PROBE" and len(parts) == 1:
                 self.commands.put(("PROBE", None))
+            elif name == "RESET" and len(parts) == 1:
+                self.commands.put(("RESET", None))
             else:
                 note(f"ERROR unknown command {line.strip()}")
 
@@ -334,6 +345,47 @@ class Peer:
              f"last={shown(last)} settled={settled_text} state={state}")
         counters.disposition_parsed()
 
+    def _reset(self, stream):
+        try:
+            stream.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        except OSError:
+            pass
+        close_quietly(stream)
+
+    def _observe_frame(self, conn, conn_id, fr, counters):
+        performative = fr["name"]
+        if performative == "flow":
+            self._report_flow(conn, fr, counters)
+        elif performative == "disposition":
+            self._report_disposition(conn, fr, counters)
+        elif performative == "transfer":
+            A1.report_transfer(conn, fr)
+        elif performative == "close":
+            dispositions, flows = counters.snapshot()
+            note(f"CLOSE_RECEIVED conn={conn_id} "
+                 f"dispositions={dispositions} flows={flows}")
+            return True
+        return False
+
+    def _drain_available(self, conn, conn_id, counters):
+        # Parse frames already flushed to the socket before a RESET drops the
+        # connection, so the reported per-connection counts cover every Flow
+        # and Disposition the client wrote before issuing RESET.
+        while True:
+            try:
+                if conn.stream.pending() or select.select(
+                        [conn.stream], [], [], 0)[0]:
+                    fr = conn.read_frame()
+                else:
+                    break
+            except (ssl.SSLError, OSError, ValueError):
+                break
+            if fr is None:
+                break
+            if self._observe_frame(conn, conn_id, fr, counters):
+                break
+
     def _serve(self, conn, conn_id, counters):
         stream = conn.stream
         while True:
@@ -352,25 +404,19 @@ class Peer:
                         self.counters.snapshot()
                     note(f"STATS attempts={attempts} conns={conns} "
                          f"dispositions={dispositions} flows={flows}")
+                elif name == "RESET":
+                    self._drain_available(conn, conn_id, counters)
+                    dispositions, flows = counters.snapshot()
+                    self._reset(stream)
+                    note(f"RESET_DONE conn={conn_id} "
+                         f"dispositions={dispositions} flows={flows}")
+                    return
                 continue
-            fr = value
-            performative = fr["name"]
-            if performative == "flow":
-                self._report_flow(conn, fr, counters)
-            elif performative == "disposition":
-                self._report_disposition(conn, fr, counters)
-            elif performative == "transfer":
-                A1.report_transfer(conn, fr)
-            elif performative == "close":
-                dispositions, flows = counters.snapshot()
-                note(f"CLOSE_RECEIVED conn={conn_id} "
-                     f"dispositions={dispositions} flows={flows}")
+            if self._observe_frame(conn, conn_id, value, counters):
                 return
-            elif performative in ("detach", "end"):
-                continue
 
 
-MODES = ("sv13", "sv13b")
+MODES = ("sv13", "sv13b", "sv11")
 
 
 def main(argv):

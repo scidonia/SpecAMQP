@@ -17,9 +17,15 @@ The public surface is `Supervisor`, an opaque keyed handle; `Delivery`, an
 opaque keyed handle retaining its origin epoch, delivery id, exact delivery
 tag, origin client, and origin root; the typed `Error`; and the operation set
 `connect`, `send`, `receive`, `receiveDeferred`, `accept`, `release`, `reject`,
-`accounting`, `linkDetached`, and `close`. All connection, client, clock, and
-state mutation stays inside the owner-lane root; public callers reach it only
-through the mutex-guarded event queue and wake join of `Control`.
+`drainReceiver`, `accounting`, `linkDetached`, and `close`. All connection,
+client, clock, and state mutation stays inside the owner-lane root; public
+callers reach it only through the mutex-guarded event queue and wake join of
+`Control`.
+
+`drainReceiver` records a retained drain intent on the root: attached, it
+delegates to the current epoch's idempotent `Client.drainReceiver`; reconnecting,
+it resolves and retains the intent so the replacement epoch drains immediately
+after attaching and before its deferred pump starts.
 
 On loss the pure policy marks both retained links detached and moves the lost
 epoch's unsettled sent and received entries into `linkDetached`, retaining
@@ -62,7 +68,8 @@ deriving Repr, BEq
 
 /-- Options for one supervised connection. The clock is the injected harness clock the
 retry deadlines are scheduled on; the supervisor owns close and recovery, so no connect
-budget or stop is passed to the client episodes. -/
+budget or stop is passed to the client episodes. The client's additive receiver credit
+window and close-notify options are passed through to every connection epoch. -/
 structure Options where
   /-- The harness clock the retry deadlines are scheduled on. -/
   clock : LeanIn.Runtime.HarnessClock
@@ -74,6 +81,10 @@ structure Options where
   receiveMode : AmqpLeanIn.Client.ReceiveMode := .autoSettle
   /-- Writer batch threshold in octets; 0 flushes every append. -/
   writeBatchBytes : Nat := 16384
+  /-- Receiver link credit window; `none` grants the fixed credit grant once. -/
+  receiverCreditWindow : Option Nat := none
+  /-- Emit a clean TLS `close_notify` after the AMQP Close is flushed. -/
+  closeNotify : Bool := false
 
 /-- The key a deferred delivery's representation is held behind. -/
 private inductive DeliveryKey where
@@ -241,6 +252,7 @@ private inductive Command where
       (reply : LeanIn.Task.Join (Except Error Unit))
   | accounting (reply : LeanIn.Task.Join (Except Error Accounting))
   | linkDetached (delivery : Delivery) (reply : LeanIn.Task.Join (Except Error Bool))
+  | drainReceiver (reply : LeanIn.Task.Join (Except Error Unit))
   | close (reply : LeanIn.Task.Join (Except Error Accounting))
 
 /-- What the root observes, in arrival order. -/
@@ -278,6 +290,7 @@ private def resolveCommandFailureIO (push : LeanIn.Task.Item → BaseIO Unit) :
   | .settle _ _ reply, e => resolveJoinIO push reply (.error e)
   | .accounting reply, e => resolveJoinIO push reply (.error e)
   | .linkDetached _ reply, e => resolveJoinIO push reply (.error e)
+  | .drainReceiver reply, e => resolveJoinIO push reply (.error e)
   | .close reply, e => resolveJoinIO push reply (.error e)
 
 private def resolveCommandTerminalIO (push : LeanIn.Task.Item → BaseIO Unit) :
@@ -383,6 +396,7 @@ private structure RootState where
   pumpGen : Nat
   pumpInFlight : Bool
   closing : Bool := false
+  drainRequested : Bool := false
 
 private def initialRootState (client : AmqpLeanIn.Client.Client) : RootState :=
   { ledger :=
@@ -400,7 +414,8 @@ private def initialRootState (client : AmqpLeanIn.Client.Client) : RootState :=
     receivedQueue := []
     deferredQueue := []
     pumpGen := 0
-    pumpInFlight := false }
+    pumpInFlight := false
+    drainRequested := false }
 
 private structure Root where
   control : Control
@@ -461,7 +476,9 @@ private def clientOptionsFor (clock : LeanIn.Runtime.HarnessClock) (opts : Optio
     sasl := opts.sasl
     receiveMode := .deferred
     epoch := epoch
-    writeBatchBytes := opts.writeBatchBytes }
+    writeBatchBytes := opts.writeBatchBytes
+    receiverCreditWindow := opts.receiverCreditWindow
+    closeNotify := opts.closeNotify }
 
 /-! ## Episode pump, loss, recovery, terminal -/
 
@@ -572,6 +589,44 @@ private partial def servicePendingSends (root : Root) : LeanIn.Runtime.Pinned Un
               handleTerminal root error
       | _, _ => pure ()
 
+/-- On an attached epoch, issue the retained drain intent before any deferred delivery is
+pumped. A drain failure follows the existing recovery policy: a transient failure loses the
+epoch and backs off, a terminal failure is retained; either way no undrained epoch pumps. -/
+private def attachDrain (root : Root) (client : AmqpLeanIn.Client.Client) :
+    LeanIn.Runtime.Pinned Bool := do
+  let state ← getState root
+  if !state.drainRequested then pure true
+  else
+    let res ← awaitClientResult (AmqpLeanIn.Client.drainReceiver client)
+    match res with
+    | .ok () => pure true
+    | .error error =>
+        if isTransient error then do
+          let current ← getState root
+          match current.attached with
+          | some (_, epoch) => handleLoss root client epoch
+          | none => pure ()
+          pure false
+        else do
+          handleTerminal root error
+          pure false
+
+/-- Finish publishing an attached epoch: issue any retained drain, service pending sends,
+and start the deferred pump only when the epoch remains attached and healthy. -/
+private def publishAttached (root : Root) : LeanIn.Runtime.Pinned Unit := do
+  let state ← getState root
+  match state.attached with
+  | some (client, _) =>
+      let drained ← attachDrain root client
+      if drained then do
+        servicePendingSends root
+        let after ← getState root
+        match after.attached, after.retainedFailure with
+        | some (client2, _), none => spawnPump root client2
+        | _, _ => pure ()
+      else pure ()
+  | none => pure ()
+
 private def attemptConnect {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (root : Root) : LeanIn.Runtime.Pinned Unit := do
   let state ← getState root
@@ -590,11 +645,7 @@ private def attemptConnect {cap : Nat} (e : LeanIn.Runtime.Executor cap)
         failures := 0
         timer := none
         pumpInFlight := false }
-      servicePendingSends root
-      let after ← getState root
-      match after.attached, after.retainedFailure with
-      | some (client2, _), none => spawnPump root client2
-      | _, _ => pure ()
+      publishAttached root
   | .error error =>
       if isTransient error then do
         let current ← getState root
@@ -880,6 +931,28 @@ private def handleCommand (root : Root) : Command → LeanIn.Runtime.Pinned Bool
       else
         resolveRoot root reply (.ok (state.ledger.detachedEpochs.contains detail.epoch))
       pure false
+  | .drainReceiver reply => do
+      let state ← getState root
+      match state.retainedFailure with
+      | some failure =>
+          resolveRoot root reply (.error (.client failure))
+          pure false
+      | none =>
+          if state.closing then
+            resolveRoot root reply (.error Error.closed)
+            pure false
+          else
+            setState root { state with drainRequested := true }
+            match state.attached with
+            | some (client, _) =>
+                let res ← awaitClientResult (AmqpLeanIn.Client.drainReceiver client)
+                match res with
+                | .ok () => resolveRoot root reply (.ok ())
+                | .error error => resolveRoot root reply (.error (.client error))
+                pure false
+            | none =>
+                resolveRoot root reply (.ok ())
+                pure false
   | .close reply => do
       handleClose root reply
       pure true
@@ -911,7 +984,9 @@ private def rootBody {cap : Nat} (e : LeanIn.Runtime.Executor cap) (root : Root)
     (do
       let state ← getState root
       match state.attached with
-      | some (client, _) => spawnPump root client
+      | some (client, _) =>
+          let drained ← attachDrain root client
+          if drained then spawnPump root client else pure ()
       | none => pure ()
       rootLoop e root)
     (fun ioErr => do
@@ -952,6 +1027,17 @@ private def submitOpen {α : Type} (control : Control)
   let terminal? ← ioE (enqueueImpl control (make reply))
   match terminal? with
   | some _ => throw Error.closed
+  | none => awaitReply reply
+
+private def submitDrainReceiver (control : Control) :
+    LeanIn.Task.EAsync Error Unit := do
+  let reply ← ioE (LeanIn.Task.Join.new (α := Except Error Unit))
+  let terminal? ← ioE (enqueueImpl control (.drainReceiver reply))
+  match terminal? with
+  | some outcome =>
+      match outcome with
+      | .ok _ => throw Error.closed
+      | .error error => throw error
   | none => awaitReply reply
 
 private def submitClose (control : Control) :
@@ -1036,6 +1122,14 @@ def linkDetached (supervisor : Supervisor) (delivery : Delivery) :
     LeanIn.Task.EAsync Error Bool :=
   submitOpen (supervisorControl supervisor)
     (fun reply => .linkDetached delivery reply)
+
+/-- Emit the receiver Flow with the AMQP `drain` flag and no new link credit on the
+current epoch, or record the intent and return immediately while reconnecting so the
+replacement epoch drains as soon as it attaches. Idempotent: repeated calls resolve
+`.ok` and emit no second drain Flow. -/
+def drainReceiver (supervisor : Supervisor) :
+    LeanIn.Task.EAsync Error Unit :=
+  submitDrainReceiver (supervisorControl supervisor)
 
 /-- Close the supervisor, cancelling any pending retry timer, closing the current client,
 and resolving pending operations. Idempotent; a second close returns the same outcome. -/

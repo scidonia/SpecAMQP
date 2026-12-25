@@ -5,6 +5,7 @@ import Tls
 import AmqpLeanIn.Channel
 import AmqpLeanIn.Error
 import AmqpLeanIn.Client
+import AmqpLeanIn.Supervisor
 
 /-!
 # Service behavior-contract driver
@@ -33,6 +34,11 @@ private abbrev ClientError := AmqpLeanIn.Client.Error
 private abbrev CMessage := AmqpLeanIn.Client.Message
 private abbrev COptions := AmqpLeanIn.Client.Options
 private abbrev CDelivery := AmqpLeanIn.Client.Delivery
+
+private abbrev SSupervisor := AmqpLeanIn.Supervisor.Supervisor
+private abbrev SError := AmqpLeanIn.Supervisor.Error
+private abbrev SOptions := AmqpLeanIn.Supervisor.Options
+private abbrev SDelivery := AmqpLeanIn.Supervisor.Delivery
 
 private instance : Inhabited (Runtime.Pinned α) :=
   ⟨Runtime.Pinned.fail default⟩
@@ -245,14 +251,21 @@ private structure CloseCounts where
   dispositions : Nat
   flows : Nat
 
-private def parseCloseReceivedLine (line : String) : Option CloseCounts :=
-  let kvs := kvsAfter "CLOSE_RECEIVED" line
+private def parseConnCounts (word : String) (line : String) :
+    Option CloseCounts :=
+  let kvs := kvsAfter word line
   match (kv? kvs "conn").bind String.toNat?,
       (kv? kvs "dispositions").bind String.toNat?,
       (kv? kvs "flows").bind String.toNat? with
   | some conn, some dispositions, some flows =>
       some { conn := conn, dispositions := dispositions, flows := flows }
   | _, _, _ => none
+
+private def parseCloseReceivedLine (line : String) : Option CloseCounts :=
+  parseConnCounts "CLOSE_RECEIVED" line
+
+private def parseResetDoneLine (line : String) : Option CloseCounts :=
+  parseConnCounts "RESET_DONE" line
 
 private inductive PeerEvent where
   | disposition (d : DispInfo)
@@ -512,6 +525,85 @@ private def connectOk (e : Exec) (addr : Std.Net.SocketAddress)
   let res ← capture (AmqpLeanIn.Client.connect e addr "localhost" opts)
   expectOk res what
 
+/-! ## Supervisor helpers for SV11 -/
+
+private def captureSup {α : Type} (a : LeanIn.Task.EAsync SError α) :
+    EA (Except SError α) :=
+  LeanIn.Task.EAsync.ofAsync a
+
+private def expectSupOk {α : Type} (res : Except SError α)
+    (what : String) : EA α :=
+  match res with
+  | .ok v => pure v
+  | .error err => failAssert s!"{what}: expected .ok, got {repr err}"
+
+private def supOptionsFor (hc : Runtime.HarnessClock) : SOptions :=
+  { clock := hc
+    caFile := some "../channel/fixtures/trusted-ca.pem"
+    receiveMode := .deferred
+    writeBatchBytes := 16384
+    receiverCreditWindow := some 2
+    closeNotify := false }
+
+private def connectSupervisor (e : Exec) (addr : Std.Net.SocketAddress)
+    (opts : SOptions) (what : String) : EA SSupervisor := do
+  let res ← captureSup (AmqpLeanIn.Supervisor.connect e addr "localhost" opts)
+  match res with
+  | .ok s => pure s
+  | .error err => failSetup s!"{what} failed: {repr err}"
+
+private partial def waitPendingIO (hc : Runtime.HarnessClock)
+    (pred : Nat → Bool) (ms : Nat) (what : String) : IO Nat := do
+  let deadline ← pure ((← IO.monoNanosNow) + ms * 1000000)
+  let rec go : IO Nat := do
+    let p ← Runtime.HarnessClock.pending hc
+    if pred p then pure p
+    else
+      let now ← IO.monoNanosNow
+      if now >= deadline then
+        throw (IO.userError s!"SETUP: timed out waiting for {what} (pending={p})")
+      else do
+        IO.sleep 2
+        go
+  go
+
+private def waitPending (hc : Runtime.HarnessClock) (pred : Nat → Bool)
+    (what : String) : EA Nat :=
+  ioTask (waitPendingIO hc pred 10000 what)
+
+private def advanceClock (hc : Runtime.HarnessClock) : EA Unit := do
+  let moved ← ioTask (Runtime.HarnessClock.advance hc)
+  requireSetup moved "SV11 HarnessClock.advance found no pending deadline"
+
+private def checkSupervisorDelivery (d : SDelivery) (expectedId : Nat)
+    (expectedTag : ByteArray) (expectedData : ByteArray) (epoch : Nat)
+    (what : String) : EA Unit := do
+  let gotId := AmqpLeanIn.Supervisor.Delivery.deliveryId d
+  let gotTag := AmqpLeanIn.Supervisor.Delivery.deliveryTag d
+  let gotEpoch := AmqpLeanIn.Supervisor.Delivery.epoch d
+  require (gotId == expectedId)
+    s!"{what}: delivery id {gotId} differs from {expectedId}"
+  require (gotTag == expectedTag.data)
+    s!"{what}: delivery tag differs from the peer-delivered tag"
+  require (gotEpoch == epoch)
+    s!"{what}: epoch {gotEpoch} differs from {epoch}"
+  match messageData? (AmqpLeanIn.Supervisor.Delivery.message d) with
+  | some data =>
+      require (data == expectedData)
+        s!"{what}: payload differs from the peer INBOUND payload"
+  | none => failAssert s!"{what}: delivery message is not one Data section"
+
+private def requireFlow (f : FlowInfo) (handle deliveryCount linkCredit : Nat)
+    (drain : Option Bool) (what : String) : EA Unit := do
+  require (f.handle == handle)
+    s!"{what}: Flow handle {f.handle} differs from receiver ATTACH handle {handle}"
+  require (f.deliveryCount == deliveryCount)
+    s!"{what}: Flow delivery-count {f.deliveryCount} differs from {deliveryCount}"
+  require (f.linkCredit == linkCredit)
+    s!"{what}: Flow link-credit {f.linkCredit} differs from {linkCredit}"
+  require (f.drain == drain)
+    s!"{what}: Flow drain flag {repr f.drain} differs from {repr drain}"
+
 /-! ## SV13 — client receiver credit window replenishes at settlement -/
 
 private def scenarioSV13 (e : Exec) (p : Peer) : EA Unit := do
@@ -677,6 +769,95 @@ private def scenarioSV13b (e : Exec) (p : Peer) : EA Unit := do
   require (closeCounts.flows == 1)
     s!"SV13b: peer parsed {closeCounts.flows} Flow(s) on the subject connection, expected only the initial Flow granting credit 2"
 
+/-! ## SV11 — supervisor drainReceiver is idempotent and retained across reattachment -/
+
+private def scenarioSV11 (e : Exec) (p : Peer) : EA Unit := do
+  let port ← peerPort p
+  let hc ← ioA Runtime.HarnessClock.new
+  let opts := supOptionsFor hc
+  let supervisor ← connectSupervisor e (Runtime.loopback port.toUInt16)
+    opts "SV11 connect"
+  let originalHandle ← expectAttaches p
+  expectPeerExact p "CONNECT 1"
+  let originalInitial ← expectFlowSent p "SV11 original initial Flow"
+  requireFlow originalInitial originalHandle 0 2 none
+    "SV11 original initial Flow"
+
+  let _ ← expectSupOk
+    (← captureSup (AmqpLeanIn.Supervisor.drainReceiver supervisor))
+    "SV11 first drainReceiver"
+  let _ ← expectSupOk
+    (← captureSup (AmqpLeanIn.Supervisor.drainReceiver supervisor))
+    "SV11 second drainReceiver"
+
+  let originalDrain ← expectFlowSent p "SV11 original drain Flow"
+  requireFlow originalDrain originalHandle 0 2 (some true)
+    "SV11 original drain Flow"
+
+  -- RESET drops the first session. The next line must be RESET_DONE: an extra drain
+  -- Flow from the repeated call would be reported before it and fail the prefix check,
+  -- and the reported Flow count binds the original session to exactly initial + one drain.
+  pSendLine p "RESET"
+  let resetLine ← peerLine p "SV11 RESET_DONE"
+  require (resetLine.startsWith "RESET_DONE ")
+    s!"SV11 expected RESET_DONE after exactly one drain Flow, got '{resetLine.take 160}'"
+  let resetCounts ← optionSetup (parseResetDoneLine resetLine)
+    s!"SV11 malformed RESET_DONE line: {resetLine}"
+  require (resetCounts.conn == 1)
+    s!"SV11 RESET_DONE expected connection 1, got {resetCounts.conn}"
+  require (resetCounts.dispositions == 0)
+    s!"SV11 RESET_DONE parsed {resetCounts.dispositions} disposition(s) on the original session, expected 0"
+  require (resetCounts.flows == 2)
+    s!"SV11 RESET_DONE parsed {resetCounts.flows} Flow(s) on the original session, expected exactly initial + one drain Flow (2)"
+
+  let p0 ← waitPending hc (fun n => n >= 1) "SV11 supervisor retry timer"
+  require (p0 >= 1) s!"SV11 expected an armed retry timer after RESET, pending={p0}"
+  advanceClock hc
+
+  let replacementHandle ← expectAttaches p
+  expectPeerExact p "CONNECT 2"
+  let replacementInitial ← expectFlowSent p "SV11 replacement initial Flow"
+  requireFlow replacementInitial replacementHandle 0 2 none
+    "SV11 replacement initial Flow"
+  let replacementDrain ← expectFlowSent p "SV11 replacement drain Flow"
+  requireFlow replacementDrain replacementHandle 0 2 (some true)
+    "SV11 replacement drain Flow"
+
+  pSendLine p s!"SEND 0 {toHex msgD0}"
+  expectInbound p 0 (be32Tag 0) msgD0 "SV11 replacement inbound 0"
+  let delivery ← expectSupOk
+    (← captureSup (AmqpLeanIn.Supervisor.receiveDeferred supervisor))
+    "SV11 receiveDeferred"
+  checkSupervisorDelivery delivery 0 (be32Tag 0) msgD0 2
+    "SV11 replacement delivery 0"
+  let _ ← expectSupOk
+    (← captureSup (AmqpLeanIn.Supervisor.accept supervisor delivery))
+    "SV11 accept"
+
+  let dispLine ← peerLine p "SV11 disposition"
+  require (dispLine.startsWith "P1_DISPOSITION ")
+    s!"SV11 expected the accepted disposition before any new Flow, got '{dispLine.take 160}'"
+  let disp ← optionSetup (parseDispositionLine dispLine)
+    s!"SV11 malformed P1_DISPOSITION line: {dispLine}"
+  require (disp.role == "receiver" && disp.first == 0 && disp.last == 0 &&
+      disp.settled && disp.state == "accepted")
+    s!"SV11 disposition differs for delivery 0: role={disp.role} first={disp.first} last={disp.last} settled={disp.settled} state={disp.state}"
+
+  let _ ← expectSupOk
+    (← captureSup (AmqpLeanIn.Supervisor.close supervisor))
+    "SV11 close"
+  let closeLine ← peerLine p "SV11 CLOSE_RECEIVED"
+  require (closeLine.startsWith "CLOSE_RECEIVED ")
+    s!"SV11 expected CLOSE_RECEIVED with no new Flow after settlement, got '{closeLine.take 160}'"
+  let closeCounts ← optionSetup (parseCloseReceivedLine closeLine)
+    s!"SV11 malformed CLOSE_RECEIVED line: {closeLine}"
+  require (closeCounts.conn == 2)
+    s!"SV11 CLOSE_RECEIVED expected connection 2, got {closeCounts.conn}"
+  require (closeCounts.dispositions == 1)
+    s!"SV11 CLOSE_RECEIVED parsed {closeCounts.dispositions} disposition(s) on the replacement session, expected the accepted delivery disposition (1)"
+  require (closeCounts.flows == 2)
+    s!"SV11 CLOSE_RECEIVED parsed {closeCounts.flows} Flow(s) on the replacement session, expected initial + retained drain only (2), with no replenishing Flow after settlement"
+
 private def runScenario (mode : String) (scenario : Exec → Peer → EA Unit) : IO Unit :=
   withPeerMode mode fun peer => do
     let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
@@ -694,13 +875,14 @@ public def main (args : List String) : IO UInt32 := do
     | _ => ""
   let runOne (id : String) : IO Unit :=
     match id with
+    | "SV11" => runScenario "sv11" scenarioSV11
     | "SV13" => runScenario "sv13" scenarioSV13
     | "SV13b" => runScenario "sv13b" scenarioSV13b
     | _ => throw (IO.userError s!"SETUP: unknown scenario '{id}'")
   let status ←
     try
       if id.isEmpty then
-        throw (IO.userError "SETUP: usage: amqp-leanin-service-contract SV13|SV13b")
+        throw (IO.userError "SETUP: usage: amqp-leanin-service-contract SV11|SV13|SV13b")
       runOne id
       IO.println s!"{id}: pass"
       pure (0 : UInt32)

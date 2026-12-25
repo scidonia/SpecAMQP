@@ -1,10 +1,10 @@
 # Service contract
 
-`AmqpLeanIn.Client` (and later `AmqpLeanIn.Host`) is driven through its public
-boundary by the compiled Lean caller `ServiceDriver.lean`, built as
-`amqp-leanin-service-contract` and started with one scenario identifier as its
-only argument. The independent peer is the Python standard-library TLS server
-`peer.py` on loopback. Certificate and key material is the fixed PEM set under
+`AmqpLeanIn.Client` (and later `AmqpLeanIn.Supervisor`/`AmqpLeanIn.Host`) is
+driven through its public boundary by the compiled Lean caller
+`ServiceDriver.lean`, built as `amqp-leanin-service-contract` and started with
+one scenario identifier as its only argument. The independent peer is the
+Python standard-library TLS server `peer.py` on loopback. Certificate and key material is the fixed PEM set under
 `../channel/fixtures/`, read-only. Nothing here reaches a non-loopback address,
 generates a certificate, uses randomness, or asserts on elapsed time; a
 `HarnessClock` supplies virtual time where a rule needs it, and peer-line and
@@ -47,14 +47,19 @@ makes no assertions and reports one flushed line per parsed event:
 * `CLOSE_RECEIVED conn=<n> dispositions=<n> flows=<n>` when the client's Close
   is parsed, reporting the per-connection disposition and Flow counts and the
   connection's `CONNECT` number;
+* `RESET_DONE conn=<n> dispositions=<n> flows=<n>` when `RESET` drops the
+  active connection after parsing the frames already flushed to it, reporting
+  that connection's disposition and Flow counts and its `CONNECT` number;
 * `STATS attempts=<n> conns=<n> dispositions=<n> flows=<n>` in reply to `PROBE`,
   reporting the run totals across connections.
 
 Peer stdin commands are `SEND <delivery-id> <payload-hex>`, which writes one
-unsettled inbound Transfer and reports `INBOUND`, and `PROBE`, which reports the
-current counters as `STATS`. The mode is `sv13` or `sv13b`; each connection
-serves one session, and `sv13b` accepts a positive-control connection followed
-by the subject connection.
+unsettled inbound Transfer and reports `INBOUND`, `PROBE`, which reports the
+current counters as `STATS`, and `RESET`, which drops the active connection and
+reports `RESET_DONE`. The mode is `sv11`, `sv13`, or `sv13b`; each connection
+serves one session, `sv13b` accepts a positive-control connection followed by
+the subject connection, and `sv11` serves sequential attempts across a
+reconnection.
 
 ## Running one scenario
 
@@ -103,6 +108,78 @@ credit window boundary does not exist:
   AC18 bind the peer's parsed receiver Flow fields (`INITIAL_FLOW`/
   `DRAIN_FLOW` with `flow_fields_text`) to link-credit 8, independently of the
   absent window boundary.
+
+At the same base revision `a178156f52206199ccca123e25336efdb9eb2c7b` the
+supervisor `drainReceiver` boundary does not exist:
+
+* **Absence evidence.** `AmqpLeanIn.Supervisor` has no `drainReceiver`
+  declaration and no `Command.drainReceiver`, and `Supervisor.Options` has no
+  `receiverCreditWindow` field; elaborating `Supervisor.drainReceiver` or the
+  configured window fails as an unknown identifier/field. The service contract
+  driver and `amqp-leanin-service-contract` target are absent at that revision.
+* **Equivalent-exposure check.** `AmqpLeanIn.Client.drainReceiver` exists
+  (`Client.lean:77`; `Driver.lean:1544,1894`) but takes a `Client` handle and
+  retains no intent across reconnection, so it is not an equivalent supervised
+  boundary; no other declared supervisor operation drains or carries a receiver
+  credit window.
+* **Detector-validity control.** On the same base build/run detector, the
+  existing `amqp-leanin-supervisor-contract` target builds and its byte-pinned
+  scenarios SC1 and SC13 exit 0 (SC1 binds retry timer and reattached session
+  behavior; SC13 binds supervisor accounting/close behavior), independently of
+  the absent `drainReceiver` boundary.
+
+### SV11
+
+**The supervisor `drainReceiver` is idempotent and retained across
+reattachment.**
+
+**Actor:** a compiled Lean caller with a public
+`AmqpLeanIn.Supervisor.Supervisor`, a peer, and an injected
+`LeanIn.Runtime.HarnessClock`.
+
+**Boundary:** `Supervisor.connect` with
+`Options.receiverCreditWindow := some 2` and `Options.closeNotify := false`,
+`Supervisor.drainReceiver`, `Supervisor.receiveDeferred`, `Supervisor.accept`,
+`Supervisor.close`, and the peer's per-attempt parsed Flows, dispositions, and
+per-connection counts.
+
+**Given:** `peer.py sv11` completes one session per accepted connection,
+reports each attempt's `ATTACH`, `CONNECT`, `FLOW_SENT`, `INBOUND`,
+`P1_DISPOSITION`, `RESET_DONE`, and `CLOSE_RECEIVED` lines, drops the active
+connection on `RESET` after parsing already-flushed frames, and writes only
+unsettled inbound deliveries requested over its stdin. The supervisor uses
+`Options.receiveMode := .deferred`.
+
+**When:** the caller connects and reads the original initial Flow; calls
+`Supervisor.drainReceiver` twice; reads the original drain Flow; sends `RESET`;
+waits for the supervisor retry timer, advances the injected clock once by the
+armed 100 ms retry deadline, and awaits the replacement session; reads the
+replacement initial Flow and the retained drain Flow; asks the peer to send one
+unsettled delivery within the drain Flow's remaining credit; receives it
+deferred, accepts it, reads the accepted disposition; and closes.
+
+**Then:** both `drainReceiver` calls return `.ok`; the original session's
+initial Flow binds the receiver ATTACH handle with delivery-count 0,
+link-credit 2, and no drain flag, and its single drain Flow binds the same
+handle with delivery-count 0, link-credit 2, and `drain=true` (no new credit);
+the original session reports exactly one drain Flow (`RESET_DONE` conn=1,
+dispositions=0, flows=2) with no extra Flow line before it. The replacement
+session has an initial Flow (drain unset, link-credit 2) followed by one
+retained drain Flow (`drain=true`, link-credit 2); the delivered message carries
+the exact peer delivery id 0, tag, and Data payload on epoch 2; the accepted
+disposition is receiver-role, settled, accepted, and bound to delivery 0; and
+the replacement close reports no replenishing Flow after settlement
+(`CLOSE_RECEIVED` conn=2, dispositions=1, flows=2), where the disposition count
+1 is the in-run affirmative control for the disposition detector and the two
+reported Flows are the in-run affirmative control for the Flow detector.
+`Supervisor.close` returns `.ok` and the peer parses `CLOSE_RECEIVED`.
+
+**Why:** supervisor-level drain intent is idempotent on an attached epoch and
+survives reattachment, while drained settlement never grants new receiver
+credit.
+
+**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
+recorded under the supervisor base observation above.
 
 ### SV13
 
