@@ -36,29 +36,31 @@ inputs to this package.
 
 The package is not part of the root `lake build`. Its default library sets
 `precompileModules := true`, so it needs the `leanin` shell's native inputs;
-build the library, the echo executable, and the channel and client contract
-drivers from the repository root with:
+build the library, the echo executable, and the channel, client and
+authentication contract drivers from the repository root with:
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline --no-update-lock-file .#leanin --command \
-  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract'
+  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract'
 ```
 
 The first realisation of the flake needs the network; later shell entries and
 the package build are offline. `amqp-leanin-echo`,
-`amqp-leanin-channel-contract` and `amqp-leanin-client-contract` are
-non-default targets, so `lake build` alone builds only the library. Lake 4.35
-keeps a compiled configuration cache in the package's own `.lake/config`, which
-is not configurable; it is transient build state.
+`amqp-leanin-channel-contract`, `amqp-leanin-client-contract` and
+`amqp-leanin-auth-contract` are non-default targets, so `lake build` alone
+builds only the library. Lake 4.35 keeps a compiled configuration cache in the
+package's own `.lake/config`, which is not configurable; it is transient build
+state.
 
 ## API surface
 
-The package has five modules: the root `AmqpLeanIn` module holding the loopback
+The package has six modules: the root `AmqpLeanIn` module holding the loopback
 echo smoke, `AmqpLeanIn.Error` holding the typed failure vocabulary,
 `AmqpLeanIn.Channel` holding the verified TLS byte carrier,
 `AmqpLeanIn.Driver` holding the owner-lane connection machine and the shared
-vocabulary types in namespace `AmqpLeanIn.Client`, and `AmqpLeanIn.Client`
-holding the public opaque boundary that re-exports those types and operations.
+vocabulary types in namespace `AmqpLeanIn.Client`, `AmqpLeanIn.Client`
+holding the public opaque boundary that re-exports those types and operations,
+and `AmqpLeanIn.Auth` holding the SASL PLAIN credential layer.
 
 `AmqpLeanIn.lean` is the package's root module and the echo smoke. It drives
 LeanIn 0.34's owner-lane transport: a dedicated listener thread serves one
@@ -222,6 +224,43 @@ modules and `Client.Profile`, keeps the `Client.Test.*` modules in a separate
 default `ClientTest` library, and sets `roots := #[]` on all eight no-root
 default libraries so a precompiled consumer can load `Client:shared`.
 
+## Authentication
+
+`AmqpLeanIn.Auth` is the credential and SASL PLAIN layer. `nameVariable` and
+`keyVariable` name the environment variables `AMQP_LEANIN_POLICY_NAME` and
+`AMQP_LEANIN_POLICY_KEY`. `Credentials` is opaque, with a private constructor
+and private fields and a `Repr` that is exactly
+`AmqpLeanIn.Auth.Credentials <redacted>`, withholding both values.
+`load : (String → Option String) → Except AmqpLeanIn.Client.Error
+(Option Credentials)` is the pure environment rule: both variables absent
+yields `.ok none` (no authentication and no SASL frame), both present and
+non-empty yields `.ok (some creds)`, and every other pair — one absent and the
+other present, either present-but-empty, or both empty — yields `.error .config`
+before any application byte is written. `plainResponse : Credentials →
+ByteArray` builds the RFC 4616 message: empty authorization identity, NUL, the
+policy name as UTF-8, NUL, and the key text as UTF-8, undecoded.
+`plainHandler : Credentials → AmqpLeanIn.Client.SaslHandler` runs the inline
+SASL exchange with those credentials; `handler : AmqpLeanIn.Client.SaslHandler`
+reads the two environment variables per owner-lane invocation, applies `load`,
+passes through without writing an application byte for absent/absent, reports
+`.error .config` without writing an application byte for an invalid pair, and
+otherwise runs `plainHandler` with the loaded credentials. The caller route is
+`Options.sasl := some AmqpLeanIn.Auth.handler` with
+`AmqpLeanIn.Client.connect e addr host opts`.
+
+When `Options.sasl` is supplied, the handler runs inline on the connection owner
+lane after the verified TLS handshake and before any AMQP protocol header or
+`open` octet; no-auth passthrough writes no SASL frame, while credentials
+complete the SASL exchange before the driver continues. A `sasl-challenge`
+after the PLAIN initial response is refused as `.authentication "PLAIN"
+"challenge"` with no `sasl-response` or second credential tuple. A non-ok
+`sasl-outcome` is `.authentication "PLAIN" <name>` with the declared
+`sasl-code` name (`auth`, `sys`, `sys-perm`, or `sys-temp`); carrier errors and
+a clean end of stream before completion are `.transport` failures; a malformed
+frame, a protocol-layer refusal with a condition, or trailing octets after the
+successful outcome are `.protocol` failures. No credential, key, or
+initial-response byte is rendered, logged, or placed in an error.
+
 ## Client behavior contracts
 
 `tests/client/client-contract.md` states the client behavior contracts
@@ -255,6 +294,42 @@ refusals beside valid controls, a retained fatal failure across close, outcome
 retention across settlement, session-window exhaustion and reopen, drain of
 sends, and connect deadline and stop settlement.
 
+## Authentication behavior contracts
+
+`tests/auth/auth-contract.md` states the authentication behavior contracts
+AUTH1–AUTH8, driven through the public `AmqpLeanIn.Auth` boundary and
+`AmqpLeanIn.Client.connect` by the compiled `AuthDriver.lean` caller and the
+independent Python standard-library loopback TLS peer `peer.py`, reading fixed
+fixtures read-only from `tests/channel/fixtures/`. Build the contract driver and
+run one scenario from `packages/amqp-leanin/tests/auth`, since `peer.py` and the
+fixture paths are relative to that directory:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline \
+  --no-update-lock-file .#leanin --command bash -euc '
+cd packages/amqp-leanin
+LAKE_NO_CACHE=1 lake build
+LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract
+cd tests/auth
+env -u LD_LIBRARY_PATH ../../../../lean/.lake/amqp-leanin/build/bin/amqp-leanin-auth-contract AUTH1
+'
+```
+
+Use another `AUTH1`–`AUTH8` identifier for the other scenarios. Exit status 0
+means the scenario's assertion holds, 1 means its own assertion failed, and 2
+means a setup failure that never reached the assertion. AUTH5 runs one process
+per environment row, with rows `R1`–`R9` selected by the `A2_AUTH_ROW`
+environment variable; AUTH7 also checks a parent-shell capture of combined
+stdout and stderr against the sentinel key. The scenarios cover credential
+loading and the PLAIN message as observed at the peer, inline ordering after
+verified TLS and before AMQP open, challenge refusal, the four non-ok
+`sasl-code` outcome names without reconnection, the nine-row environment matrix
+with byte controls, the untrusted-CA zero-application-byte refusal, and
+redaction with affirmative controls. Every scenario is recorded in
+`auth-contract.md` as new surface at base
+`21d48b3b15d42c69e5b58268bf9c50a02aa6df57`, with the base observation and
+detector-validity control recorded there.
+
 Limits of the client driver: the driver never recalls or cancels an accepted
 native read; `close` with a parked read returns without awaiting or cancelling
 it and skips `Channel.close` (the parked read settles inertly when the
@@ -268,7 +343,22 @@ is a read-only diagnostic counter surface paired with peer-boundary assertions
 and never replaces them, and no scenario claims elapsed-time or
 threshold-timing guarantees.
 
-Authentication and the supervisor are still absent from this package; later
-items own those surfaces and their behavior contracts. This package and the
-client driver are unproved IO code, separate from the root `lake build`, and
-not part of the specification or covered by the endpoint conformance proof.
+Authentication is supplied by `AmqpLeanIn.Auth` with its behavior contracts
+under `tests/auth/`; the supervisor and the service host are still absent from
+this package, and later items own those surfaces and their behavior contracts.
+
+Limits of the authentication layer: `SaslHandler` carries only `Channel`, so
+the SASL exchange has no injected deadline or stop control and is not bounded
+by `Options.timeout`. Complete SASL frame assembly buffers up to the peer's
+declared frame length, with no additional product size cap. No pipelined
+post-outcome octets are accepted in the same read; trailing octets are refused
+as `.protocol` rather than forwarded. Only PLAIN via the RabbitMQ profile is
+supported: no mechanism negotiation beyond PLAIN offered or refused, no CBS,
+and no re-authentication. The carrier's sequential single-direction pump
+applies, so a write that requires peer input surfaces
+`.transport .writeNeedsRead`. The key text is carried undecoded as UTF-8, and
+no live broker or Service Bus smoke is part of these contracts.
+
+This package, the client driver and the authentication layer are unproved IO
+code, separate from the root `lake build`, and not part of the specification or
+covered by the endpoint conformance proof.
