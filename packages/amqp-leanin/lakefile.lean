@@ -112,3 +112,14 @@ lean_exe «amqp-leanin-client-contract» where
   root := `ClientDriver
   srcDir := "tests/client"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
+The authentication behavior-contract driver. It lives under `tests/auth` and is a
+separate, non-default target: it links the same native archives as the channel and
+client targets, and building or running it is the focused contract check rather
+than part of the library build.
+-/
+lean_exe «amqp-leanin-auth-contract» where
+  root := `AuthDriver
+  srcDir := "tests/auth"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
