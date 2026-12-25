@@ -1527,10 +1527,14 @@ private def handleClose (owner : Owner)
           catch e =>
             pure (some e)
       -- With `closeNotify`, start the TLS close_notify after the AMQP Close bytes have
-      -- been flushed. `Channel.shutdown` sends the session's queued TLS output before it
-      -- returns, so the clean TLS shutdown leaves the socket before `Channel.close`
-      -- closes the connection. A shutdown that cannot queue close_notify is a typed close
-      -- failure, but never replaces a stored earlier failure.
+      -- been flushed. `Channel.shutdown` queues close_notify and drains the session's TLS
+      -- output to the socket before it returns, so the clean TLS shutdown leaves the socket
+      -- ahead of the connection close the episode teardown performs once this handler has
+      -- resolved its reply. The connection is deliberately not closed here: the owner-lane
+      -- state updates and reply resolution below still run on this connection, and an
+      -- explicit connection close here refuses those later pinned operations. A shutdown
+      -- that cannot queue close_notify is a typed close failure, but never replaces a
+      -- stored earlier failure.
       let shutdownErr ←
         if owner.opts.closeNotify && !skipTeardown then do
           let outcome ← liftPinned (AmqpLeanIn.Channel.shutdown owner.ch)
@@ -1544,8 +1548,6 @@ private def handleClose (owner : Owner)
                 some (protocolError illegalStateCondition "illegalState"
                   "the TLS session refused the local shutdown during close, so close_notify was not queued")
             | .error ce => some (mapChannelError .closing ce)
-          let _ ← liftPinned (LeanIn.Runtime.Pinned.handle
-            (AmqpLeanIn.Channel.close owner.ch) (fun _ => pure ()))
           pure failure
         else pure (none : Option Error)
       let stNow ← getState owner

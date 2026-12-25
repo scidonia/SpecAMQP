@@ -44,6 +44,9 @@ makes no assertions and reports one flushed line per parsed event:
 * `P1_DISPOSITION role=<role> first=<first> last=<last> settled=<settled>
   state=<state>` for each parsed client Disposition, with `state` accepted,
   released, rejected, or the canonical marker;
+* `DISPOSITION_SENT role=<role> first=<first> last=<last> settled=<settled>
+  state=<state>` for a Disposition the peer wrote to the caller (in `sv12` it
+  settles the caller's outbound seed Transfer accepted as receiver role);
 * `CLOSE_RECEIVED conn=<n> dispositions=<n> flows=<n>` when the client's Close
   is parsed, reporting the per-connection disposition and Flow counts and the
   connection's `CONNECT` number;
@@ -56,10 +59,16 @@ makes no assertions and reports one flushed line per parsed event:
 Peer stdin commands are `SEND <delivery-id> <payload-hex>`, which writes one
 unsettled inbound Transfer and reports `INBOUND`, `PROBE`, which reports the
 current counters as `STATS`, and `RESET`, which drops the active connection and
-reports `RESET_DONE`. The mode is `sv11`, `sv13`, or `sv13b`; each connection
-serves one session, `sv13b` accepts a positive-control connection followed by
-the subject connection, and `sv11` serves sequential attempts across a
-reconnection.
+reports `RESET_DONE`. In `sv1` and `sv12` the session-scoped form
+`SEND <session> <payload-hex>` writes one unsettled inbound Transfer on that
+session's connection, assigning delivery ids from 0 in order, and reports
+`INBOUND` with the assigned id, big-endian tag, and payload. The mode is
+`sv11`, `sv13`, `sv13b`, `sv1`, or `sv12`; each connection serves one session,
+`sv13b` accepts a positive-control connection followed by the subject
+connection, `sv11` serves sequential attempts across a reconnection, `sv1`
+accepts two sessions on one listener (session 1 mapped to source A, session 2 to
+source B), and `sv12` settles a parsed outbound Transfer with an accepted
+receiver-role Disposition and reports it as `DISPOSITION_SENT`.
 
 ## Running one scenario
 
@@ -128,6 +137,54 @@ supervisor `drainReceiver` boundary does not exist:
   behavior; SC13 binds supervisor accounting/close behavior), independently of
   the absent `drainReceiver` boundary.
 
+At the same base revision `a178156f52206199ccca123e25336efdb9eb2c7b` the
+service host boundary does not exist:
+
+* **Absence evidence.** The package has no `AmqpLeanIn.Host` or
+  `AmqpLeanIn.Service` module, no `tests/service` directory, and no
+  `amqp-leanin-service-contract` Lake target; `LAKE_NO_CACHE=1 lake build
+  amqp-leanin-service-contract` refuses the target and the driver source imports
+  missing modules, while `packages/amqp-leanin/README.md` states the service
+  host is absent. Equivalent-exposure check: the package module list and
+  `lakefile.lean` contain no host or service entry point under another name, and
+  `AmqpLeanIn.Supervisor` exposes no handler admission or service vocabulary.
+* **Detector-validity control.** On the same base tree and the same Lake/build
+  detector, `LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract`
+  succeeds and its byte-pinned SC1 scenario is green (a separate existing
+  boundary from the absence evidence).
+
+### SV1
+
+**Multi-source serving accounts for every source.**
+
+**Actor:** a compiled Lean caller with a running `AmqpLeanIn.Host.Host` and a
+peer.
+
+**Boundary:** `AmqpLeanIn.Host.start`, `AmqpLeanIn.Host.accounting`,
+`AmqpLeanIn.Host.close`, and the peer's parsed `CONNECT`/`STATS` counters.
+
+**Given:** `peer.py sv1` accepts two sessions on one listener, mapping session 1
+to source A and session 2 to source B, with fixed PEM fixtures and an injected
+`HarnessClock` per source. The caller configures two sources A then B over that
+listener, each with a handler that returns immediately, and `Options` with the
+fixed CA bundle.
+
+**When:** the caller starts the host, calls `Host.accounting`, asks the peer
+`PROBE`, and closes the host.
+
+**Then:** the accounting rows' `source` names are exactly `["A", "B"]` in
+configuration order and each row's `settled`, `outstanding`, and
+`receivedUnsettled` ledgers are empty; the peer's `STATS` reports `conns=2` and
+`attempts=2`. Positive control in the same run: the two rows are present
+(including row B) and the peer reports at least one connection before the
+exact two-row, two-connection and empty-ledger readings are trusted.
+
+**Why:** every configured source is served on its own connection and accounted
+for.
+
+**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
+recorded under the service host base observation above.
+
 ### SV11
 
 **The supervisor `drainReceiver` is idempotent and retained across
@@ -180,6 +237,54 @@ credit.
 
 **Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
 recorded under the supervisor base observation above.
+
+### SV12
+
+**Prepare runs once on the source owner lane with the connected supervisor.**
+
+**Actor:** a compiled Lean caller with an `AmqpLeanIn.Host.Host`, a peer, and
+an injected `HarnessClock`.
+
+**Boundary:** `AmqpLeanIn.Service.Source.prepare` callback records,
+`AmqpLeanIn.Host.start`, `AmqpLeanIn.Host.accounting`, the peer's parsed
+`OUTBOUND`/`DISPOSITION_SENT`/`INBOUND`/`P1_DISPOSITION` lines, and
+`AmqpLeanIn.Host.close`.
+
+**Given:** `peer.py sv12` completes one session, parses a caller Transfer as
+`OUTBOUND <delivery-id> <tag-hex> ...`, settles it with an accepted
+receiver-role Disposition reported as `DISPOSITION_SENT`, and writes unsettled
+inbound transfers requested by `SEND <session> <payload-hex>`. One source A is
+configured; `prepare` receives the connected `Supervisor` handle directly on
+the source owner lane, records source name `A`, the invocation count, its OS
+thread id, and the delivery id returned by `Supervisor.send`, sends the fixed
+seed message (`MSG_D1`) via `Supervisor.send`, and returns; the handler records
+its OS thread id, the received message's exact Data payload, the prepare
+invocation count and completion flag observed at entry, and its result, then
+returns normally.
+
+**When:** the caller starts the host; awaits the peer's seeds `OUTBOUND` and
+`DISPOSITION_SENT` bound to the seed delivery number; reads `Host.accounting`
+until the seed appears in row A's `settled`; sends one inbound delivery
+(`SEND 1 <MSG_D0>`); awaits the peer's `INBOUND`, the handler record, and the
+accepted receiver-role `P1_DISPOSITION`; checks the prepare count again; and
+closes the host.
+
+**Then:** prepare ran exactly once, before the handler (the handler's recorded
+prepare count is 1 and completion flag true); prepare recorded source name `A`
+and its TID differs from the handler worker TID; the seed Transfer is
+peer-parsed with payload `MSG_D1` and the delivery id returned by
+`Supervisor.send` equals the peer OUTBOUND delivery number, and the seed
+appears exactly once in row A's `settled`
+ledger bound to the peer-reported delivery number, tag, epoch 1, and accepted
+outcome; the handler's recorded message payload equals the exact inbound Data
+payload `MSG_D0`; and the accepted receiver-role disposition is bound to the
+inbound delivery number with settled true.
+
+**Why:** the one-time preparation hook keeps its place on the source loop
+before serving, and its Supervisor sends share the accounting ledger.
+
+**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
+recorded under the service host base observation above.
 
 ### SV13
 

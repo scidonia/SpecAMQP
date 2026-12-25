@@ -50,6 +50,11 @@ Modes, selected by the first argument:
           credit window bound scenario
   sv11    sequential sessions for the supervisor drainReceiver retention
           scenario; RESET drops the first session so the caller reconnects
+  sv1     sequential sessions for the multi-source serving scenario; the
+          single listener maps session 1 to source A and session 2 to source B
+  sv12    one session for the prepare-hook scenario; a parsed outbound
+          Transfer is settled with an accepted disposition and the session
+          serves inbound deliveries requested by session number
 """
 
 import importlib.util
@@ -183,6 +188,9 @@ class Peer:
         self.mode = mode
         self.counters = Counters()
         self.commands = queue.Queue()
+        self.session_lock = threading.Lock()
+        self.session_commands = {}
+        self.session_next_ids = {}
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(str(CERT_FILE), str(KEY_FILE))
         self.context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -205,6 +213,15 @@ class Peer:
                 continue
             name = parts[0]
             if name == "SEND" and len(parts) == 3:
+                if self.mode in ("sv1", "sv12"):
+                    try:
+                        session = int(parts[1])
+                        payload = bytes.fromhex(parts[2])
+                    except ValueError:
+                        note(f"ERROR malformed SEND {line.strip()}")
+                        continue
+                    self._route_session_send(session, payload)
+                    continue
                 try:
                     delivery_id = int(parts[1])
                     payload = bytes.fromhex(parts[2])
@@ -213,11 +230,27 @@ class Peer:
                     continue
                 self.commands.put(("SEND", (delivery_id, payload)))
             elif name == "PROBE" and len(parts) == 1:
-                self.commands.put(("PROBE", None))
+                if self.mode in ("sv1", "sv12"):
+                    attempts, conns, dispositions, flows = \
+                        self.counters.snapshot()
+                    note(f"STATS attempts={attempts} conns={conns} "
+                         f"dispositions={dispositions} flows={flows}")
+                else:
+                    self.commands.put(("PROBE", None))
             elif name == "RESET" and len(parts) == 1:
                 self.commands.put(("RESET", None))
             else:
                 note(f"ERROR unknown command {line.strip()}")
+
+    def _route_session_send(self, session, payload):
+        with self.session_lock:
+            commands = self.session_commands.get(session)
+            if commands is None:
+                note(f"ERROR session {session} is not connected")
+                return
+            delivery_id = self.session_next_ids.get(session, 0)
+            self.session_next_ids[session] = delivery_id + 1
+        commands.put(("SEND", (delivery_id, payload)))
 
     def _accept_loop(self):
         self.listener.settimeout(0.2)
@@ -291,14 +324,22 @@ class Peer:
             0, SESSION_INCOMING_WINDOW, 0, SESSION_OUTGOING_WINDOW,
             PEER_RECEIVER_HANDLE, 0, PEER_SENDER_CREDIT)))
         conns = self.counters.connected()
+        if self.mode in ("sv1", "sv12"):
+            with self.session_lock:
+                self.session_commands[conns] = queue.Queue()
+                self.session_next_ids[conns] = 0
         note(f"CONNECT {conns}")
         return conns
 
     # -- commands, frames, and reports ------------------------------------
 
-    def _poll(self, conn):
+    def _poll(self, conn, conn_id=None):
+        commands = self.commands
+        if self.mode in ("sv1", "sv12") and conn_id is not None:
+            with self.session_lock:
+                commands = self.session_commands.get(conn_id, self.commands)
         try:
-            return ("command", self.commands.get_nowait())
+            return ("command", commands.get_nowait())
         except queue.Empty:
             pass
         try:
@@ -360,7 +401,12 @@ class Peer:
         elif performative == "disposition":
             self._report_disposition(conn, fr, counters)
         elif performative == "transfer":
-            A1.report_transfer(conn, fr)
+            parsed = A1.report_transfer(conn, fr)
+            if self.mode == "sv12" and parsed is not None:
+                delivery_id = parsed["delivery_id"]
+                A1.send_peer_disposition(
+                    conn, True, delivery_id, delivery_id, True,
+                    A1.accepted_state())
         elif performative == "close":
             dispositions, flows = counters.snapshot()
             note(f"CLOSE_RECEIVED conn={conn_id} "
@@ -389,7 +435,7 @@ class Peer:
     def _serve(self, conn, conn_id, counters):
         stream = conn.stream
         while True:
-            kind, value = self._poll(conn)
+            kind, value = self._poll(conn, conn_id)
             if kind == "eof":
                 return
             if kind == "idle":
@@ -416,7 +462,7 @@ class Peer:
                 return
 
 
-MODES = ("sv13", "sv13b", "sv11")
+MODES = ("sv13", "sv13b", "sv11", "sv1", "sv12")
 
 
 def main(argv):
