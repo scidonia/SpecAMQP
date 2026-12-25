@@ -287,6 +287,99 @@ vectors.
           ]
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "journal:J002",
+      "reason": "F2 journal J002 raised a blocked ownership claim: each reshape slice adds modules or a target to packages/amqp-leanin and must extend the package library glob in lakefile.lean and update the package README's pins and API surface, which F1 owned alone. Share lakefile.lean and README.md across the reshape slices as an advisory shared surface.",
+      "changes": [
+        {
+          "item": "F2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/amqp-leanin/AmqpLeanIn/Channel.lean",
+            "packages/amqp-leanin/AmqpLeanIn/Error.lean",
+            "packages/amqp-leanin/tests/channel"
+          ],
+          "to": [
+            "packages/amqp-leanin/AmqpLeanIn/Channel.lean",
+            "packages/amqp-leanin/AmqpLeanIn/Error.lean",
+            "packages/amqp-leanin/tests/channel",
+            "packages/amqp-leanin/lakefile.lean",
+            "packages/amqp-leanin/README.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "A1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/amqp-leanin/AmqpLeanIn/Client.lean",
+            "packages/amqp-leanin/AmqpLeanIn/Driver.lean",
+            "packages/amqp-leanin/tests/client"
+          ],
+          "to": [
+            "packages/amqp-leanin/AmqpLeanIn/Client.lean",
+            "packages/amqp-leanin/AmqpLeanIn/Driver.lean",
+            "packages/amqp-leanin/tests/client",
+            "packages/amqp-leanin/lakefile.lean",
+            "packages/amqp-leanin/README.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "A2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/amqp-leanin/AmqpLeanIn/Auth.lean",
+            "packages/amqp-leanin/tests/auth"
+          ],
+          "to": [
+            "packages/amqp-leanin/AmqpLeanIn/Auth.lean",
+            "packages/amqp-leanin/tests/auth",
+            "packages/amqp-leanin/lakefile.lean",
+            "packages/amqp-leanin/README.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "S2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/amqp-leanin/AmqpLeanIn/Supervisor.lean",
+            "packages/amqp-leanin/tests/supervisor"
+          ],
+          "to": [
+            "packages/amqp-leanin/AmqpLeanIn/Supervisor.lean",
+            "packages/amqp-leanin/tests/supervisor",
+            "packages/amqp-leanin/lakefile.lean",
+            "packages/amqp-leanin/README.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "S1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/amqp-leanin/AmqpLeanIn/Service.lean",
+            "packages/amqp-leanin/AmqpLeanIn/Host.lean",
+            "packages/amqp-leanin/tests/service"
+          ],
+          "to": [
+            "packages/amqp-leanin/AmqpLeanIn/Service.lean",
+            "packages/amqp-leanin/AmqpLeanIn/Host.lean",
+            "packages/amqp-leanin/tests/service",
+            "packages/amqp-leanin/lakefile.lean",
+            "packages/amqp-leanin/README.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/amqp-servicebus",
@@ -569,7 +662,9 @@ vectors.
       "ownedPaths": [
         "packages/amqp-leanin/AmqpLeanIn/Channel.lean",
         "packages/amqp-leanin/AmqpLeanIn/Error.lean",
-        "packages/amqp-leanin/tests/channel/"
+        "packages/amqp-leanin/tests/channel",
+        "packages/amqp-leanin/lakefile.lean",
+        "packages/amqp-leanin/README.md"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
@@ -754,7 +849,9 @@ vectors.
       "ownedPaths": [
         "packages/amqp-leanin/AmqpLeanIn/Client.lean",
         "packages/amqp-leanin/AmqpLeanIn/Driver.lean",
-        "packages/amqp-leanin/tests/client/"
+        "packages/amqp-leanin/tests/client",
+        "packages/amqp-leanin/lakefile.lean",
+        "packages/amqp-leanin/README.md"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
@@ -782,7 +879,9 @@ vectors.
       ],
       "ownedPaths": [
         "packages/amqp-leanin/AmqpLeanIn/Auth.lean",
-        "packages/amqp-leanin/tests/auth/"
+        "packages/amqp-leanin/tests/auth",
+        "packages/amqp-leanin/lakefile.lean",
+        "packages/amqp-leanin/README.md"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
@@ -809,7 +908,9 @@ vectors.
       ],
       "ownedPaths": [
         "packages/amqp-leanin/AmqpLeanIn/Supervisor.lean",
-        "packages/amqp-leanin/tests/supervisor/"
+        "packages/amqp-leanin/tests/supervisor",
+        "packages/amqp-leanin/lakefile.lean",
+        "packages/amqp-leanin/README.md"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
@@ -838,7 +939,9 @@ vectors.
       "ownedPaths": [
         "packages/amqp-leanin/AmqpLeanIn/Service.lean",
         "packages/amqp-leanin/AmqpLeanIn/Host.lean",
-        "packages/amqp-leanin/tests/service/"
+        "packages/amqp-leanin/tests/service",
+        "packages/amqp-leanin/lakefile.lean",
+        "packages/amqp-leanin/README.md"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
@@ -1077,4 +1180,4 @@ A conversation with the live leanin, sc-http-lean, and nats-lean sessions on 202
 
 A spike on 2026-12-25 then built and measured that shape on public LeanIn v0.34.0 / `sc_tls` v0.9.0 APIs (`RECORD/LeanIn034Spike.md`): one owner-lane connection loop reached 25 µs p50 loopback ping-pong and ~40–44 MB/s on one connection (50k frames, window 64), parked completely when idle (one turn, zero CPU ticks over 500 ms), pumped TLS with truncation distinguished from `close_notify`, and a bounded `Mpsc` handler handoff cost ~+16 µs p50 / +20 µs average over inline handling. The spike also recorded the build facts a downstream package needs (`precompileModules`, explicit `leanin-core` `require`, link arguments, `main` at the root namespace) and the open policy choices (TLS duplex serialisation, `servePinned` versus `Runtime.runFresh`).
 
-The reshape plan is `RECORD/LeanIn034Reshape.md`, and the DAG's amendment revision 4 records the revised F1/F2/A1/A2/S2/S1 items. It runs as ordered slices, each landing its own evidence: slice 0 (revised F1) pins LeanIn v0.34.0 (`49e73fd5...`) and `sc_tls` v0.9.0 (`d6496a88...`), updates the flake, provisioning, `lakefile.lean` (`precompileModules`, `leanin-core`, link arguments) and gate, removes the superseded 0.10.1 modules, and replaces the echo smoke with a `connectPinned`/`PinnedConn` loopback echo; then F2 (pinned TLS carrier over `sc_tls` sessions), A1 (owner-lane client driver), S2 (supervisor over `connectPinned` episodes), and S1 (service host over owner-lane source machines with bounded `Mpsc` handler handoff). Each slice's tests and contracts are re-pinned for the new mechanism, the spike's four measurements become package bench baselines, and an upstream limitation in our own Scidonia dependencies (LeanIn, sc-tls-lean, sc-http-lean, leanin-nats) is raised with the owning repository rather than worked around locally. `wi/s1` is retired as a delivery branch and kept frozen as reference until its deferred-settlement, drain-flow and close-contract evidence is harvested into the new S1.
+The reshape plan is `RECORD/LeanIn034Reshape.md`, and the DAG's amendment revision 4 records the revised F1/F2/A1/A2/S2/S1 items. Revision 5 shares `packages/amqp-leanin/lakefile.lean` and `packages/amqp-leanin/README.md` across F2, A1, A2, S2 and S1: each slice extends the package's library glob or targets and updates its pins and API surface, so those two paths are an advisory shared surface rather than F1's alone. It runs as ordered slices, each landing its own evidence: slice 0 (revised F1) pins LeanIn v0.34.0 (`49e73fd5...`) and `sc_tls` v0.9.0 (`d6496a88...`), updates the flake, provisioning, `lakefile.lean` (`precompileModules`, `leanin-core`, link arguments) and gate, removes the superseded 0.10.1 modules, and replaces the echo smoke with a `connectPinned`/`PinnedConn` loopback echo; then F2 (pinned TLS carrier over `sc_tls` sessions), A1 (owner-lane client driver), A2 (SASL PLAIN credentials inline on the owner lane before the AMQP open), S2 (supervisor over `connectPinned` episodes), and S1 (service host over owner-lane source machines with bounded `Mpsc` handler handoff). Each slice's tests and contracts are re-pinned for the new mechanism, the spike's four measurements become package bench baselines, and an upstream limitation in our own Scidonia dependencies (LeanIn, sc-tls-lean, sc-http-lean, leanin-nats) is raised with the owning repository rather than worked around locally. `wi/s1` is retired as a delivery branch and kept frozen as reference until its deferred-settlement, drain-flow and close-contract evidence is harvested into the new S1.
