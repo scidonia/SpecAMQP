@@ -112,13 +112,6 @@ vectors.
       "changes": [
         {
           "item": "F1",
-          "field": "title",
-          "kind": "criterion",
-          "from": "LeanIn client package skeleton",
-          "to": "LeanIn 0.34 package scaffold and pin"
-        },
-        {
-          "item": "F1",
           "field": "outcome",
           "kind": "criterion",
           "from": "packages/amqp-leanin resolves LeanIn at a pinned revision, builds offline on 4.35, and runs a loopback TCP echo; the root libraries import no LeanIn.",
@@ -175,20 +168,6 @@ vectors.
           ]
         },
         {
-          "item": "F1",
-          "field": "commit",
-          "kind": "commit",
-          "from": "leanin: add the client package skeleton",
-          "to": "leanin: repin the client package to LeanIn 0.34 and reshape the scaffold"
-        },
-        {
-          "item": "F2",
-          "field": "title",
-          "kind": "criterion",
-          "from": "LeanIn TCP and verified TLS channel",
-          "to": "Pinned TCP and verified TLS carrier"
-        },
-        {
           "item": "F2",
           "field": "outcome",
           "kind": "criterion",
@@ -211,20 +190,6 @@ vectors.
             "deadline and cancellation controls settle as typed failures without recalling an accepted native read, and post-close operations are refused with the typed closed error",
             "every session call drains takeOutput and inputEof is called once on transport EOF"
           ]
-        },
-        {
-          "item": "F2",
-          "field": "commit",
-          "kind": "commit",
-          "from": "leanin: add the TCP and TLS channel",
-          "to": "leanin: add the pinned TLS carrier over sc_tls sessions"
-        },
-        {
-          "item": "A1",
-          "field": "title",
-          "kind": "criterion",
-          "from": "LeanIn client driver",
-          "to": "Owner-lane client driver"
         },
         {
           "item": "A1",
@@ -251,13 +216,6 @@ vectors.
           ]
         },
         {
-          "item": "A1",
-          "field": "commit",
-          "kind": "commit",
-          "from": "leanin: add the client driver",
-          "to": "leanin: add the owner-lane client driver"
-        },
-        {
           "item": "A2",
           "field": "outcome",
           "kind": "criterion",
@@ -282,13 +240,6 @@ vectors.
         },
         {
           "item": "S2",
-          "field": "title",
-          "kind": "criterion",
-          "from": "Connection supervisor",
-          "to": "Connection supervisor over connectPinned episodes"
-        },
-        {
-          "item": "S2",
           "field": "outcome",
           "kind": "criterion",
           "from": "The client reconnects with bounded backoff, re-attaches its links, and keeps the connection alive without dropping settled work.",
@@ -309,13 +260,6 @@ vectors.
             "on loss, unsettled deliveries are marked link-detached and no old delivery tag is settled on a new link",
             "the cumulative settled ledger survives connection epochs; supervisor-root liveness holds and close settles after a retained failure"
           ]
-        },
-        {
-          "item": "S1",
-          "field": "title",
-          "kind": "criterion",
-          "from": "Service host over a set of sources",
-          "to": "Service host over owner-lane source machines"
         },
         {
           "item": "S1",
@@ -534,7 +478,7 @@ vectors.
     },
     {
       "id": "F1",
-      "title": "LeanIn 0.34 package scaffold and pin",
+      "title": "LeanIn client package skeleton",
       "outcome": "packages/amqp-leanin resolves LeanIn v0.34.0 and sc_tls v0.9.0 from the root flake's pinned sources, builds offline on 4.35 with precompiled modules and the leanin shell's native inputs, and runs a loopback connectPinned/PinnedConn echo; the superseded 0.10.1 modules are removed and the root libraries import no LeanIn.",
       "dependsOn": [
         "T1",
@@ -568,7 +512,7 @@ vectors.
         "a loopback connectPinned/PinnedConn echo runs through the package",
         "the superseded 0.10.1 modules are removed and rg shows no LeanIn import in lean/Spec, lean/Contracts, or lean/Proofs"
       ],
-      "commit": "leanin: repin the client package to LeanIn 0.34 and reshape the scaffold"
+      "commit": "leanin: add the client package skeleton"
     },
     {
       "id": "E0",
@@ -616,7 +560,7 @@ vectors.
     },
     {
       "id": "F2",
-      "title": "Pinned TCP and verified TLS carrier",
+      "title": "LeanIn TCP and verified TLS channel",
       "outcome": "A pinned byte carrier over PinnedConn runs a sc_tls v0.9 Tls.Session/Tls.Server.Session pump on the connection owner lane: verified TLS handshakes, whole-buffer reads and writes, clean close_notify distinct from truncation, typed failures, and deadline/cancellation controls that never recall an in-flight native read.",
       "dependsOn": [
         "F1"
@@ -635,7 +579,7 @@ vectors.
         "deadline and cancellation controls settle as typed failures without recalling an accepted native read, and post-close operations are refused with the typed closed error",
         "every session call drains takeOutput and inputEof is called once on transport EOF"
       ],
-      "commit": "leanin: add the pinned TLS carrier over sc_tls sessions"
+      "commit": "leanin: add the TCP and TLS channel"
     },
     {
       "id": "E2",
@@ -788,7 +732,7 @@ vectors.
     },
     {
       "id": "A1",
-      "title": "Owner-lane client driver",
+      "title": "LeanIn client driver",
       "outcome": "One connection episode runs as a Runtime.connectPinned body on the owner lane: a single in-flight native read arm, one serialized writer batching octets into sendAllAsync, the pure state, connection, session, link, transfer, disposition and settlement engines, and an owner-lane close and drain state machine; the public handle sends and receives over the pure engine.",
       "dependsOn": [
         "F2",
@@ -819,7 +763,7 @@ vectors.
         "close with an in-flight read returns through the owner-lane close state machine without waiting for or cancelling the read, and leaves no unsettled work unaccounted",
         "deferred settlement and the connection epoch identity are preserved; SASL is negotiated inline before the AMQP open"
       ],
-      "commit": "leanin: add the owner-lane client driver"
+      "commit": "leanin: add the client driver"
     },
     {
       "id": "A2",
@@ -849,7 +793,7 @@ vectors.
     },
     {
       "id": "S2",
-      "title": "Connection supervisor over connectPinned episodes",
+      "title": "Connection supervisor",
       "outcome": "The supervisor runs connectPinned connection episodes and reconnects from .done/.lost with bounded backoff on the injected harness clock, re-attaches its links under a pure on-loss policy (unsettled deliveries marked link-detached; no old delivery tag settled on a new link), and keeps the cumulative settled ledger across epochs.",
       "dependsOn": [
         "A1",
@@ -875,7 +819,7 @@ vectors.
     },
     {
       "id": "S1",
-      "title": "Service host over owner-lane source machines",
+      "title": "Service host over a set of sources",
       "outcome": "The host serves a configured set of sources, each a born-pinned connection machine on its owner lane, with bounded handler admission tied to receiver credit and handlers on worker carriers reached through bounded Mpsc handoff with reply cells; one in-flight delivery per ordered link; handler disposition and credit intents are applied in order by the owner; drain stops credit, waits for admitted handlers under a bounded drain deadline and settles them; close settles through the owner-lane close state machine.",
       "dependsOn": [
         "S2",
