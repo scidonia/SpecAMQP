@@ -512,7 +512,8 @@ vectors.
         "a loopback connectPinned/PinnedConn echo runs through the package",
         "the superseded 0.10.1 modules are removed and rg shows no LeanIn import in lean/Spec, lean/Contracts, or lean/Proofs"
       ],
-      "commit": "leanin: add the client package skeleton"
+      "commit": "leanin: add the client package skeleton",
+      "branch": "wi/f1-leanin034"
     },
     {
       "id": "E0",
@@ -579,7 +580,8 @@ vectors.
         "deadline and cancellation controls settle as typed failures without recalling an accepted native read, and post-close operations are refused with the typed closed error",
         "every session call drains takeOutput and inputEof is called once on transport EOF"
       ],
-      "commit": "leanin: add the TCP and TLS channel"
+      "commit": "leanin: add the TCP and TLS channel",
+      "branch": "wi/f2-leanin034"
     },
     {
       "id": "E2",
@@ -763,7 +765,8 @@ vectors.
         "close with an in-flight read returns through the owner-lane close state machine without waiting for or cancelling the read, and leaves no unsettled work unaccounted",
         "deferred settlement and the connection epoch identity are preserved; SASL is negotiated inline before the AMQP open"
       ],
-      "commit": "leanin: add the client driver"
+      "commit": "leanin: add the client driver",
+      "branch": "wi/a1-leanin034"
     },
     {
       "id": "A2",
@@ -789,7 +792,8 @@ vectors.
         "a rejected credential is a typed failure, not a silent reconnect",
         "redaction is tested with an affirmative control and no key appears in logs"
       ],
-      "commit": "leanin: add SASL PLAIN credentials"
+      "commit": "leanin: add SASL PLAIN credentials",
+      "branch": "wi/a2-leanin034"
     },
     {
       "id": "S2",
@@ -815,7 +819,8 @@ vectors.
         "on loss, unsettled deliveries are marked link-detached and no old delivery tag is settled on a new link",
         "the cumulative settled ledger survives connection epochs; supervisor-root liveness holds and close settles after a retained failure"
       ],
-      "commit": "leanin: add the connection supervisor"
+      "commit": "leanin: add the connection supervisor",
+      "branch": "wi/s2-leanin034"
     },
     {
       "id": "S1",
@@ -845,7 +850,8 @@ vectors.
         "drain stops credit and waits for admitted handlers under a configured drain deadline, then settles them; deadline expiry is a typed outcome, not a silent hang",
         "close completes through the owner-lane close state machine and the peer observes CLOSE_RECEIVED then P1_EOF within a liveness harness bound (no product deadline)"
       ],
-      "commit": "leanin: add the service host"
+      "commit": "leanin: add the service host",
+      "branch": "wi/s1-leanin034"
     },
     {
       "id": "X0",
