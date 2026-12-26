@@ -463,6 +463,34 @@ vectors.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 9,
+      "source": "#proposal",
+      "reason": "The locked nixpkgs provides rabbitmq-server 4.0.9, not the spike's 4.3.1; B4 adds one dedicated additive input (nixpkgs-rabbitmq at rev 151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4) for the RabbitMQ smoke package/shell only, leaving existing inputs and closures unchanged.",
+      "changes": [
+        {
+          "item": "B4",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/amqp-leanin/scripts/rabbitmq-smoke.sh",
+            "packages/amqp-leanin/tests/rabbitmq",
+            "flake.nix",
+            "packages/amqp-leanin/lakefile.lean",
+            "packages/amqp-leanin/README.md"
+          ],
+          "to": [
+            "packages/amqp-leanin/scripts/rabbitmq-smoke.sh",
+            "packages/amqp-leanin/tests/rabbitmq",
+            "flake.nix",
+            "packages/amqp-leanin/lakefile.lean",
+            "packages/amqp-leanin/README.md",
+            "flake.lock"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/first-bus",
@@ -1371,7 +1399,8 @@ vectors.
         "packages/amqp-leanin/tests/rabbitmq",
         "flake.nix",
         "packages/amqp-leanin/lakefile.lean",
-        "packages/amqp-leanin/README.md"
+        "packages/amqp-leanin/README.md",
+        "flake.lock"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
