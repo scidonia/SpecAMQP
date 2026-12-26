@@ -51,7 +51,10 @@ the package build are offline. `amqp-leanin-echo`,
 `amqp-leanin-auth-contract`, `amqp-leanin-supervisor-contract`,
 `amqp-leanin-service-contract`, `amqp-leanin-addressing-contract`,
 `amqp-leanin-message-contract` and `amqp-leanin-disposition-contract` are
-non-default targets, so `lake build` alone builds only the library. Lake 4.35
+non-default targets, so `lake build` alone builds only the library. The
+live-broker smoke driver `amqp-leanin-rabbitmq-smoke` is a further non-default
+target built in the `rabbitmq-smoke` shell described under
+[RabbitMQ live smoke](#rabbitmq-live-smoke). Lake 4.35
 keeps a compiled configuration cache in the package's own `.lake/config`, which
 is not configurable; it is transient build state.
 
@@ -995,6 +998,82 @@ and no re-authentication. The carrier's sequential single-direction pump
 applies, so a write that requires peer input surfaces
 `.transport .writeNeedsRead`. The key text is carried undecoded as UTF-8, and
 no live broker or Service Bus smoke is part of these contracts.
+
+## RabbitMQ live smoke
+
+`packages/amqp-leanin/tests/rabbitmq/rabbitmq-contract.md` states the live
+broker scenarios RMQ1–RMQ7 against a local RabbitMQ 4.3.1 over a loopback TLS
+listener. The live run is a manual, off-gate invocation: it is never part of
+`scripts/gate.sh` or any broker-free contract suite.
+
+RabbitMQ 4.3.1 is supplied by the additive `nixpkgs-rabbitmq` flake input in
+`flake.nix`/`flake.lock`, pinned at rev
+`151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4` with locked hash
+`sha256-Miqqk/ammqnTUxaoCyvtwoPeLbI1ksFyLxi/CazZpWY=`, added at amendment
+revision 9 for RabbitMQ 4.3.1 provenance. A fresh machine that has not yet
+realised this flake must fetch that added input; it is not part of the existing
+Lean closure. The input supplies only the additive
+`packages.x86_64-linux.rabbitmq-server` output and the
+`devShells.x86_64-linux.rabbitmq-smoke` development shell (the `leanin` shell's
+native inputs plus that broker); the existing `nixpkgs` input, all other lock
+entries, and the Lean closures and shells are unchanged.
+
+The Lean driver root module `RabbitMQSmoke` lives under `tests/rabbitmq` and is
+the non-default Lake target `amqp-leanin-rabbitmq-smoke` (source directory
+`tests/rabbitmq`, linking `-luv`, `-lssl` and `-lcrypto` like the other
+contract drivers). Build it from the repository root in the `rabbitmq-smoke`
+shell:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline \
+  --no-update-lock-file .#rabbitmq-smoke --command bash -euc '
+cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && \
+  LAKE_NO_CACHE=1 lake build amqp-leanin-rabbitmq-smoke
+'
+```
+
+The compiled binary at
+`lean/.lake/amqp-leanin/build/bin/amqp-leanin-rabbitmq-smoke` takes one scenario
+identifier (`RMQ1`–`RMQ5`); running it directly needs `LD_LIBRARY_PATH` unset
+(`env -u LD_LIBRARY_PATH`). Run the whole smoke from the repository root with:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline \
+  --no-update-lock-file .#rabbitmq-smoke --command bash \
+  packages/amqp-leanin/scripts/rabbitmq-smoke.sh
+```
+
+Exit status 0 means every scenario and independent observation held, 1 means an
+assertion failed, and 2 means a setup failure. The script loudly asserts the
+broker's actual `rabbitmq-server` version is `4.3.1`; no version-selection
+logic exists in the code. It starts a scratch broker node on dynamically
+allocated loopback ports with a TLS listener reusing the existing channel
+fixtures `tests/channel/fixtures/trusted-ca.pem`, `trusted-leaf.pem` and
+`trusted-leaf-key.pem`, enables `rabbitmq_amqp1_0` and `rabbitmq_management`,
+and declares a scratch topology in the scratch vhost `smoke-vh` (queue
+`smoke-q` with dead-letter arguments to exchange `smoke-dlx` and queue
+`smoke-dlq`, plus a decoy queue `smoke-q` in `/` to show vhost selection). The
+scratch credential is generated at runtime and is never printed or committed.
+
+The Lean driver runs `RMQ1`–`RMQ5` through the public `AmqpLeanIn.Client` and
+`AmqpLeanIn.Auth` surfaces; the independent standard-library Python observer
+`tests/rabbitmq/observer.py` runs `RMQ6`–`RMQ7` via the management HTTP API
+state, a raw AMQP 1.0 TLS receive of the dead-letter message, and a raw
+settle-mode-second probe. The script scans the transcript for the generated
+credential and its Basic authorization header beside a same-detector positive
+control, atomically installs the sanitised transcript at
+`tests/rabbitmq/rabbitmq-live-transcript.txt`, and on every exit path stops the
+scratch broker node and removes the scratch directory.
+
+Observed broker limits: RabbitMQ's dead-letter `x-death`/`x-last-death-reason`
+reason is the broker's generic `rejected` and does not carry the caller's
+error condition or description; the broker refuses receiver settle mode
+`second` with `amqp:not-implemented` (so no receiver settle-mode option is
+added to the Lean client); management HTTP API queue counters may lag briefly
+after settlement; and the client has no explicit link-only detach API, so
+redelivery after teardown is exercised with connection close. A released
+delivery flips `first-acquirer` while `delivery-count` stays 0, and a
+connection close with an unsettled delivery increments `delivery-count` to 1.
 
 This package, the client driver, the authentication layer, the connection
 supervisor and the service host are unproved IO code, separate from the root

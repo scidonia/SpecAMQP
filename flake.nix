@@ -15,6 +15,12 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/b3d51a0365f6695e7dd5cdf3e180604530ed33b4";
 
+    # The RabbitMQ 4.3.1 server used only by the additive `rabbitmq-server`
+    # package output and the `rabbitmq-smoke` dev shell. The repository's main
+    # nixpkgs pin predates 4.3.1; this input is locked separately and does not
+    # change the existing shells or packages.
+    nixpkgs-rabbitmq.url = "github:NixOS/nixpkgs/151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4";
+
     mathlib = {
       url = "github:leanprover-community/mathlib4/56a005855ea17e0b0958f73ec801ae140b0a1679";
       flake = false;
@@ -71,6 +77,7 @@
     {
       self,
       nixpkgs,
+      nixpkgs-rabbitmq,
       mathlib,
       batteries,
       quote4,
@@ -88,6 +95,7 @@
       system = "x86_64-linux";
 
       pkgs = import nixpkgs { inherit system; };
+      rabbitmqPkgs = import nixpkgs-rabbitmq { inherit system; };
 
       # Lean `v4.35.0`, the toolchain the pinned mathlib revision expects. The
       # release tarball is pinned by SHA-256 rather than installed through elan:
@@ -520,15 +528,33 @@
           pkgs.openssl.dev
         ];
       };
+
+      # The dedicated live-smoke shell: the same LeanIn native inputs as the
+      # `leanin` shell plus the RabbitMQ server from the locked
+      # `nixpkgs-rabbitmq` input.
+      # It is additive; the `spec` and `leanin` shells keep their packages and
+      # environment.
+      rabbitmqSmokeShell = mkLeanShell {
+        name = "rabbitmq-smoke";
+        nativePackages = [
+          pkgs.libuv
+          pkgs.libuv.dev
+          pkgs.openssl
+          pkgs.openssl.dev
+          rabbitmqPkgs.rabbitmq-server
+        ];
+      };
     in
     {
       devShells.${system} = {
         spec = specShell;
         leanin = leaninShell;
+        rabbitmq-smoke = rabbitmqSmokeShell;
       };
 
       packages.${system} = {
         inherit leanDistribution leanWorkspace;
+        rabbitmq-server = rabbitmqPkgs.rabbitmq-server;
         default = specShell;
       };
     };
