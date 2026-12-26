@@ -438,6 +438,31 @@ vectors.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#proposal",
+      "reason": "B4's RabbitMQ live smoke needs a non-default Lean executable target in packages/amqp-leanin/lakefile.lean and its documentation in the package README, shared with B5 (additive entries only).",
+      "changes": [
+        {
+          "item": "B4",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/amqp-leanin/scripts/rabbitmq-smoke.sh",
+            "packages/amqp-leanin/tests/rabbitmq",
+            "flake.nix"
+          ],
+          "to": [
+            "packages/amqp-leanin/scripts/rabbitmq-smoke.sh",
+            "packages/amqp-leanin/tests/rabbitmq",
+            "flake.nix",
+            "packages/amqp-leanin/lakefile.lean",
+            "packages/amqp-leanin/README.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/first-bus",
@@ -1344,7 +1369,9 @@ vectors.
       "ownedPaths": [
         "packages/amqp-leanin/scripts/rabbitmq-smoke.sh",
         "packages/amqp-leanin/tests/rabbitmq",
-        "flake.nix"
+        "flake.nix",
+        "packages/amqp-leanin/lakefile.lean",
+        "packages/amqp-leanin/README.md"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
