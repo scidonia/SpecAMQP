@@ -1,3 +1,5 @@
+import Generated.Oasis.Fields
+import Generated.Oasis.Types
 import Spec.Codec
 
 /-!
@@ -34,12 +36,31 @@ encoding accepted from a peer need not be reproduced octet for octet by the clie
 re-encoding. What is preserved is the value: the descriptor, the body, a map's pair
 order, every annotation key, and every described type — including one the declared
 surface does not name.
+
+## Raw accessors
+
+A reader that wants a standard header, properties, or annotation fact without resolving the
+whole message can use the raw accessors below. They resolve a section by the declared type
+name through the generated descriptor table, matching either the generated ulong code or the
+declared symbolic descriptor name, and return the first matching section in wire order
+without merging duplicates. A declared field of a list-bodied section is located by its
+generated field table entry; an application-properties or annotation map entry is located by
+its key value.
+
+Every accessor returns the decoded `Spec.Codec.Value` exactly as the codec read it. No
+constructor is coerced, no declared default is applied (an absent `header` `delivery-count`
+is `none`, not `some (.uint 0)`), and there is no `redelivered` header field or attempt-count
+convention: the AMQP 1.0 header has none. Present and absent are distinct: a present
+`.uint 0` or `.boolean false` field is `some`, an omitted or explicit `.null` field-list
+entry is `none`, and an entry in a map whose key is present with a `.null` value is
+`some .null` because the key itself was carried.
 -/
 
 namespace SpecAMQP.Client
 
 open SpecAMQP.Harness (Octets)
 open SpecAMQP.Spec.Codec (Value Refusal decodeValue encodeValue refusal typeName)
+open SpecAMQP.Generated.Oasis (descriptorOf fields)
 
 /-- A message: its sections in wire order, each held as the complete described value the
 codec read. The descriptor stays in the value rather than becoming a resolved section
@@ -109,5 +130,86 @@ result a message rather than a concatenation of arbitrary values; the descriptor
 is not resolved, so an unknown or private described type is read like any other. -/
 def decodeMessage (bytes : Octets) : Except Refusal Message :=
   (decodeSections (bytes.size + 1) bytes 0 []).map (fun sections => ⟨sections⟩)
+
+/-- The two annotation sections a message can carry. -/
+inductive AnnotationSection where
+  | delivery
+  | message
+deriving Repr, DecidableEq
+
+/-- A raw annotation key: the two key forms AMQP admits for annotations. -/
+inductive AnnotationKey where
+  | symbol (text : String)
+  | ulong (code : Nat)
+deriving Repr, DecidableEq
+
+/-- The complete described section whose descriptor resolves to the declared section type
+named `typeName` — its generated ulong code or declared symbolic descriptor name — first in
+wire order, or `none` when the type name is not declared or no section carries its
+descriptor. The section is returned as the codec read it; duplicates are not merged. -/
+def sectionByDescriptor? (message : Message) (typeName : String) : Option Value :=
+  match descriptorOf typeName with
+  | none => none
+  | some descriptor =>
+    let code := descriptor.domain * 2 ^ 32 + descriptor.code
+    message.sections.find? fun
+      | .described (.ulong n) _ => n == code
+      | .described (.symbol text) _ => text == descriptor.name
+      | _ => false
+
+/-- The raw value of a declared field of a list-bodied section, resolved by the generated
+field table's owner and field name. An absent section, an unknown field name, a non-list
+body, a list shorter than the field's 1-based index, and an explicit `.null` at that index
+all yield `none`; any other value is returned unchanged. -/
+def sectionField? (message : Message) (typeName fieldName : String) : Option Value :=
+  match fields.find? (fun entry => entry.owner == typeName && entry.name == fieldName) with
+  | none => none
+  | some field =>
+    match sectionByDescriptor? message typeName with
+    | some (.described _ (.list items)) =>
+      match items.drop (field.index - 1) with
+      | [] => none
+      | .null :: _ => none
+      | value :: _ => some value
+    | _ => none
+
+/-- The raw header `delivery-count` value, `some` only when the field is present and non-null
+(including `.uint 0`); no declared default is applied. -/
+def headerDeliveryCount? (message : Message) : Option Value :=
+  sectionField? message "header" "delivery-count"
+
+/-- The raw header `first-acquirer` value, `some` only when the field is present and non-null
+(including `.boolean false`); no declared default is applied. -/
+def headerFirstAcquirer? (message : Message) : Option Value :=
+  sectionField? message "header" "first-acquirer"
+
+/-- The raw value of a declared standard properties field by field name. -/
+def propertiesField? (message : Message) (fieldName : String) : Option Value :=
+  sectionField? message "properties" fieldName
+
+/-- The raw value of an application-properties string key, or `none` when the section, map
+body, or key is absent; a present key whose value is `.null` is `some .null`. Only a string
+key matches. -/
+def applicationProperty? (message : Message) (key : String) : Option Value :=
+  match sectionByDescriptor? message "application-properties" with
+  | some (.described _ (.map pairs)) =>
+    (pairs.find? fun (k, _) => k == .string key).map Prod.snd
+  | _ => none
+
+/-- The raw value of a delivery or message annotation for a symbol or ulong key, matching
+the exact key constructor only; `none` when the section, map body, or key is absent. A
+present key whose value is `.null` is `some .null`. -/
+def annotation? (message : Message) (sectionKind : AnnotationSection)
+    (key : AnnotationKey) : Option Value :=
+  let typeName := match sectionKind with
+    | .delivery => "delivery-annotations"
+    | .message => "message-annotations"
+  let wireKey := match key with
+    | .symbol text => Value.symbol text
+    | .ulong code => Value.ulong code
+  match sectionByDescriptor? message typeName with
+  | some (.described _ (.map pairs)) =>
+    (pairs.find? fun (k, _) => k == wireKey).map Prod.snd
+  | _ => none
 
 end SpecAMQP.Client
