@@ -43,7 +43,10 @@ makes no assertions and reports one flushed line per parsed event:
   client Flow, with `drain` true, false, or `-` when the field is unset;
 * `P1_DISPOSITION role=<role> first=<first> last=<last> settled=<settled>
   state=<state>` for each parsed client Disposition, with `state` accepted,
-  released, rejected, or the canonical marker;
+  released, rejected, or the canonical marker; a rejected state appends
+  `rejected_fields=<n|-> error_fields=<n|-> error_condition=<sym|->
+  error_description=<str|-> info=<absent|present>` parsed from the rejected
+  state's described `error` composite, preserving the existing prefix;
 * `DISPOSITION_SENT role=<role> first=<first> last=<last> settled=<settled>
   state=<state>` for a Disposition the peer wrote to the caller (in `sv12` it
   settles the caller's outbound seed Transfer accepted as receiver role, and
@@ -185,6 +188,29 @@ service host boundary does not exist:
   succeeds and its byte-pinned SC1 scenario is green (a separate existing
   boundary from the absence evidence).
 
+At base revision `7bacdbc1c3f73b5e5cd746eadeba9efb2ae52e0a` the
+handler-returned disposition boundary does not exist:
+
+* **Absence evidence.** Base `packages/amqp-leanin/AmqpLeanIn/Service.lean`
+  declares no `Disposition` type and its `Handler` returns
+  `EAsync Client.Error Unit`; base `Host.lean` maps handler success only to
+  accepted settlement and handler failure to `Options.failureDisposition`
+  (`.release` or `.reject`) with no condition or description; base
+  `Client.rejectWithError` and `Supervisor.rejectWithError` are absent. Base
+  handlers return Unit, and `AmqpLeanIn.Service.Disposition` has no base
+  declaration.
+* **Equivalent-exposure check.** Base exposes no handler-returned accept,
+  release, or reject-with-error decision under another name; handler success
+  can only accept, handler failure follows the host policy without a
+  condition or description, and no handler-selected reject error exists.
+  Base policy release/reject is a host-level failure policy, not a handler
+  decision, and its `.reject` path auto-rejects handler faults.
+* **Detector-validity control.** On the same base tree, the existing `SV3`
+  (accepted disposition and Flow) and `SV5` (release policy disposition)
+  scenarios are the peer-parsed disposition detector controls, and `SV13`
+  exercises the client disposition detector. Base `Options.failureDisposition
+  := .reject` auto-rejects a handler fault.
+
 ### SV1
 
 **Multi-source serving accounts for every source.**
@@ -198,7 +224,7 @@ peer.
 **Given:** `peer.py sv1` accepts two sessions on one listener, mapping session 1
 to source A and session 2 to source B, with fixed PEM fixtures and an injected
 `HarnessClock` per source. The caller configures two sources A then B over that
-listener, each with a handler that returns immediately, and `Options` with the
+listener, each with a handler that returns `.accept`, and `Options` with the
 fixed CA bundle.
 
 **When:** the caller starts the host, calls `Host.accounting`, asks the peer
@@ -231,9 +257,9 @@ peer's ordered terminal stream `CLOSE_RECEIVED` then `P1_EOF`.
 `CLOSE_RECEIVED` on parsing the client's AMQP Close, then reads the TLS stream
 to its end and reports `P1_EOF conn=<n> close=<true|false>
 tls=<clean|ragged|timeout|error>`; the host configures `closeNotify := true`
-on the source supervisor. One source A is configured with a no-op handler and
-the default `Options.drainDeadline := none`; no delivery is sent and no handler
-is held.
+on the source supervisor. One source A is configured with a handler that
+returns `.accept` and the default `Options.drainDeadline := none`; no
+delivery is sent and no handler is held.
 
 **When:** the caller starts the host and reads the initial receiver Flow; calls
 `Host.close` and reads the peer's terminal stream under the harness liveness
@@ -333,7 +359,7 @@ thread id, and the delivery id returned by `Supervisor.send`, sends the fixed
 seed message (`MSG_D1`) via `Supervisor.send`, and returns; the handler records
 its OS thread id, the received message's exact Data payload, the prepare
 invocation count and completion flag observed at entry, and its result, then
-returns normally.
+returns `.accept`.
 
 **When:** the caller starts the host; awaits the peer's seeds `OUTBOUND` and
 `DISPOSITION_SENT` bound to the seed delivery number; reads `Host.accounting`
@@ -469,7 +495,8 @@ session with delivery ids from 0. The caller configures sources A then B over
 that listener with `Options.concurrency := 1` and fixed CA bundle; each source's
 `prepare` records its owner-lane TID and invocation count; each handler records
 its TID, received payload, entry and exit order, active and maximum active
-counters, then blocks on its caller-owned release channel.
+counters, blocks on its caller-owned release channel, and then returns
+`.accept`.
 
 **When:** the caller starts the host; the peer sends delivery 0 to session 1
 (source A) and the caller awaits A's handler entry; the peer sends delivery 0
@@ -526,8 +553,8 @@ peer, and a caller-owned handler release channel.
 **Given:** `peer.py sv3` serves one tagged session and routes `SEND 1 <payload>`
 with delivery ids from 0. The caller configures one source A whose host
 supervisor uses receiver credit window 1 and deferred receive; the handler
-records entry and exit counts, its TID, and the received payload, and blocks on
-a caller-owned release channel.
+records entry and exit counts, its TID, and the received payload, blocks on a
+caller-owned release channel, and then returns `.accept`.
 
 **When:** the caller starts the host and reads the initial receiver Flow; the
 peer sends delivery 0 on session 1 and the caller awaits handler entry and the
@@ -578,8 +605,8 @@ maps to source A, session 2 to source B) and routes `SEND <session>` per
 session with delivery ids from 0. The caller configures sources A and B with
 `Options.concurrency := 2` and fixed CA bundle; each source's `prepare` records
 its owner-lane TID and invocation count; each handler records its TID, received
-payload, entry and exit order, active and maximum active counters, and blocks
-on its source's caller-owned release channel.
+payload, entry and exit order, active and maximum active counters, blocks on
+its source's caller-owned release channel, and then returns `.accept`.
 
 **When:** the caller starts the host; the peer sends A0 (`MSG_D0`) on session 1
 and B0 (`MSG_D1`) on session 2; the caller awaits both handler entries before
@@ -617,7 +644,7 @@ detector-validity control on the same build detector).
 
 ### SV5
 
-**Release policy on handler failure never accepts.**
+**Handler release decision produces a matching released disposition.**
 
 **Actor:** a compiled Lean caller with a running `AmqpLeanIn.Host.Host` and a
 peer.
@@ -628,77 +655,97 @@ peer.
 
 **Given:** `peer.py sv5` serves one tagged session and routes
 `SEND 1 <payload>` with delivery ids from 0. One source A is configured with
-`Options.concurrency := 1` and `Options.failureDisposition := .release`; the
-handler records the exact received message and payload, returns normally for
-the control payload `MSG_D0`, and for the failure payload `MSG_D1` records the
-exact received message, counts the throw, and throws the typed
-`Client.Error.config`.
+`Options.concurrency := 1` and no `failureDisposition` option; the handler
+records the exact received message and payload, returns `.accept` for the
+control payload `MSG_D0`, and returns `.release` for the decision payload
+`MSG_D1`.
 
 **When:** the caller starts the host and reads the initial receiver Flow; the
 peer sends `MSG_D0`; the caller awaits the handler record and the peer's
-receiver-role settled accepted disposition bound to delivery 0; the peer sends
-`MSG_D1`; the caller awaits the failure handler record and the failure
-disposition; reads `Host.accounting`; closes the host; reads `CLOSE_RECEIVED`;
-and sends `PROBE` to read `STATS`.
+receiver-role settled accepted disposition bound to delivery 0 with its
+replenishing Flow; the peer sends `MSG_D1`; the caller awaits the handler
+record and the receiver-role settled released disposition with its replenishing
+Flow; waits for the settled accounting row; closes the host; reads
+`CLOSE_RECEIVED`; and sends `PROBE` to read `STATS`.
 
 **Then:** the control handler record's exact message is `MSG_D0` and its
 payload is `MSG_D0`; the control settlement is the receiver-role settled
 accepted disposition bound to delivery 0 with a replenishing Flow on the
 receiver ATTACH handle, the in-run affirmative control for the disposition
-detector; the failure handler record's exact message and payload are `MSG_D1`
-and the handler threw the typed `Client.Error.config` exactly once; the
-failure delivery's single disposition is receiver-role, settled, released,
-bound to `first=last=1` and never accepted, with a replenishing Flow on the
-same handle; the row A accounting ledgers `settled`, `outstanding`, and
+detector; the release handler record's exact message and payload are `MSG_D1`;
+the delivery 1 disposition is the single receiver-role settled released
+disposition bound to `first=last=1`, never accepted, with a replenishing Flow
+on the same handle; the row A accounting ledgers `settled`, `outstanding`, and
 `receivedUnsettled` are empty after settlement; close rows are `["A"]`; the
 peer's `CLOSE_RECEIVED` and `STATS` disposition counts are exactly 2 (the
-accepted control and the released failure), so no extra disposition was
-written for the failure.
+accepted control and the handler release decision), so no extra disposition
+was written.
 
-**Why:** a failed handler is released, never accepted, as observed per
-delivery at the peer, and sender-side accounting carries no inbound delivery.
+**Why:** a handler chooses release for a delivery and the library emits that
+released disposition to the peer while sender-side accounting carries no
+inbound delivery.
 
-**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
-recorded under the service host base observation above.
+**Base observation:** the handler-returned release boundary is absent at
+`7bacdbc1c3f73b5e5cd746eadeba9efb2ae52e0a` as recorded under the
+handler-disposition base observation above: base handler success maps only to
+accepted settlement and base policy release applies to a failed handler, not
+to a handler decision.
 
 ### SV6
 
-**Reject policy on handler failure never accepts.**
+**Handler reject(condition, description) carries its error fields, and a
+typed handler fault never auto-rejects.**
 
 **Actor:** a compiled Lean caller with a running `AmqpLeanIn.Host.Host` and a
 peer.
 
-**Boundary:** the peer's parsed `P1_DISPOSITION` lines, per-connection
-`CLOSE_RECEIVED` and `STATS` disposition counts, handler message records, and
-`AmqpLeanIn.Host.accounting`.
+**Boundary:** the peer's parsed `P1_DISPOSITION` lines including rejected error
+fields, per-connection `CLOSE_RECEIVED` and `STATS` disposition counts,
+handler message records, and `Host.close` rows.
 
 **Given:** `peer.py sv6` serves one tagged session and routes
 `SEND 1 <payload>` with delivery ids from 0. One source A is configured with
-`Options.concurrency := 1` and `Options.failureDisposition := .reject`; the
-handler records the exact received message and payload, returns normally for
-the control payload `MSG_D0`, and for the failure payload `MSG_D1` records the
-exact received message, counts the throw, and throws the typed
-`Client.Error.config`.
+`Options.concurrency := 1` and no `failureDisposition` option; the handler
+records the exact received message and payload, returns `.accept` for the
+control payload `MSG_D0`, returns `.reject "synthetic:service-reject"
+"synthetic service rejection"` for the reject payload `MSG_D1`, and throws the
+typed `Client.Error.config` for the fault payload `MSG_D2`.
 
-**When:** the same sequence as SV5: start, control `MSG_D0` and its accepted
-disposition, failure `MSG_D1` and its failure disposition, accounting, close,
-`CLOSE_RECEIVED`, and `PROBE`.
+**When:** the caller starts the host and reads the initial receiver Flow; the
+peer sends `MSG_D0` and the caller awaits its handler record, accepted
+disposition, and replenishing Flow; the peer sends `MSG_D1` and the caller
+awaits its handler record, rejected disposition with parsed error fields, and
+replenishing Flow; the peer sends `MSG_D2` and the caller awaits its handler
+record with the typed throw; closes the host; reads peer lines through
+`CLOSE_RECEIVED`; and sends `PROBE` to read `STATS`.
 
 **Then:** the control handler record and accepted disposition are bound to
-`MSG_D0` and delivery 0 exactly as in SV5 and are the in-run affirmative
-control; the failure handler record's exact message and payload are `MSG_D1`
-and the handler threw the typed `Client.Error.config` exactly once; the
-failure delivery's single disposition is receiver-role, settled, rejected,
-bound to `first=last=1` and never accepted, with a replenishing Flow on the
-same handle; the row A accounting ledgers `settled`, `outstanding`, and
-`receivedUnsettled` are empty after settlement; close rows are `["A"]`; the
-peer's `CLOSE_RECEIVED` and `STATS` disposition counts are exactly 2.
+`MSG_D0` and delivery 0 with a replenishing Flow and are the in-run affirmative
+control; the reject handler record's exact message and payload are `MSG_D1`,
+and delivery 1's single disposition is receiver-role, settled, rejected,
+bound to `first=last=1`, with `rejected_fields=1`, `error_fields=2`,
+`error_condition=sym:synthetic:service-reject`,
+`error_description=str:synthetic service rejection`, and `info=absent`, plus a
+replenishing Flow on the same handle; the fault handler record's exact message
+and payload are `MSG_D2` with the typed `Client.Error.config` thrown exactly
+once; the fault delivery has either no disposition or one receiver-role
+settled released disposition bound to `first=last=2`, never accepted and never
+rejected; close rows are `["A"]`; the peer's `CLOSE_RECEIVED` and `STATS`
+disposition counts are 2 (control and reject) when the fault had no disposition
+or 3 (control, reject, and released fault), never more, with no extra
+disposition.
 
-**Why:** a failed handler is rejected, never accepted, as observed per
-delivery at the peer, and sender-side accounting carries no inbound delivery.
+**Why:** a handler can reject with an AMQP error condition and description
+observed at the peer, while a typed handler fault is released or left
+unsettled rather than accepted or auto-rejected.
 
-**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
-recorded under the service host base observation above.
+**Base observation:** the handler-returned reject-with-error boundary is absent
+at `7bacdbc1c3f73b5e5cd746eadeba9efb2ae52e0a` as recorded under the
+handler-disposition base observation above; the handler fault-to-disposition
+boundary exists through base `Options.failureDisposition`, whose `.reject`
+policy auto-rejects a handler fault rather than releasing or leaving it
+unsettled. Base `SV3` and `SV5` are the accepted and released disposition
+detector controls on the same base tree.
 
 ### SV7
 
@@ -720,7 +767,8 @@ the source executor with `LeanIn.Task.MonadAsync.spawn` and caller-owned
 request and reply channels; the helper receives each request message, calls
 public `Supervisor.send` on the exact connected supervisor handle, and returns
 the delivery id over the reply channel. The handler records the exact received
-message and payload and blocks on a caller-owned release channel.
+message and payload, blocks on a caller-owned release channel, and then returns
+`.accept`.
 
 **When:** the caller starts the host and reads the initial receiver Flow; the
 peer sends inbound delivery 0 with `MSG_D0`; the caller awaits handler entry;
@@ -769,7 +817,7 @@ the peer's parsed `FLOW_SENT`, `SYNCED`, `P1_DISPOSITION`, and
 `SEND 1 <payload>` with delivery ids from 0. One source A is configured with
 `Options.concurrency := 1` and `Options.drainDeadline := some 5000` on A's
 injected `HarnessClock` (not advanced); the handler records its entry and
-payload and blocks on the caller's release channel.
+payload, blocks on the caller's release channel, and then returns `.accept`.
 
 **When:** the caller starts the host and reads the initial receiver Flow; the
 peer sends delivery 0 with `MSG_D0`; the caller awaits handler entry; starts
@@ -813,9 +861,9 @@ peer's parsed `FLOW_SENT`, `SYNCED`, `P1_DISPOSITION`, `CLOSE_RECEIVED`, and
 **Given:** `peer.py sv9` serves one tagged session and routes
 `SEND 1 <payload>` with delivery ids from 0. One source A is configured with
 `Options.concurrency := 1` and `Options.drainDeadline := some 1000` on A's
-injected `HarnessClock`; the handler returns normally for the control payload
-`MSG_D0` and records its entry and payload for the subject payload `MSG_D1`,
-then blocks on the caller's release channel.
+injected `HarnessClock`; the handler returns `.accept` for the control payload
+`MSG_D0`, and records its entry and payload for the subject payload `MSG_D1`,
+blocks on the caller's release channel, and then returns `.accept`.
 
 **When:** the caller starts the host and reads the initial receiver Flow; the
 peer sends control delivery 0 with `MSG_D0` and the caller awaits its accepted
@@ -846,5 +894,7 @@ expiry or teardown, with no replenishing Flow after expiry.
 `DrainOutcome` rather than a silent hang, and the unreturned delivery is never
 settled or credited.
 
-**Base observation:** absent at `a178156f52206199ccca123e25336efdb9eb2c7b` as
-recorded under the service host base observation above.
+**Base observation:** the SV9 assertion and accepted control are unchanged at
+`7bacdbc1c3f73b5e5cd746eadeba9efb2ae52e0a`; base `Service.Disposition` is
+absent and the base handler returns Unit. Base `SV9` exercises the same drain
+deadline, disposition, and EOF detector on the base tree.

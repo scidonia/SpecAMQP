@@ -71,12 +71,16 @@ proved is the point of that track's record.
   and redaction of credentials in renderings and errors. The connection supervisor
   `AmqpLeanIn.Supervisor` has its behavior contract under `tests/supervisor/`,
   and the service vocabulary and host (`AmqpLeanIn.Service`, `AmqpLeanIn.Host`)
-  have their behavior contract under `tests/service/`. The addressing options on
+  have their behavior contract under `tests/service/`, re-pinned for the
+  handler-returned disposition. The addressing options on
   the client driver, supervisor and service source (`AmqpLeanIn.Client`,
   `AmqpLeanIn.Supervisor`, `AmqpLeanIn.Service.Source`) have their behavior
   contract under `tests/addressing/`. The freeform message model's raw section
   and header accessors (`SpecAMQP.Client.Message`) have their behavior contract
-  under `tests/message/`. It is unproved IO code, a separate Lake
+  under `tests/message/`. The handler-returned disposition, reject-with-error and
+  send outcome (`AmqpLeanIn.Service.Handler`, `AmqpLeanIn.Client`,
+  `AmqpLeanIn.Supervisor`) have their behavior contract under
+  `tests/disposition/`. It is unproved IO code, a separate Lake
   package, and not part of the root `lake build`.
 - `scripts/` — generators, the ledger, the fetch/verify script, the endpoint drivers, and
   `loopback/`'s two-process transport evidence and shim.

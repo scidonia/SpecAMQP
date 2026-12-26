@@ -167,3 +167,14 @@ lean_exe «amqp-leanin-message-contract» where
   root := `MessageDriver
   srcDir := "tests/message"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
+The disposition behavior-contract driver. It lives under `tests/disposition` and is a
+separate, non-default target: it links the same native archives as the other contract
+targets, and building or running it is the focused contract check rather than part of the
+library build.
+-/
+lean_exe «amqp-leanin-disposition-contract» where
+  root := `DispositionDriver
+  srcDir := "tests/disposition"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

@@ -309,6 +309,37 @@ private def parseFlowSentLine (line : String) : Option FlowInfo :=
       parseFlowFields hS dcS lcS drainS (parseConnToken connTok)
   | _ => none
 
+private def listContains (keys : List String) (key : String) : Bool :=
+  keys.any (fun candidate => candidate == key)
+
+private def parseKeyTokensGo (keys : List String) :
+    List String → Option String → String → List (String × String) →
+      List (String × String)
+  | [], curKey, curVal, acc =>
+      match curKey with
+      | some k => acc ++ [(k, curVal)]
+      | none => acc
+  | tok :: rest, curKey, curVal, acc =>
+      match tok.splitOn "=" with
+      | [k, v] =>
+          if listContains keys k then
+            let acc' := match curKey with
+              | some ck => acc ++ [(ck, curVal)]
+              | none => acc
+            parseKeyTokensGo keys rest (some k) v acc'
+          else
+            let val' := if curVal.isEmpty then tok else curVal ++ " " ++ tok
+            parseKeyTokensGo keys rest curKey val' acc
+      | _ =>
+          let val' := if curVal.isEmpty then tok else curVal ++ " " ++ tok
+          parseKeyTokensGo keys rest curKey val' acc
+
+private def parseKeyTokens (word : String) (line : String)
+    (keys : List String) : List (String × String) :=
+  match afterWord word line with
+  | some toks => parseKeyTokensGo keys toks none "" []
+  | none => []
+
 private structure DispInfo where
   role : String
   first : Nat
@@ -317,6 +348,44 @@ private structure DispInfo where
   state : String
   conn : Option Nat := none
 deriving Repr
+
+private structure DispDetail where
+  role : String
+  first : Nat
+  last : Nat
+  settled : Bool
+  state : String
+  conn : Option Nat := none
+  rejectedFields : String := "-"
+  errorFields : String := "-"
+  errorCondition : String := "-"
+  errorDescription : String := "-"
+  info : String := "absent"
+deriving Repr
+
+private def dispositionDetailKeys : List String :=
+  ["role", "first", "last", "settled", "state", "conn",
+   "rejected_fields", "error_fields", "error_condition",
+   "error_description", "info"]
+
+private def parseDispositionDetail (line : String) : Option DispDetail := do
+  let kvs := parseKeyTokens "P1_DISPOSITION" line dispositionDetailKeys
+  let role ← kv? kvs "role"
+  let firstS ← kv? kvs "first"
+  let lastS ← kv? kvs "last"
+  let settledS ← kv? kvs "settled"
+  let state ← kv? kvs "state"
+  let first ← firstS.toNat?
+  let last ← lastS.toNat?
+  let settled ← parseBoolToken settledS
+  pure { role := role, first := first, last := last,
+         settled := settled, state := state,
+         conn := (kv? kvs "conn").bind String.toNat?,
+         rejectedFields := (kv? kvs "rejected_fields").getD "-",
+         errorFields := (kv? kvs "error_fields").getD "-",
+         errorCondition := (kv? kvs "error_condition").getD "-",
+         errorDescription := (kv? kvs "error_description").getD "-",
+         info := (kv? kvs "info").getD "absent" }
 
 private def parseDispositionLine (line : String) : Option DispInfo :=
   let kvs := kvsAfter "P1_DISPOSITION" line
@@ -1115,10 +1184,10 @@ private def scenarioSV1 (_e : Exec) (p : Peer) : EA Unit := do
   let clockB ← ioA Runtime.HarnessClock.new
   let sourceA : SvcSource :=
     { name := "A", host := "localhost", port := port.toUInt16,
-      clock := clockA, handler := fun _ => pure () }
+      clock := clockA, handler := fun _ => pure .accept }
   let sourceB : SvcSource :=
     { name := "B", host := "localhost", port := port.toUInt16,
-      clock := clockB, handler := fun _ => pure () }
+      clock := clockB, handler := fun _ => pure .accept }
   let opts : SvcOptions :=
     { caFile := some "../channel/fixtures/trusted-ca.pem" }
   let host ← expectHostOk
@@ -1235,6 +1304,7 @@ private def scenarioSV2 (_e : Exec) (p : Peer) : EA Unit := do
         { s with exited := true, exitOrder := order })
       set { st1 with active := st1.active - 1, nextOrder := order + 1 }
       pure ())
+    pure .accept
   let sourceA : SvcSource :=
     { name := "A", host := "localhost", port := port.toUInt16,
       clock := clockA, handler := handlerFor "A" releaseA, prepare := prepFor "A" }
@@ -1392,6 +1462,7 @@ private def scenarioSV3 (_e : Exec) (p : Peer) : EA Unit := do
       let st ← get
       set { st with exitCount := st.exitCount + 1 }
       pure ())
+    pure .accept
   let source : SvcSource :=
     { name := "A", host := "localhost", port := port.toUInt16,
       clock := clock, handler := handler }
@@ -1540,6 +1611,7 @@ private def scenarioSV4 (_e : Exec) (p : Peer) : EA Unit := do
         else { st with recordsB := closeFirstExit order st.recordsB }
       set { st1 with active := st1.active - 1, nextOrder := order + 1 }
       pure ())
+    pure .accept
   let sourceA : SvcSource :=
     { name := "A", host := "localhost", port := port.toUInt16,
       clock := clockA, handler := handlerFor "A" releaseA, prepare := prepFor "A" }
@@ -1723,126 +1795,300 @@ private def awaitSettlementState (p : Peer) (conn deliveryId deliveryCount
   | _, _ =>
       failAssert s!"{what}: expected one disposition and one Flow"
 
-/-! ## SV5/SV6 — failure disposition never accepts -/
+/-! ## SV5/SV6 — handler-returned release and reject decisions, and fault handling -/
 
-private structure FailureRecord where
+private structure DecisionRecord where
   message : CMessage
   payload : ByteArray
 
-private structure FailureSlot where
-  records : List FailureRecord := []
-  configThrows : Nat := 0
+private structure DecisionState where
+  records : List DecisionRecord := []
+  typedThrows : Nat := 0
 
-private def failureScenario (p : Peer)
-    (disposition : AmqpLeanIn.Service.FailureDisposition)
-    (failState : String) (label : String) : EA Unit := do
+private def decisionHandlerPayload (message : CMessage) :
+    LeanIn.Task.EAsync ClientError ByteArray := do
+  match messageData? message with
+  | some data => pure data
+  | none =>
+      throw (.protocol "amqp:internal-error" "unsupported"
+        "handler message is not one Data section")
+
+private def sv6Condition : String := "synthetic:service-reject"
+private def sv6Description : String := "synthetic service rejection"
+
+private def expectRejectedSettlement (p : Peer) (conn deliveryId deliveryCount
+    linkCredit handle : Nat) (condition description : String)
+    (what : String) : EA Unit := do
+  let mut disp : Option DispDetail := none
+  let mut flow : Option FlowInfo := none
+  for _ in [0:2] do
+    let line ← peerLine p what
+    if line.startsWith "P1_DISPOSITION " then
+      match parseDispositionDetail line with
+      | some d => disp := some d
+      | none => failSetup s!"{what}: malformed P1_DISPOSITION line: {line}"
+    else if line.startsWith "FLOW_SENT " then
+      match parseFlowSentLine line with
+      | some f => flow := some f
+      | none => failSetup s!"{what}: malformed FLOW_SENT line: {line}"
+    else
+      failAssert s!"{what}: expected a disposition or Flow line, got '{line.take 160}'"
+  match disp, flow with
+  | some d, some f => do
+      require (d.conn == some conn && d.role == "receiver" &&
+          d.first == deliveryId && d.last == deliveryId &&
+          d.settled && d.state == "rejected")
+        s!"{what}: disposition differs for delivery {deliveryId}: conn={repr d.conn} role={d.role} first={d.first} last={d.last} settled={d.settled} state={d.state}, expected receiver settled rejected bound to {deliveryId}"
+      require (d.rejectedFields == "1")
+        s!"{what}: rejected_fields is {d.rejectedFields}, expected 1"
+      require (d.errorFields == "2")
+        s!"{what}: error_fields is {d.errorFields}, expected 2"
+      require (d.errorCondition == s!"sym:{condition}")
+        s!"{what}: error_condition is {d.errorCondition}, expected sym:{condition}"
+      require (d.errorDescription == s!"str:{description}")
+        s!"{what}: error_description is {d.errorDescription}, expected str:{description}"
+      require (d.info == "absent")
+        s!"{what}: info is {d.info}, expected absent"
+      require (f.conn == some conn && f.handle == handle &&
+          f.deliveryCount == deliveryCount && f.linkCredit == linkCredit &&
+          f.drain != some true)
+        s!"{what}: replenishing Flow differs: conn={repr f.conn} handle={f.handle} delivery-count={f.deliveryCount} link-credit={f.linkCredit} drain={repr f.drain}, expected conn={conn} handle={handle} delivery-count={deliveryCount} link-credit={linkCredit} not-draining"
+  | _, _ =>
+      failAssert s!"{what}: expected one disposition and one Flow"
+
+private partial def awaitCloseWithDispositions (p : Peer) (what : String) :
+    EA (List DispInfo × CloseCounts) := do
+  let rec go (disps : List DispInfo) : EA (List DispInfo × CloseCounts) := do
+    let line ← peerLine p what
+    if line.startsWith "P1_DISPOSITION " then do
+      let d ← optionSetup (parseDispositionLine line)
+        s!"{what}: malformed P1_DISPOSITION line: {line}"
+      go (disps ++ [d])
+    else if line.startsWith "FLOW_SENT " then
+      go disps
+    else if line.startsWith "CLOSE_RECEIVED " then do
+      let c ← optionSetup (parseCloseReceivedLine line)
+        s!"{what}: malformed CLOSE_RECEIVED line: {line}"
+      pure (disps, c)
+    else
+      failAssert s!"{what}: expected disposition, Flow, or CLOSE_RECEIVED, got '{line.take 160}'"
+  go []
+
+private def scenarioSV5 (_e : Exec) (p : Peer) : EA Unit := do
   let port ← peerPort p
   let clock ← ioA Runtime.HarnessClock.new
-  let mutex ← ioA (Std.Mutex.new ({} : FailureSlot))
+  let mutex ← ioA (Std.Mutex.new ({} : DecisionState))
   let handler : SvcHandler := fun message => do
-    let payload ←
-      match messageData? message with
-      | some data => pure data
-      | none =>
-          throw (.protocol "amqp:internal-error" "unsupported"
-            "handler message is not one Data section")
+    let payload ← decisionHandlerPayload message
     ioClient (mutex.atomically do
       let st ← get
-      let record : FailureRecord := { message := message, payload := payload }
-      let configThrows := if payload == msgD1 then st.configThrows + 1 else st.configThrows
-      set { st with records := st.records ++ [record], configThrows := configThrows }
+      let record : DecisionRecord := { message := message, payload := payload }
+      set { st with records := st.records ++ [record] }
       pure ())
-    if payload == msgD1 then
-      throw .config
-    else pure ()
+    if payload == msgD0 then pure .accept
+    else if payload == msgD1 then pure .release
+    else
+      throw (.protocol "amqp:internal-error" "unsupported"
+        "unexpected handler payload")
   let source : SvcSource :=
     { name := "A", host := "localhost", port := port.toUInt16,
       clock := clock, handler := handler }
   let opts : SvcOptions :=
     { caFile := some "../channel/fixtures/trusted-ca.pem",
-      concurrency := 1,
-      failureDisposition := disposition }
+      concurrency := 1 }
   let host ← expectHostOk
     (← captureHost (AmqpLeanIn.Host.start [source] opts))
-    s!"{label} Host.start"
+    "SV5 Host.start"
   let receiverHandle ← expectAttaches p
   expectPeerExact p "CONNECT 1"
-  let initial ← expectFlowSent p s!"{label} initial Flow"
-  requireFlowOnConn initial 1 receiverHandle 0 1 none s!"{label} initial Flow"
+  let initial ← expectFlowSent p "SV5 initial Flow"
+  requireFlowOnConn initial 1 receiverHandle 0 1 none "SV5 initial Flow"
 
   pSendLine p s!"SEND 1 {toHex msgD0}"
-  expectInboundTagged p 1 0 (be32Tag 0) msgD0 s!"{label} control inbound 0"
-  waitOption 30000 s!"{label} control handler record" (mutex.atomically do
+  expectInboundTagged p 1 0 (be32Tag 0) msgD0 "SV5 control inbound 0"
+  waitOption 30000 "SV5 control handler record" (mutex.atomically do
     let st ← get
     pure (if st.records.length >= 1 then some () else none))
   let stControl ← ioA (mutex.atomically do pure (← get))
   let controlRecord ←
     match stControl.records with
     | [r] => pure r
-    | _ => failAssert s!"{label} expected one control handler record, got {stControl.records.length}"
+    | _ => failAssert s!"SV5 expected one control handler record, got {stControl.records.length}"
   require (controlRecord.payload == msgD0)
-    s!"{label} control handler payload differs from MSG_D0"
+    "SV5 control handler payload differs from MSG_D0"
   require (controlRecord.message == dataMessage msgD0)
-    s!"{label} control handler message differs from the exact MSG_D0 Data message"
-  require (stControl.configThrows == 0)
-    s!"{label} control handler threw config {stControl.configThrows} time(s)"
+    "SV5 control handler message differs from the exact MSG_D0 Data message"
+  require (stControl.typedThrows == 0)
+    s!"SV5 control handler threw typed config {stControl.typedThrows} time(s)"
   awaitSettlementState p 1 0 1 1 receiverHandle "accepted"
-    s!"{label} control settlement"
+    "SV5 control settlement"
 
   pSendLine p s!"SEND 1 {toHex msgD1}"
-  expectInboundTagged p 1 1 (be32Tag 1) msgD1 s!"{label} failure inbound 1"
-  waitOption 30000 s!"{label} failure handler record" (mutex.atomically do
+  expectInboundTagged p 1 1 (be32Tag 1) msgD1 "SV5 release inbound 1"
+  waitOption 30000 "SV5 release handler record" (mutex.atomically do
     let st ← get
-    pure (if st.records.length >= 2 && st.configThrows >= 1 then some () else none))
-  let stFail ← ioA (mutex.atomically do pure (← get))
-  let failureRecord ←
-    match stFail.records with
+    pure (if st.records.length >= 2 then some () else none))
+  let stRelease ← ioA (mutex.atomically do pure (← get))
+  let releaseRecord ←
+    match stRelease.records with
     | [_, r] => pure r
-    | _ => failAssert s!"{label} expected two handler records, got {stFail.records.length}"
-  require (failureRecord.payload == msgD1)
-    s!"{label} failure handler payload differs from MSG_D1"
-  require (failureRecord.message == dataMessage msgD1)
-    s!"{label} failure handler message differs from the exact MSG_D1 Data message"
-  require (stFail.configThrows == 1)
-    s!"{label} handler threw config {stFail.configThrows} time(s), expected typed Client.Error.config exactly once"
-  awaitSettlementState p 1 1 2 1 receiverHandle failState
-    s!"{label} failure settlement"
+    | _ => failAssert s!"SV5 expected two handler records, got {stRelease.records.length}"
+  require (releaseRecord.payload == msgD1)
+    "SV5 release handler payload differs from MSG_D1"
+  require (releaseRecord.message == dataMessage msgD1)
+    "SV5 release handler message differs from the exact MSG_D1 Data message"
+  require (stRelease.typedThrows == 0)
+    s!"SV5 release handler threw typed config {stRelease.typedThrows} time(s)"
+  awaitSettlementState p 1 1 2 1 receiverHandle "released"
+    "SV5 release decision settlement"
 
-  let rows ← expectHostOk (← captureHost (AmqpLeanIn.Host.accounting host))
-    s!"{label} Host.accounting"
+  let rows ← waitAccounting host 30000 "SV5 settled accounting" (fun rows =>
+    match rows with
+    | [row] =>
+        row.source == "A" &&
+        row.accounting.settled.isEmpty &&
+        row.accounting.outstanding.isEmpty &&
+        row.accounting.receivedUnsettled.isEmpty
+    | _ => false)
   match rows with
   | [row] =>
       require (row.source == "A")
-        s!"{label} accounting row source is '{row.source}', expected A"
+        s!"SV5 accounting row source is '{row.source}', expected A"
       require (row.accounting.settled.isEmpty &&
           row.accounting.outstanding.isEmpty &&
           row.accounting.receivedUnsettled.isEmpty)
-        s!"{label} row A ledgers are not empty after settlement: {repr row.accounting}"
-  | _ => failAssert s!"{label} expected one accounting row, got {rows.length}"
+        s!"SV5 row A ledgers are not empty after settlement: {repr row.accounting}"
+  | _ => failAssert s!"SV5 expected one accounting row, got {rows.length}"
 
   expectCloseRows (← captureHost (AmqpLeanIn.Host.close host)) ["A"]
-    s!"{label} Host.close"
-  let closeLine ← peerLine p s!"{label} CLOSE_RECEIVED"
+    "SV5 Host.close"
+  let closeLine ← peerLine p "SV5 CLOSE_RECEIVED"
   require (closeLine.startsWith "CLOSE_RECEIVED ")
-    s!"{label} expected CLOSE_RECEIVED, got '{closeLine.take 160}'"
+    s!"SV5 expected CLOSE_RECEIVED, got '{closeLine.take 160}'"
   let closeCounts ← optionSetup (parseCloseReceivedLine closeLine)
-    s!"{label} malformed CLOSE_RECEIVED line: {closeLine}"
+    s!"SV5 malformed CLOSE_RECEIVED line: {closeLine}"
   require (closeCounts.conn == 1)
-    s!"{label} CLOSE_RECEIVED conn {closeCounts.conn} differs from 1"
+    s!"SV5 CLOSE_RECEIVED conn {closeCounts.conn} differs from 1"
   require (closeCounts.dispositions == 2)
-    s!"{label} CLOSE_RECEIVED dispositions={closeCounts.dispositions}, expected exactly 2 (control accepted and failure {failState}, no extra disposition)"
+    s!"SV5 CLOSE_RECEIVED dispositions={closeCounts.dispositions}, expected exactly 2 (control accepted and release decision, no extra disposition)"
   pSendLine p "PROBE"
   let stats ← awaitStats p
   require (stats.attempts == 1 && stats.conns == 1)
-    s!"{label} peer STATS attempts={stats.attempts} conns={stats.conns}, expected one session"
+    s!"SV5 peer STATS attempts={stats.attempts} conns={stats.conns}, expected one session"
   require (stats.dispositions == 2)
-    s!"{label} peer STATS dispositions={stats.dispositions}, expected exactly 2 (control accepted and failure {failState}, no extra disposition)"
+    s!"SV5 peer STATS dispositions={stats.dispositions}, expected exactly 2 (control accepted and release decision, no extra disposition)"
 
-private def scenarioSV5 (_e : Exec) (p : Peer) : EA Unit :=
-  failureScenario p .release "released" "SV5"
+private def scenarioSV6 (_e : Exec) (p : Peer) : EA Unit := do
+  let port ← peerPort p
+  let clock ← ioA Runtime.HarnessClock.new
+  let mutex ← ioA (Std.Mutex.new ({} : DecisionState))
+  let handler : SvcHandler := fun message => do
+    let payload ← decisionHandlerPayload message
+    ioClient (mutex.atomically do
+      let st ← get
+      let typedThrows := if payload == msgD2 then st.typedThrows + 1 else st.typedThrows
+      let record : DecisionRecord := { message := message, payload := payload }
+      set { st with
+        records := st.records ++ [record]
+        typedThrows := typedThrows }
+      pure ())
+    if payload == msgD0 then pure .accept
+    else if payload == msgD1 then pure (.reject sv6Condition sv6Description)
+    else if payload == msgD2 then throw .config
+    else
+      throw (.protocol "amqp:internal-error" "unsupported"
+        "unexpected handler payload")
+  let source : SvcSource :=
+    { name := "A", host := "localhost", port := port.toUInt16,
+      clock := clock, handler := handler }
+  let opts : SvcOptions :=
+    { caFile := some "../channel/fixtures/trusted-ca.pem",
+      concurrency := 1 }
+  let host ← expectHostOk
+    (← captureHost (AmqpLeanIn.Host.start [source] opts))
+    "SV6 Host.start"
+  let receiverHandle ← expectAttaches p
+  expectPeerExact p "CONNECT 1"
+  let initial ← expectFlowSent p "SV6 initial Flow"
+  requireFlowOnConn initial 1 receiverHandle 0 1 none "SV6 initial Flow"
 
-private def scenarioSV6 (_e : Exec) (p : Peer) : EA Unit :=
-  failureScenario p .reject "rejected" "SV6"
+  pSendLine p s!"SEND 1 {toHex msgD0}"
+  expectInboundTagged p 1 0 (be32Tag 0) msgD0 "SV6 control inbound 0"
+  waitOption 30000 "SV6 control handler record" (mutex.atomically do
+    let st ← get
+    pure (if st.records.length >= 1 then some () else none))
+  let stControl ← ioA (mutex.atomically do pure (← get))
+  let controlRecord ←
+    match stControl.records with
+    | [r] => pure r
+    | _ => failAssert s!"SV6 expected one control handler record, got {stControl.records.length}"
+  require (controlRecord.payload == msgD0)
+    "SV6 control handler payload differs from MSG_D0"
+  require (controlRecord.message == dataMessage msgD0)
+    "SV6 control handler message differs from the exact MSG_D0 Data message"
+  require (stControl.typedThrows == 0)
+    s!"SV6 control handler threw typed config {stControl.typedThrows} time(s)"
+  awaitSettlementState p 1 0 1 1 receiverHandle "accepted"
+    "SV6 control settlement"
+
+  pSendLine p s!"SEND 1 {toHex msgD1}"
+  expectInboundTagged p 1 1 (be32Tag 1) msgD1 "SV6 reject inbound 1"
+  waitOption 30000 "SV6 reject handler record" (mutex.atomically do
+    let st ← get
+    pure (if st.records.length >= 2 then some () else none))
+  let stReject ← ioA (mutex.atomically do pure (← get))
+  let rejectRecord ←
+    match stReject.records with
+    | [_, r] => pure r
+    | _ => failAssert s!"SV6 expected two handler records, got {stReject.records.length}"
+  require (rejectRecord.payload == msgD1)
+    "SV6 reject handler payload differs from MSG_D1"
+  require (rejectRecord.message == dataMessage msgD1)
+    "SV6 reject handler message differs from the exact MSG_D1 Data message"
+  require (stReject.typedThrows == 0)
+    s!"SV6 reject handler threw typed config {stReject.typedThrows} time(s)"
+  expectRejectedSettlement p 1 1 2 1 receiverHandle sv6Condition sv6Description
+    "SV6 reject decision settlement"
+
+  pSendLine p s!"SEND 1 {toHex msgD2}"
+  expectInboundTagged p 1 2 (be32Tag 2) msgD2 "SV6 fault inbound 2"
+  waitOption 30000 "SV6 fault handler record" (mutex.atomically do
+    let st ← get
+    pure (if st.records.length >= 3 && st.typedThrows >= 1 then some () else none))
+  let stFault ← ioA (mutex.atomically do pure (← get))
+  let faultRecord ←
+    match stFault.records with
+    | [_, _, r] => pure r
+    | _ => failAssert s!"SV6 expected three handler records, got {stFault.records.length}"
+  require (faultRecord.payload == msgD2)
+    "SV6 fault handler payload differs from MSG_D2"
+  require (faultRecord.message == dataMessage msgD2)
+    "SV6 fault handler message differs from the exact MSG_D2 Data message"
+  require (stFault.typedThrows == 1)
+    s!"SV6 handler threw config {stFault.typedThrows} time(s), expected typed Client.Error.config exactly once"
+
+  expectCloseRows (← captureHost (AmqpLeanIn.Host.close host)) ["A"]
+    "SV6 Host.close"
+  let (faultDisps, closeCounts) ← awaitCloseWithDispositions p "SV6 close"
+  match faultDisps with
+  | [] => pure ()
+  | [d] =>
+      require (d.conn == some 1 && d.role == "receiver" &&
+          d.first == 2 && d.last == 2 && d.settled &&
+          d.state == "released")
+        s!"SV6 fault delivery 2 disposition differs: conn={repr d.conn} role={d.role} first={d.first} last={d.last} settled={d.settled} state={d.state}, expected receiver settled released bound to 2 and never accepted or rejected"
+  | _ => failAssert s!"SV6 fault delivery 2 has {faultDisps.length} dispositions, expected none or one released"
+  require (closeCounts.conn == 1)
+    s!"SV6 CLOSE_RECEIVED conn {closeCounts.conn} differs from 1"
+  let expectedCounts := 2 + faultDisps.length
+  require (closeCounts.dispositions == expectedCounts)
+    s!"SV6 CLOSE_RECEIVED dispositions={closeCounts.dispositions}, expected {expectedCounts} (control and rejected decisions plus fault released or absent)"
+  pSendLine p "PROBE"
+  let stats ← awaitStats p
+  require (stats.attempts == 1 && stats.conns == 1)
+    s!"SV6 peer STATS attempts={stats.attempts} conns={stats.conns}, expected one session"
+  require (stats.dispositions == expectedCounts)
+    s!"SV6 peer STATS dispositions={stats.dispositions}, expected {expectedCounts} (control and rejected decisions plus fault released or absent)"
 
 /-! ## SV7 — deferred settlement decision is preserved across the handoff -/
 
@@ -1962,7 +2208,7 @@ private def scenarioSV7 (_e : Exec) (p : Peer) : EA Unit := do
       pure ())
     let r ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv release)
     match r with
-    | .value () => pure ()
+    | .value () => pure .accept
     | other =>
         throw (.protocol "amqp:internal-error" "unsupported"
           s!"SV7 release channel closed: {repr other}")
@@ -2194,7 +2440,7 @@ private def scenarioSV12 (e : Exec) (p : Peer) : EA Unit := do
       set (some
         ({ tid := tid, payload := payload, preparedCount := count,
            preparedDone := done, result := "ok" } : HandlerRecord)))
-    pure ()
+    pure .accept
 
   let source : SvcSource :=
     { name := "A", host := "localhost", port := port.toUInt16,
@@ -2556,6 +2802,7 @@ private def scenarioSV8 (_e : Exec) (p : Peer) : EA Unit := do
       let st ← get
       set { st with exitCount := st.exitCount + 1 }
       pure ())
+    pure .accept
   let source : SvcSource :=
     { name := "A", host := "localhost", port := port.toUInt16,
       clock := clock, handler := handler }
@@ -2658,7 +2905,7 @@ private def scenarioSV9 (_e : Exec) (p : Peer) : EA Unit := do
       set { st with entries := st.entries ++ [payload] }
       pure ())
     if payload == msgD0 then
-      pure ()
+      pure .accept
     else if payload == msgD1 then do
       ioClient (mutex.atomically do
         let st ← get
@@ -2674,6 +2921,7 @@ private def scenarioSV9 (_e : Exec) (p : Peer) : EA Unit := do
         let st ← get
         set { st with subjectExits := st.subjectExits + 1 }
         pure ())
+      pure .accept
     else
       throw (.protocol "amqp:internal-error" "unsupported"
         "unexpected handler payload")
@@ -2764,7 +3012,7 @@ private def scenarioSV9 (_e : Exec) (p : Peer) : EA Unit := do
 private def scenarioSV10 (_e : Exec) (p : Peer) : EA Unit := do
   let port ← peerPort p
   let hc ← ioA Runtime.HarnessClock.new
-  let handler : SvcHandler := fun _ => pure ()
+  let handler : SvcHandler := fun _ => pure .accept
   let source : SvcSource :=
     { name := "A", host := "localhost", port := port.toUInt16,
       clock := hc, handler := handler }
