@@ -37,21 +37,21 @@ inputs to this package.
 The package is not part of the root `lake build`. Its default library sets
 `precompileModules := true`, so it needs the `leanin` shell's native inputs;
 build the library, the echo executable, and the channel, client,
-authentication, supervisor, service, addressing and message contract drivers
-from the repository root with:
+authentication, supervisor, service, addressing, message and disposition
+contract drivers from the repository root with:
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline --no-update-lock-file .#leanin --command \
-  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-message-contract'
+  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-message-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-disposition-contract'
 ```
 
 The first realisation of the flake needs the network; later shell entries and
 the package build are offline. `amqp-leanin-echo`,
 `amqp-leanin-channel-contract`, `amqp-leanin-client-contract`,
 `amqp-leanin-auth-contract`, `amqp-leanin-supervisor-contract`,
-`amqp-leanin-service-contract`, `amqp-leanin-addressing-contract` and
-`amqp-leanin-message-contract` are non-default targets, so `lake build` alone
-builds only the library. Lake 4.35
+`amqp-leanin-service-contract`, `amqp-leanin-addressing-contract`,
+`amqp-leanin-message-contract` and `amqp-leanin-disposition-contract` are
+non-default targets, so `lake build` alone builds only the library. Lake 4.35
 keeps a compiled configuration cache in the package's own `.lake/config`, which
 is not configurable; it is transient build state.
 
@@ -67,7 +67,7 @@ holding the public opaque boundary that re-exports those types and operations,
 `AmqpLeanIn.Supervisor` holding the long-lived owner-lane connection supervisor
 that reconnects client episodes and re-attaches its links,
 `AmqpLeanIn.Service` holding the service configuration vocabulary
-(`FailureDisposition`, `Handler`, `Source` and `Options`), and
+(`Disposition`, `Handler`, `Source` and `Options`), and
 `AmqpLeanIn.Host` holding the multi-source service host that serves each
 configured source on its own owner-lane supervisor with bounded handler
 admission on worker carriers.
@@ -191,7 +191,9 @@ The public surface is:
   the addressing fields `openHostname := none`, `senderSource := none`,
   `senderTarget := none`, `receiverSource := none` and `receiverTarget := none`;
 - `ReceiveMode` (`.autoSettle | .deferred`), `SettlementDecision` (`.accept |
-  .release | .reject`), and `Error` (`.transport AmqpLeanIn.Error | .closed |
+  .release | .reject | .rejectWithError condition description`), `SendOutcome`
+  (`.sent | .failed (condition? : Option String) (description? : Option String) |
+  .unknown`), and `Error` (`.transport AmqpLeanIn.Error | .closed |
   .authentication mechanism outcome | .config | .protocol condition reasonClass
   message`);
 - `Received { message, deliveryId, deliveryTag, epoch }`,
@@ -203,8 +205,9 @@ The public surface is:
 - `SaslHandler := AmqpLeanIn.Channel → LeanIn.Runtime.Pinned (Except Error Unit)`;
 - operations `connect (e : LeanIn.Runtime.Executor cap) (addr :
   Std.Net.SocketAddress) (host : String) (opts : Options) : LeanIn.Task.EAsync
-  Error Client`, `send`, `receive`, `receiveDeferred`, `accept`, `release`,
-  `reject`, `drainReceiver`, `accounting`, `drain`, `observations` and `close`.
+  Error Client`, `send`, `sendOutcome`, `receive`, `receiveDeferred`, `accept`,
+  `release`, `reject`, `rejectWithError`, `drainReceiver`, `accounting`,
+  `drain`, `observations` and `close`.
 
 `Message` is the freeform message model: `sections : List Value` holds each
 section as the complete described `Spec.Codec.Value` in wire order, preserving
@@ -259,9 +262,30 @@ wrong-lane call returns a typed transport error
 `.transport (.net (.io ...))`. `send` returns the delivery-number its transfer
 carries; `receive` returns a `Received` on an auto-settling client and
 `receiveDeferred` an opaque `Delivery` on a deferred client; `accept`,
-`release` and `reject` apply a `SettlementDecision` to a deferred delivery and
-refuse a delivery from another client or epoch as `.protocol` before writing
-any octet, while a repeated or sender-settled decision is a no-op.
+`release`, `reject` and `rejectWithError` apply a `SettlementDecision` to a
+deferred delivery and refuse a delivery from another client or epoch as
+`.protocol` before writing any octet, while a repeated or sender-settled
+decision is a no-op. `rejectWithError` emits a rejected disposition whose
+`error` composite carries the supplied condition symbol and description string
+verbatim, with no condition-vocabulary validation; `reject` keeps the rejected
+state with an empty field list and identical bytes.
+
+`sendOutcome` sends one message on the sender link and resolves its classified
+`SendOutcome`: `.sent` on an accepted disposition of the unsettled transfer;
+`.failed condition? description?` on a rejected disposition or a sender-link
+detach carrying an error, with each field `some` only when the wire carried
+that field and absent otherwise (a described disposition state that is neither
+`accepted` nor `rejected` also classifies `.failed none none`); and `.unknown`
+when the connection or link is lost, the peer or local side closes, a sender
+link detaches without an error, or a settled transfer receives no disposition
+before settlement resolves it. A pre-transfer refusal that writes no transfer
+returns a typed `Error`; every waiting outcome resolves on disposition, detach,
+loss, close or terminal failure. `send` remains the delivery-number operation.
+No sender settle-mode option exists, so the driver writes unsettled transfers;
+a settled transfer gets no broker disposition, and the outcome model classifies
+a settled transfer with no disposition as `unknown` without offering a
+selectable settled path.
+
 `drainReceiver` emits the receiver Flow with the AMQP `drain` flag and no new
 credit; `drain` stops sends and reports the ledger; `accounting` reports the
 ledger without stopping; `observations` reports the ordered read-only counters;
@@ -511,8 +535,8 @@ detector-validity control recorded there.
 - opaque keyed `Supervisor` and `Delivery` handles, the latter with read-only
   accessors `message`, `deliveryId`, `deliveryTag` and `epoch`;
 - `Message := AmqpLeanIn.Client.Message`, `Received :=
-  AmqpLeanIn.Client.Received` and `AccountingEntry :=
-  AmqpLeanIn.Client.AccountingEntry`;
+  AmqpLeanIn.Client.Received`, `SendOutcome := AmqpLeanIn.Client.SendOutcome`
+  and `AccountingEntry := AmqpLeanIn.Client.AccountingEntry`;
 - `Options` with required `clock : LeanIn.Runtime.HarnessClock` and optional
   fields `caFile := none`, `sasl := none`, `receiveMode := .autoSettle`,
   `writeBatchBytes := 16384`, `receiverCreditWindow := none`,
@@ -526,8 +550,9 @@ detector-validity control recorded there.
 - `Accounting { epoch, settled, outstanding, receivedUnsettled, linkDetached }`;
 - operations `connect (e : LeanIn.Runtime.Executor cap) (addr :
   Std.Net.SocketAddress) (host : String) (opts : Options) : LeanIn.Task.EAsync
-  Error Supervisor`, `send`, `receive`, `receiveDeferred`, `accept`, `release`,
-  `reject`, `accounting`, `linkDetached`, `drainReceiver` and `close`.
+  Error Supervisor`, `send`, `sendOutcome`, `receive`, `receiveDeferred`,
+  `accept`, `release`, `reject`, `rejectWithError`, `accounting`, `linkDetached`,
+  `drainReceiver` and `close`.
 
 `connect` must be called from an owner-lane step of `e`, runs the first
 `Client.connect` episode as epoch 1, and returns the typed error and no
@@ -549,12 +574,13 @@ with a null unsettled map; the supervisor performs no AMQP resume and keeps
 no unsettled-delivery map across epochs. On loss, both links are marked
 detached and the lost epoch's unsettled sent (`outstanding`) and received
 (`receivedUnsettled`) entries move to `linkDetached` with their origin epoch
-and exact delivery tag preserved. `accept`, `release` and `reject` refuse a
-delivery from another supervisor as `.foreignDelivery` and a delivery whose
-origin epoch was lost as `.linkDetached epoch`, before issuing any client
-request or writing any wire octet, even when a new link reuses the same
-numeric delivery tag. `linkDetached` reports whether a delivery of this
-supervisor belongs to a lost epoch. The cumulative `settled` ledger is
+and exact delivery tag preserved. `accept`, `release`, `reject` and
+`rejectWithError` refuse a delivery from another supervisor as
+`.foreignDelivery` and a delivery whose origin epoch was lost as
+`.linkDetached epoch`, before issuing any client request or writing any wire
+octet, even when a new link reuses the same numeric delivery tag.
+`linkDetached` reports whether a delivery of this supervisor belongs to a lost
+epoch. The cumulative `settled` ledger is
 idempotently merged by `(epoch, deliveryId, deliveryTag)` and reported sorted
 by `(epoch, deliveryId)` across epochs; `outstanding` and `receivedUnsettled`
 describe only the current epoch, and `Accounting.epoch` is the current or last
@@ -562,9 +588,15 @@ epoch. `receive` works only on an auto-settling supervisor (accepting each
 inbound delivery before handing over the `Received`) and `receiveDeferred` only
 on a deferred one; the wrong mode returns a typed `.protocol` illegal-state
 error. `send` waits for the next attachment while reconnecting; a send already
-accepted on a lost epoch is not replayed. A retained terminal failure resolves
-pending operations and later sends, receives and settlements with the
-retained `.client` failure and stops further reconnects. `drainReceiver` is
+accepted on a lost epoch is not replayed. `sendOutcome` follows the same send
+path and resolves its classified `SendOutcome`: a message still queued unsent
+waits for the next attachment and is sent on the new epoch, a transfer already
+written on a lost epoch resolves `.unknown` and is never replayed, a retained
+terminal failure resolves pending and later `sendOutcome` sends with the
+retained `.client` failure, and `close` resolves pending `sendOutcome` sends
+with `.closed`. A retained terminal failure resolves pending operations and
+later sends, receives and settlements with the retained `.client` failure and
+stops further reconnects. `drainReceiver` is
 idempotent: a repeated call while already draining writes no second drain
 Flow. When the connection is lost or reattaching it retains the drain intent
 and issues the client `drainReceiver` immediately after the replacement
@@ -620,11 +652,13 @@ as new surface at base
 detector-validity controls recorded there.
 
 Limits of the connection supervisor: there is no AMQP resume or unsettled
-delivery map, and an old delivery tag is never settled on a new link. A failed
-public `send` while attached is terminal with no recovery, so a queued send
-that meets a fresh transport failure also ends recovery terminally. A retained
-terminal failure is surfaced by `close` and resolves pending operations with
-that `.client` failure. No timeout or stop options are accepted; retry waits
+delivery map, and an old delivery tag is never settled on a new link. A
+transfer already written on a lost epoch resolves `sendOutcome` as `.unknown`
+and is not replayed; an outcome for a message never written waits for the next
+attachment. A failed public `send` while attached is terminal with no recovery,
+so a queued send that meets a fresh transport failure also ends recovery
+terminally. A retained terminal failure is surfaced by `close` and resolves
+pending operations with that `.client` failure. No timeout or stop options are accepted; retry waits
 use only the injected `HarnessClock`, and the contract evidence is a finite
 failure schedule that reaches and exceeds the 1 s cap (six recovery waits) and
 makes no unbounded lifetime or long-term backoff claim. The deferred and
@@ -642,14 +676,17 @@ part of these contracts; the service host has its own contract under
 `AmqpLeanIn.Service` holds the configuration vocabulary and `AmqpLeanIn.Host`
 the host that serves a configured list of sources:
 
-- `FailureDisposition` (`.release | .reject`), the owner's policy for a failed
-  handler's deferred delivery; neither policy accepts it;
+- `Disposition` (`.accept | .release | .reject (condition : String)
+  (description : String)`), the delivery disposition a handler chooses;
 - `Handler := AmqpLeanIn.Client.Message → LeanIn.Task.EAsync
-  AmqpLeanIn.Client.Error Unit`; a normal return settles the delivery
-  accepted, a typed `Client.Error` settles it by the failure disposition, and a
-  raw `IO.Error` escaping the handler is mapped to a typed
-  `.protocol "amqp:internal-error" "unsupported"` client failure and handled
-  the same way;
+  AmqpLeanIn.Client.Error AmqpLeanIn.Service.Disposition`; the host applies a
+  successful return's disposition directly (`accept`, `release`, or
+  `rejectWithError condition description`), while a typed `Client.Error` or a
+  raw `IO.Error` escaping the handler is a fault that releases the delivery (or
+  leaves it unsettled when release is refused or the epoch is lost), never
+  accepting and never auto-rejecting. The additive `Coe Unit Disposition` maps
+  a unit return to `.accept`, so existing `fun _ => pure ()` handlers keep
+  compiling and accepting;
 - `Source` with `name : String`, `host : String`, `port : UInt16`,
   `clock : LeanIn.Runtime.HarnessClock`, `handler : Handler`,
   `prepare : AmqpLeanIn.Supervisor.Supervisor → LeanIn.Task.EAsync
@@ -659,8 +696,7 @@ the host that serves a configured list of sources:
   the source's owner lane with the connected supervisor handle before the source
   serves;
 - `Options` with `caFile : Option System.FilePath := none`, `concurrency : Nat
-  := 1`, `failureDisposition := .release` and `drainDeadline : Option
-  Std.Time.Millisecond.Offset := none`.
+  := 1` and `drainDeadline : Option Std.Time.Millisecond.Offset := none`.
 
 `AmqpLeanIn.Host` exposes:
 
@@ -702,10 +738,13 @@ unsettled delivery in flight; a delivery is admitted only after reserving one
 of the host-wide `Options.concurrency` admission slots, and the worker runs
 the handler inline on its carrier and resolves a per-job reply join with the
 source's captured push. The source owner applies the outcome in order on its
-owner lane — accept on success, `release` or `reject` per
-`Options.failureDisposition` on failure, never accept — and the settlement
-releases the window credit and an admission slot. Ordering is one in-flight
-delivery per ordered link, with parallelism across sources bounded by
+owner lane — the handler's returned disposition (`accept`, `release`, or
+`rejectWithError condition description`), or `release` for a fault (a typed or
+raw handler fault, a refused handler-worker mailbox submission, or a lost
+worker), never accepting a fault and never auto-rejecting it — and the
+settlement releases the window credit and an admission slot. A suspended or
+drain-deadline-expired reply performs no settlement (SV9). Ordering is one
+in-flight delivery per ordered link, with parallelism across sources bounded by
 `Options.concurrency`.
 
 `drain` stops admission, posts `Supervisor.drainReceiver` to every source, and
@@ -732,10 +771,15 @@ returns the stored result; after close, `accounting` and `drain` return
 
 Limits of the service host: there is no AMQP resume or unsettled-delivery map
 and no redelivery of a lost-epoch delivery; settlement of such a delivery is
-refused by the supervisor. The handler reports only
-success or failure — the disposition is host policy rather than a
-handler-chosen transfer state — and there is no handler transaction grouping,
-CBS re-authentication, or Service Bus WebSocket/live smoke. `Host.start`
+refused by the supervisor. The handler chooses the delivery disposition
+(`accept`, `release`, or `reject(condition, description)`) and the library
+holds no failure policy; a handler fault, worker mailbox refusal or lost worker
+releases the delivery or leaves it unsettled (link-detached) when release is
+refused or the epoch is lost, never accepting and never auto-rejecting it.
+There is no condition-vocabulary validation, workflow envelope, settle-intent
+mapping, attempts convention, retry/dead-letter policy, or reporting layer in
+the library, and no handler transaction grouping, CBS re-authentication, or
+Service Bus WebSocket/live smoke. `Host.start`
 requires a running caller owner-lane step and owns its per-source threads and
 handler pool, one handler worker per concurrency unit. `Host` introduces no
 per-source reconnect extension beyond the supervisor's existing policy. There
@@ -776,16 +820,112 @@ means a setup failure that never reached the assertion. The scenarios cover
 multi-source serving and accounting, bounded host-wide concurrency with
 handlers on worker carriers and `prepare` on the source owner lane, window-one
 receiver credit released only at settlement, one in-flight delivery per link
-with parallelism across links, release and reject failure policies with a
-success control, deferred settlement preserved across the handler handoff,
+with parallelism across links, handler `release` and
+`reject(condition, description)` decisions with an accept control and a typed
+handler fault that releases or leaves the delivery unsettled without accepting
+or auto-rejecting it, deferred settlement preserved across the handler handoff,
 drain stopping credit and settling admitted handlers, typed drain-deadline
 expiry under the injected `HarnessClock`, idempotent close with the peer's
 `CLOSE_RECEIVED` then clean TLS end of stream, idempotent supervisor
 `drainReceiver` retained across reattachment, and the client receiver credit
 window's replenishment and over-window refusal paired with a default-option
-control. Every scenario is recorded in `service-contract.md` as new surface at
-base `a178156f52206199ccca123e25336efdb9eb2c7b`, with the base observations and
-detector-validity controls recorded there.
+control. Every scenario is recorded in `service-contract.md` with its base
+observation and detector-validity controls; SV1–SV4 and SV7–SV13b keep base
+`a178156f52206199ccca123e25336efdb9eb2c7b`, and SV5, SV6 and SV9 are recorded at
+base `7bacdbc1c3f73b5e5cd746eadeba9efb2ae52e0a` for the handler-returned
+disposition.
+
+## Disposition behavior contracts
+
+`tests/disposition/disposition-contract.md` states the disposition behavior
+contracts DS1–DS6b. DS1 drives the pure `SpecAMQP.Client.Settlement` and
+`SpecAMQP.Client.Disposition` boundaries through the `Client/Test/Settlement.lean`
+and `Client/Test/Transfer.lean` callers: it checks a rejected-with-error
+disposition whose `error` composite binds the supplied condition symbol and
+description string with the optional `info` map omitted, keeps the old
+reject-without-error state and bytes as an affirmative control, and checks
+generic disposition emission for both states. Run the pure checks from `lean/`
+in the `spec` shell:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline \
+  --no-update-lock-file .#spec --command bash -euc '
+cd lean && LAKE_NO_CACHE=1 lake env lean --run Client/Test/Settlement.lean && \
+  LAKE_NO_CACHE=1 lake env lean --run Client/Test/Transfer.lean
+'
+```
+
+DS2–DS6b are loopback contracts driven through the public `AmqpLeanIn.Client`
+and `AmqpLeanIn.Host` boundaries by the compiled `DispositionDriver.lean`
+caller (Lake target `amqp-leanin-disposition-contract`, root module
+`DispositionDriver`) and the independent Python standard-library loopback TLS
+peer `peer.py` with fixed certificates read-only from `tests/channel/fixtures/`
+and the AMQP codec helpers read-only from `tests/client/peer.py`. Build the
+contract driver and run one scenario from `packages/amqp-leanin/tests/disposition`,
+since the peer and fixture paths are relative to that directory:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline \
+  --no-update-lock-file .#leanin --command bash -euc '
+cd packages/amqp-leanin
+LAKE_NO_CACHE=1 lake build
+LAKE_NO_CACHE=1 lake build amqp-leanin-disposition-contract
+cd tests/disposition
+env -u LD_LIBRARY_PATH -u AMQP_LEANIN_POLICY_NAME -u AMQP_LEANIN_POLICY_KEY \
+  ../../../../lean/.lake/amqp-leanin/build/bin/amqp-leanin-disposition-contract DS2
+'
+```
+
+Use another `DS2`, `DS3`, `DS4a`, `DS4b`, `DS5`, `DS6a` or `DS6b` identifier
+for the other scenarios. Exit status 0 means the scenario's assertion holds
+(`<ID>: pass`), 1 means its own assertion failed, and 2 means a setup failure
+that never reached the assertion. The scenarios cover a deferred
+reject-with-error observed at the peer beside an old-reject empty-state control
+(DS2); `sendOutcome` returning `sent` on an accepted disposition and
+`failed(condition, description)` on a rejected disposition beside a
+delivery-number `send` control (DS3); `sendOutcome` returning `failed` with
+the parsed condition and description on a sender-link detach error (DS4a) and
+`unknown` on connection loss before a disposition (DS4b); a host handler's
+accept, release and reject(condition, description) decisions observed as
+matching peer dispositions (DS5); and a typed handler fault (DS6a) and a raw
+handler exception (DS6b) each releasing the delivery or leaving it unsettled,
+never accepted and never rejected. Every scenario is recorded in
+`disposition-contract.md` with its base observation and detector-validity
+controls.
+
+## Settlement, disposition, and send-outcome limits
+
+The rejected error, handler disposition and send outcome are generic AMQP 1.0
+mechanism: `condition` is emitted and parsed as an AMQP symbol and
+`description` as a string, verbatim, with no condition-vocabulary validation, no
+workflow envelope, no settle-intent mapping, no attempts convention, no retry or
+dead-letter policy, and no reporting layer in the library. The caller or
+deployment owns all provider and retry policy. The disposition layer carries a
+caller-supplied rejected state verbatim and validates only that it is a described
+delivery state.
+
+Measured live-provider limits from `RECORD/FirstBusSpike.md`: neither provider
+stores the rejected error condition or description in its dead-letter queue.
+RabbitMQ's death reason is the broker's generic `rejected` (`x-death` and the
+`x-last-death-*` annotations); Service Bus explicit reject dead-letters
+immediately with no dead-letter reason or description (only
+`x-opt-message-state: i32:0` on the DLQ message), while Service Bus
+`maxDeliveryCount` lock-expiry dead-lettering exposes `DeadLetterReason` and
+`DeadLetterErrorDescription` in the message's `application-properties`. A
+released delivery does not increment `delivery-count` on Service Bus (lock
+expiry does); RabbitMQ requeues on release with `delivery-count` still 0 and
+`first-acquirer` false, and increments `delivery-count` on link detach or
+connection loss. The AMQP header carries `delivery-count` and
+`first-acquirer`, not `redelivered`, and the raw accessors apply no
+attempt-count convention.
+
+On the send side, the driver writes unsettled transfers and has no sender
+settle-mode option: an accepted disposition is `sent`, a rejected disposition
+or sender-link detach carrying an error is `failed` with the wire's condition
+and description (absent wire fields stay absent), and connection or link loss,
+peer or local close, a detach without an error, or a settled transfer with no
+disposition resolves `unknown`. A settled transfer gets no broker disposition,
+so `sent` is never claimed for one.
 
 ## Addressing behavior contracts
 
@@ -838,9 +978,11 @@ Authentication is supplied by `AmqpLeanIn.Auth` with its behavior contracts
 under `tests/auth/`, the connection supervisor is `AmqpLeanIn.Supervisor` with
 its behavior contracts under `tests/supervisor/`, the service vocabulary
 and host are `AmqpLeanIn.Service` and `AmqpLeanIn.Host` with their behavior
-contracts under `tests/service/`, the addressing mechanism has its behavior
-contracts under `tests/addressing/`, and the freeform message model and its raw
-accessors have their behavior contracts under `tests/message/`.
+contracts under `tests/service/`, the rejected-error, send-outcome and
+handler-disposition contracts are under `tests/disposition/`, the addressing
+mechanism has its behavior contracts under `tests/addressing/`, and the
+freeform message model and its raw accessors have their behavior contracts
+under `tests/message/`.
 
 Limits of the authentication layer: `SaslHandler` carries only `Channel`, so
 the SASL exchange has no injected deadline or stop control and is not bounded

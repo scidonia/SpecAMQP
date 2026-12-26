@@ -30,10 +30,10 @@ vocabulary types, and declares the opaque handle and operations a caller uses.
 * `Accounting` lists peer-confirmed sent deliveries, outstanding sent deliveries, and
   received deliveries still unsettled by this client.
 
-The operations are `connect`, `send`, `receive`, `receiveDeferred`, `accept`, `release`,
-`reject`, `drainReceiver`, `accounting`, `drain`, `observations`, and `close`. `connect`
-must be called from a step on an owner lane of the supplied executor; the executor's
-carrier loop must stay alive until `close` completes.
+The operations are `connect`, `send`, `sendOutcome`, `receive`, `receiveDeferred`,
+`accept`, `release`, `reject`, `rejectWithError`, `drainReceiver`, `accounting`, `drain`,
+`observations`, and `close`. `connect` must be called from a step on an owner lane of the
+supplied executor; the executor's carrier loop must stay alive until `close` completes.
 -/
 
 namespace AmqpLeanIn.Client
@@ -63,6 +63,11 @@ transfer carries. -/
 def send (client : Client) (message : Message) : LeanIn.Task.EAsync Error Nat :=
   submitSend (client ClientKey.key).control message
 
+/-- Send one message on the client's sender link and wait for its classified outcome. -/
+def sendOutcome (client : Client) (message : Message) :
+    LeanIn.Task.EAsync Error SendOutcome :=
+  submitSendOutcome (client ClientKey.key).control message
+
 /-- Wait for one message the peer delivered on the client's receiver link, on an
 auto-settling client. -/
 def receive (client : Client) : LeanIn.Task.EAsync Error Received :=
@@ -83,6 +88,12 @@ def release (client : Client) (delivery : Delivery) : LeanIn.Task.EAsync Error U
 /-- Report a deferred delivery rejected. -/
 def reject (client : Client) (delivery : Delivery) : LeanIn.Task.EAsync Error Unit :=
   submitSettlement (client ClientKey.key).control delivery .reject
+
+/-- Report a deferred delivery rejected with an AMQP error condition and description. -/
+def rejectWithError (client : Client) (delivery : Delivery)
+    (condition : String) (description : String) : LeanIn.Task.EAsync Error Unit :=
+  submitSettlement (client ClientKey.key).control delivery
+    (.rejectWithError condition description)
 
 /-- Emit the receiver Flow with the AMQP `drain` flag and no new link credit. -/
 def drainReceiver (client : Client) : LeanIn.Task.EAsync Error Unit :=

@@ -1137,6 +1137,75 @@ def nonDeliveryState : Except String SpecAMQP.Spec.Codec.Value := do
   let descriptor ← descriptorOf "data"
   .ok (.described descriptor (.binary #[1, 2, 3]))
 
+/-- The `rejected` delivery state without an error: its declared descriptor and an empty
+field list, which omits the outcome's optional `error` field. -/
+def rejectedState : Except String SpecAMQP.Spec.Codec.Value := do
+  let descriptor ← descriptorOf "rejected"
+  .ok (.described descriptor (.list []))
+
+/-- The `rejected` delivery state carrying one `error` composite built from the supplied
+condition symbol and description string in that order, with the optional `info` map
+omitted. -/
+def rejectedWithErrorState (condition description : String) :
+    Except String SpecAMQP.Spec.Codec.Value := do
+  let rejected ← descriptorOf "rejected"
+  let error ← descriptorOf "error"
+  .ok (.described rejected
+    (.list [.described error (.list [.symbol condition, .string description])]))
+
+/-- Parse a rejected delivery state's error composite: require a described `rejected`
+outcome with one described `error` field whose field list is exactly
+`[.symbol condition, .string description]`, and return both strings. Wrong constructors,
+wrong counts, a wrong field type, and a present third or `info` field are refused with
+the observed shape. -/
+def rejectedErrorFields (state : SpecAMQP.Spec.Codec.Value) :
+    Except String (String × String) :=
+  match state with
+  | .described stateDescriptor (.list fields) =>
+      match SpecAMQP.Spec.Frame.typeOfDescriptor stateDescriptor with
+      | some declaration =>
+          if declaration.name ≠ "rejected" then
+            .error s!"the delivery state is a {declaration.name}, and rejected was expected"
+          else
+            match fields with
+            | [error] =>
+                match error with
+                | .described errorDescriptor (.list errorFields) =>
+                    match SpecAMQP.Spec.Frame.typeOfDescriptor errorDescriptor with
+                    | some errorDeclaration =>
+                        if errorDeclaration.name ≠ "error" then
+                          .error s!"the rejected state's field is a \
+                            {errorDeclaration.name}, and error was expected"
+                        else
+                          match errorFields with
+                          | [.symbol condition, .string description] =>
+                              .ok (condition, description)
+                          | other =>
+                              .error s!"the error composite's fields are {repr other}, \
+                                and [condition symbol, description string] (with info \
+                                omitted) was expected"
+                    | none =>
+                        .error "the rejected state's error descriptor names no declared type"
+                | other =>
+                    .error s!"the rejected state's field is a \
+                      {SpecAMQP.Spec.Codec.typeName other}, and a described error was \
+                      expected"
+            | other =>
+                .error s!"the rejected state carries {other.length} field(s), and exactly \
+                  one error field was expected"
+      | none => .error "the delivery-state descriptor names no declared type"
+  | other =>
+      .error s!"the delivery state is a {SpecAMQP.Spec.Codec.typeName other}, and a \
+        described rejected state was expected"
+
+/-- The parsed disposition state of a round trip, refusing a trip that did not succeed. -/
+def parsedDispositionState
+    (trip : Except String
+      (SpecAMQP.Spec.Frame.Frame × Octets × SpecAMQP.Spec.Frame.Frame)) :
+    Except String SpecAMQP.Spec.Codec.Value := do
+  let (frame, _, _) ← trip
+  fieldOfFrame frame "disposition" "state"
+
 /-- The expected disposition body for the fields the caller supplied. -/
 def expectedDispositionBody (role : LinkRole) (first last : Nat) (settled : Bool)
     (state : Option SpecAMQP.Spec.Codec.Value) :
@@ -1243,6 +1312,148 @@ def transactionalDispositionSteps : Except String (List Finding) := do
   let state ← transactionalState
   let trip := dispositionRoundTrip session engine .receiver 11 11 false (some state)
   .ok (dispositionFindings "transactional" .receiver 11 11 false state trip)
+
+/-- The error condition symbol a rejected-with-error disposition carries. -/
+def rejectedDispositionCondition : String := "synthetic:disposition-condition"
+
+/-- The error description a rejected-with-error disposition carries. -/
+def rejectedDispositionDescription : String := "synthetic disposition description"
+
+/-- A rejected-with-error state and the old empty rejected state are written and parsed
+back for a receiver's single-delivery range, binding the nested error's condition symbol
+and description string to the supplied inputs and proving the optional info map is absent. -/
+def rejectedDispositionSteps : Except String (List Finding) := do
+  let (session, engine) ← dispositionSetup
+  let condition := rejectedDispositionCondition
+  let description := rejectedDispositionDescription
+  let state ← rejectedWithErrorState condition description
+  let trip := dispositionRoundTrip session engine .receiver 71 71 true (some state)
+  .ok
+    (dispositionFindings "rejected-with-error" .receiver 71 71 true state trip
+     ++
+     [ checked "the rejected-with-error disposition state is described rejected with one \
+         error field"
+         (do
+           let parsed ← parsedDispositionState trip
+           match parsed with
+           | .described descriptor (.list fields) =>
+               match SpecAMQP.Spec.Frame.typeOfDescriptor descriptor with
+               | some declaration =>
+                   if declaration.name ≠ "rejected" then
+                     .error s!"the state is a {declaration.name}, and rejected was expected"
+                   else
+                     match fields with
+                     | [.described errorDescriptor (.list _)] =>
+                         match SpecAMQP.Spec.Frame.typeOfDescriptor errorDescriptor with
+                         | some errorDeclaration =>
+                             if errorDeclaration.name = "error" then
+                               .ok "rejected with one described error field"
+                             else
+                               .error s!"the rejected state's field is a \
+                                 {errorDeclaration.name}, and error was expected"
+                         | none =>
+                             .error "the rejected state's error descriptor names no \
+                               declared type"
+                     | other =>
+                         .error s!"the rejected state carries {other.length} field(s), \
+                           and exactly one described error field was expected"
+               | none => .error "the state descriptor names no declared type"
+           | other =>
+               .error s!"the state is a {SpecAMQP.Spec.Codec.typeName other}, and a \
+                 described rejected state was expected"),
+       checked "the rejected-with-error disposition error carries the supplied condition \
+           symbol"
+         (do
+           let parsed ← parsedDispositionState trip
+           let (condition, _) ← rejectedErrorFields parsed
+           if condition == rejectedDispositionCondition then
+             .ok s!"condition {condition}"
+           else
+             .error s!"the rejected error's condition symbol is {repr condition}, and \
+               {repr rejectedDispositionCondition} was supplied"),
+       checked "the rejected-with-error disposition error carries the supplied description \
+           string"
+         (do
+           let parsed ← parsedDispositionState trip
+           let (_, description) ← rejectedErrorFields parsed
+           if description == rejectedDispositionDescription then
+             .ok s!"description {description}"
+           else
+             .error s!"the rejected error's description string is {repr description}, \
+               and {repr rejectedDispositionDescription} was supplied"),
+       checked "the rejected-with-error disposition error omits the optional info map"
+         (do
+           let parsed ← parsedDispositionState trip
+           match parsed with
+           | .described stateDescriptor (.list [error]) =>
+               match SpecAMQP.Spec.Frame.typeOfDescriptor stateDescriptor with
+               | some stateDeclaration =>
+                   if stateDeclaration.name ≠ "rejected" then
+                     .error s!"the state is a {stateDeclaration.name}, and rejected was \
+                       expected"
+                   else
+                     match error with
+                     | .described errorDescriptor (.list errorFields) =>
+                         match SpecAMQP.Spec.Frame.typeOfDescriptor errorDescriptor with
+                         | some errorDeclaration =>
+                             if errorDeclaration.name ≠ "error" then
+                               .error s!"the rejected state's field is a \
+                                 {errorDeclaration.name}, and error was expected"
+                             else
+                               match errorFields with
+                               | [.symbol condition, .string description] =>
+                                   if condition == rejectedDispositionCondition &&
+                                       description == rejectedDispositionDescription then
+                                     .ok "the error composite carries exactly the \
+                                       supplied condition symbol and description string \
+                                       with info omitted"
+                                   else
+                                     .error s!"the rejected error carries condition \
+                                       {repr condition} and description {repr description}, \
+                                       and {repr rejectedDispositionCondition} with \
+                                       {repr rejectedDispositionDescription} was supplied"
+                               | other =>
+                                   .error s!"the error composite's fields are {repr other}, \
+                                     and exactly [condition symbol, description string] \
+                                     (with info omitted) was expected"
+                         | none =>
+                             .error "the rejected state's error descriptor names no \
+                               declared type"
+                     | other =>
+                         .error s!"the rejected state's field is a \
+                           {SpecAMQP.Spec.Codec.typeName other}, and a described error \
+                           was expected"
+               | none => .error "the state descriptor names no declared type"
+           | other =>
+               .error s!"the state is {repr other}, and a described rejected state \
+                 carrying one described error field was expected") ])
+
+/-- The old empty rejected state is written and parsed back for a receiver's
+single-delivery range, keeping the empty rejected field list and the writer's octets. -/
+def rejectedNoErrorDispositionSteps : Except String (List Finding) := do
+  let (session, engine) ← dispositionSetup
+  let state ← rejectedState
+  let trip := dispositionRoundTrip session engine .receiver 72 72 true (some state)
+  .ok
+    (dispositionFindings "rejected-no-error" .receiver 72 72 true state trip
+     ++
+     [ checked "the rejected-no-error disposition state is described rejected with an \
+         empty field list"
+         (do
+           let parsed ← parsedDispositionState trip
+           match parsed with
+           | .described descriptor (.list fields) =>
+               match SpecAMQP.Spec.Frame.typeOfDescriptor descriptor with
+               | some declaration =>
+                   if declaration.name = "rejected" && fields.isEmpty then
+                     .ok "rejected with an empty field list"
+                   else
+                     .error s!"the state is a {declaration.name} with {fields.length} \
+                       field(s), and rejected with an empty field list was expected"
+               | none => .error "the state descriptor names no declared type"
+           | other =>
+               .error s!"the state is a {SpecAMQP.Spec.Codec.typeName other}, and a \
+                 described rejected state was expected") ])
 
 /-- A refused disposition check with its own session, plus the valid control that runs in
 the same check and through the same detector. -/
@@ -1500,6 +1711,17 @@ def allFindings : List Finding :=
    | .ok findings => findings
    | .error message =>
        [failed "a transactional-state disposition is written and parsed back" message])
+  ++
+  (match rejectedDispositionSteps with
+   | .ok findings => findings
+   | .error message =>
+       [failed "a rejected-with-error disposition is written and parsed back" message])
+  ++
+  (match rejectedNoErrorDispositionSteps with
+   | .ok findings => findings
+   | .error message =>
+       [failed "a rejected-no-error disposition keeps the empty rejected state and bytes"
+         message])
   ++
   (match stringStateCase with
    | .ok findings => findings

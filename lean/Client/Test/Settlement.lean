@@ -110,6 +110,17 @@ def releaseDeliveryNumber : Nat := 31
 delivery numbers, so the reject frame's range cannot be satisfied by their values. -/
 def rejectDeliveryNumber : Nat := 37
 
+/-- The delivery number the caller rejects with an error. It differs from every other
+decision's delivery number, so the reject-with-error frame's range cannot be satisfied
+by another scenario's value. -/
+def rejectWithErrorDeliveryNumber : Nat := 71
+
+/-- The error condition symbol the caller supplies with the reject-with-error decision. -/
+def rejectWithErrorCondition : String := "synthetic:rejected-condition"
+
+/-- The error description the caller supplies with the reject-with-error decision. -/
+def rejectWithErrorDescription : String := "synthetic rejection description"
+
 /-- The delivery number the caller modifies. It differs from every other decision's
 delivery number, so the modify frame's range cannot be satisfied by their values. -/
 def modifyDeliveryNumber : Nat := 43
@@ -252,6 +263,103 @@ def modifiedState : Except String SpecAMQP.Spec.Codec.Value :=
   | some descriptor =>
       .ok (.described (.ulong (descriptor.domain * 2 ^ 32 + descriptor.code)) (.list []))
   | none => .error "the declared surface has no modified outcome"
+
+/-- The `rejected` delivery state carrying one `error` composite: the generated
+descriptors for `rejected` and `error`, with the error's two-item field list holding the
+supplied condition symbol and description string and the optional `info` map omitted. -/
+def rejectedStateWithError (condition description : String) :
+    Except String SpecAMQP.Spec.Codec.Value := do
+  let rejected ←
+    match SpecAMQP.Generated.Oasis.descriptorOf "rejected" with
+    | some descriptor =>
+        .ok (.ulong (descriptor.domain * 2 ^ 32 + descriptor.code))
+    | none => .error "the declared surface has no rejected outcome"
+  let error ←
+    match SpecAMQP.Generated.Oasis.descriptorOf "error" with
+    | some descriptor =>
+        .ok (.ulong (descriptor.domain * 2 ^ 32 + descriptor.code))
+    | none => .error "the declared surface has no error composite"
+  .ok (.described rejected
+    (.list [.described error (.list [.symbol condition, .string description])]))
+
+/-- The `rejected` state's one-error shape, refusing any other outcome, any other field
+count, and any non-`error` described field, with a detail naming the observed shape. -/
+def rejectedErrorShape (state : SpecAMQP.Spec.Codec.Value) : Except String String :=
+  match state with
+  | .described stateDescriptor (.list fields) =>
+      match SpecAMQP.Spec.Frame.typeOfDescriptor stateDescriptor with
+      | some declaration =>
+          if declaration.name ≠ "rejected" then
+            .error s!"the state is a {declaration.name}, and rejected was expected"
+          else
+            match fields with
+            | [error] =>
+                match error with
+                | .described errorDescriptor (.list errorFields) =>
+                    match SpecAMQP.Spec.Frame.typeOfDescriptor errorDescriptor with
+                    | some errorDeclaration =>
+                        if errorDeclaration.name ≠ "error" then
+                          .error s!"the rejected state's field is a \
+                            {errorDeclaration.name}, and error was expected"
+                        else if errorFields.length ≠ 2 then
+                          .error s!"the error composite carries {errorFields.length} \
+                            field(s), and exactly two (condition symbol and description \
+                            string, with info omitted) were expected"
+                        else
+                          .ok s!"rejected carrying one error with \
+                            {errorFields.length} fields and info omitted"
+                    | none =>
+                        .error "the rejected state's error descriptor names no declared type"
+                | other =>
+                    .error s!"the rejected state's field is a \
+                      {SpecAMQP.Spec.Codec.typeName other}, and a described error was \
+                      expected"
+            | other =>
+                .error s!"the rejected state carries {other.length} field(s), and exactly \
+                  one error field was expected"
+      | none => .error "the state descriptor names no declared type"
+  | other =>
+      .error s!"the state is a {SpecAMQP.Spec.Codec.typeName other}, and a described \
+        rejected state was expected"
+
+/-- Parse a rejected delivery state's error composite: require a described `rejected`
+outcome with one described `error` field whose field list is exactly
+`[.symbol condition, .string description]`, and return both strings. Wrong constructors,
+wrong counts, a wrong field type, and a present third or `info` field are refused with
+the observed shape. -/
+def parsedRejectedError (state : SpecAMQP.Spec.Codec.Value) :
+    Except String (String × String) := do
+  let _ ← rejectedErrorShape state
+  match state with
+  | .described _ (.list [.described _ (.list [.symbol condition, .string description])]) =>
+      .ok (condition, description)
+  | .described _ (.list [.described _ (.list fields)]) =>
+      .error s!"the error composite's fields are {repr fields}, and [condition symbol, \
+        description string] was expected"
+  | _ =>
+      .error "the state is not a described rejected outcome carrying one described error"
+
+/-- The frame a check expects for a rejected disposition with the empty rejected state,
+built from the generated `disposition` descriptor and written through the frame writer. -/
+def expectedRejectWithoutErrorFrame (role : LinkRole) (number : Nat) (settled : Bool) :
+    Except String SpecAMQP.Spec.Frame.Frame := do
+  let rejected ← rejectedState
+  let descriptor ←
+    match SpecAMQP.Generated.Oasis.descriptorOf "disposition" with
+    | some descriptor =>
+        .ok (.ulong (descriptor.domain * 2 ^ 32 + descriptor.code))
+    | none => .error "the declared surface has no disposition performative"
+  let body : SpecAMQP.Spec.Codec.Value :=
+    .described descriptor
+      (.list [.boolean (roleBool role), .uint number, .uint number, .boolean settled,
+        rejected])
+  .ok
+    { doff := 2
+      frameType := .amqp
+      channel := settlementChannel
+      extended := #[]
+      body := some body
+      payload := #[] }
 
 /-- The declared type a delivery state's descriptor names, for a failure's detail. -/
 def stateTypeName (value : SpecAMQP.Spec.Codec.Value) : String :=
@@ -430,6 +538,21 @@ def rejectSteps : Except String (List Finding) := do
           else
             .error s!"the disposition state is {stateTypeName decoded}, and rejected with \
               an empty field list was expected")),
+      checked "the reject without error emits the expected writer octets for the empty \
+          rejected state"
+        (do
+          let expected ← expectedRejectWithoutErrorFrame settlementRole
+            rejectDeliveryNumber true
+          match SpecAMQP.Spec.Frame.writeFrame expected with
+          | .ok written =>
+              if written == octets then .ok s!"{written.size} octets"
+              else
+                .error s!"the emitted buffer is {octets.size} octets, and the frame \
+                  writer produces {written.size} for the expected empty rejected state \
+                  frame"
+          | .error refusal =>
+              .error s!"the frame writer refused the expected empty rejected state \
+                frame: {refusal.message}"),
       checked "the reject reports the disposed delivery range after its octets"
         (match effects with
          | [.octets _, .notification (.disposed first last)] =>
@@ -442,6 +565,88 @@ def rejectSteps : Except String (List Finding) := do
              .error s!"the reject's effects are {repr other}, and one disposition frame \
                followed by .disposed {rejectDeliveryNumber} {rejectDeliveryNumber} was \
                expected") ]
+
+/-- The checks a settlement caller's reject-with-error request produces: one complete
+disposition frame on the caller's channel, the caller's role and delivery range, the
+policy's settlement under the current default-first API, the rejected state carrying one
+error whose condition symbol and description string are the exact supplied values, and
+the disposition notification beside the octets. -/
+def rejectWithErrorSteps : Except String (List Finding) := do
+  let session ← begunSession settlementChannel
+  let settlement := SpecAMQP.Client.Settlement.Settlement.new session
+  let delivery : Delivery :=
+    { role := settlementRole, deliveryNumber := rejectWithErrorDeliveryNumber }
+  let (_, effects) ←
+    match SpecAMQP.Client.Settlement.Settlement.step session settlement
+        (Event.request (.rejectWithError delivery rejectWithErrorCondition
+          rejectWithErrorDescription)) with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the reject-with-error request was refused: {refusal.condition} \
+          {refusal.message}"
+  let octets ← singleFrame (buffersOf effects)
+  let frame ← readOneFrame octets
+  .ok
+    [ checked "the reject with error emits one disposition frame on the caller's channel"
+        (frameShape frame "disposition" settlementChannel),
+      checked "the disposition names the caller's receiver role"
+        (parsedBool frame "disposition" "role" |>.bind (fun bit =>
+          if bit == roleBool settlementRole then .ok (roleName settlementRole)
+          else
+            .error s!"the role bit is {bit}, and {roleName settlementRole} \
+              ({roleBool settlementRole}) was expected")),
+      checked "the disposition names the caller's first rejected delivery"
+        (parsedNat frame "disposition" "first" |>.bind (fun parsed =>
+          if parsed == rejectWithErrorDeliveryNumber then .ok s!"delivery {parsed}"
+          else
+            .error s!"the first delivery is {parsed}, and \
+              {rejectWithErrorDeliveryNumber} was expected")),
+      checked "the disposition names the caller's last rejected delivery"
+        (parsedNat frame "disposition" "last" |>.bind (fun parsed =>
+          if parsed == rejectWithErrorDeliveryNumber then .ok s!"delivery {parsed}"
+          else
+            .error s!"the last delivery is {parsed}, and \
+              {rejectWithErrorDeliveryNumber} was expected")),
+      checked "the reject with error settles the delivery"
+        (parsedBool frame "disposition" "settled" |>.bind (fun bit =>
+          if bit then .ok "settled true"
+          else .error "the settled flag is false, and true was expected")),
+      checked "the disposition state is the rejected outcome carrying one error field"
+        (do
+          let decoded ← fieldOfFrame frame "disposition" "state"
+          let expected ← rejectedStateWithError rejectWithErrorCondition
+            rejectWithErrorDescription
+          let shape ← rejectedErrorShape decoded
+          if decoded == expected then
+            .ok s!"{shape}; state equals the constructed rejected-with-error state"
+          else
+            .error s!"the disposition state {shape} does not equal the constructed \
+              rejected-with-error state"),
+      checked "the rejected error carries the supplied condition symbol and description \
+          string"
+        ((fieldOfFrame frame "disposition" "state").bind parsedRejectedError |>.bind
+          (fun (condition, description) =>
+            if condition == rejectWithErrorCondition &&
+                description == rejectWithErrorDescription then
+              .ok s!"condition {condition} with description {description}"
+            else
+              .error s!"the rejected error carries condition {repr condition} and \
+                description {repr description}, and {repr rejectWithErrorCondition} with \
+                {repr rejectWithErrorDescription} was supplied")),
+      checked "the reject with error reports the disposed delivery range after its octets"
+        (match effects with
+         | [.octets _, .notification (.disposed first last)] =>
+             if first == rejectWithErrorDeliveryNumber &&
+                 last == rejectWithErrorDeliveryNumber then
+               .ok s!"disposed {first} {last}"
+             else
+               .error s!"the disposition reports deliveries {first} to {last}, and \
+                 {rejectWithErrorDeliveryNumber} to {rejectWithErrorDeliveryNumber} \
+                 were expected"
+         | other =>
+             .error s!"the reject's effects are {repr other}, and one disposition frame \
+               followed by .disposed {rejectWithErrorDeliveryNumber} \
+               {rejectWithErrorDeliveryNumber} was expected") ]
 
 /-- The checks a settlement caller's modify request produces: one complete disposition
 frame on the caller's channel, the caller's role and delivery range, the policy's
@@ -803,11 +1008,12 @@ def receiverSettleModeFindings : List Finding :=
 
 /-- Every check the module makes, in the order the report names them: the accept
 scenario's checks, then the release scenario's, then the reject scenario's, then the
-modify scenario's, then the delivery-count scenario's, then the lock-token scenario's,
-then the configured sender-settle-mode choices and the default sender-settle-mode check,
-then the first-mode accept with a settled sender and the first-mode accept with an
-unsettled sender, the four second-mode outcome observations with their disposition
-outcomes and settled bits, and the second-mode accept's configured sender mode. -/
+reject-with-error scenario's, then the modify scenario's, then the delivery-count
+scenario's, then the lock-token scenario's, then the configured sender-settle-mode choices
+and the default sender-settle-mode check, then the first-mode accept with a settled sender
+and the first-mode accept with an unsettled sender, the four second-mode outcome
+observations with their disposition outcomes and settled bits, and the second-mode accept's
+configured sender mode. -/
 def allFindings : List Finding :=
   (match acceptSteps with
    | .ok findings => findings
@@ -823,6 +1029,11 @@ def allFindings : List Finding :=
    | .ok findings => findings
    | .error message =>
        [failed "the reject emits the rejected disposition" message])
+  ++
+  (match rejectWithErrorSteps with
+   | .ok findings => findings
+   | .error message =>
+       [failed "the reject with error emits the rejected error disposition" message])
   ++
   (match modifySteps with
    | .ok findings => findings

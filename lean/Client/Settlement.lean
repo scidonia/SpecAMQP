@@ -30,10 +30,12 @@ caller-supplied lock token. The decision is the caller's too.
 The outcome state and the settled flag are this policy's: the accept decision maps to the
 `accepted` delivery state in the generated table, the release decision to the generated
 `released` state, the reject decision to the generated `rejected` state, with that
-outcome's optional `error` field omitted, and the modify decision to the generated
-`modified` state, with that outcome's optional `delivery-failed`, `undeliverable-here`,
-and `message-annotations` fields omitted. The caller cannot pass a different state for a
-decision.
+outcome's optional `error` field omitted, the reject-with-error decision to the generated
+`rejected` state carrying the generated `error` composite with the caller's condition
+symbol and description string in that order and the optional `info` map omitted, and the
+modify decision to the generated `modified` state, with that outcome's optional
+`delivery-failed`, `undeliverable-here`, and `message-annotations` fields omitted. The
+caller cannot pass a different state for a decision.
 
 The initial disposition's settled flag follows the receiver's settlement mode, not the
 outcome. The attach field's declared default, `first`, writes `settled=true`: the
@@ -98,8 +100,10 @@ both answered with no token.
 
 The policy is written for at-least-once delivery. Acceptance reports that the message
 was processed; release reports that this transfer was not and will not be acted upon;
-rejection reports that the receiver rejected the message, with the optional `error`
-field omitted. The modified outcome reports that this transfer was not and will not be
+rejection reports that the receiver rejected the message, either with the optional
+`error` field omitted or with an error composite carrying the caller's condition symbol
+and description string as supplied, without validating a condition vocabulary or choosing
+a condition. The modified outcome reports that this transfer was not and will not be
 acted upon and that the message SHOULD be modified in the specified ways at the node.
 The policy emits the default modified state with the optional `delivery-failed`,
 `undeliverable-here`, and `message-annotations` fields omitted, so it specifies no changes.
@@ -118,8 +122,11 @@ One operation builds one disposition performative for the caller's single delive
 `role`, `first`, and `last` name the link endpoint and the delivery number, `settled`
 reflects the configured receiver settlement mode, and the delivery state is the
 described outcome the decision selects — `accepted`, `released`, `rejected`, or
-`modified` — with an empty field list. The modified state's empty field list omits all
-three optional fields the table declares for that outcome. The disposition layer
+`modified` — with an empty field list, except that a rejected state with an error carries
+a one-item field list holding the described `error` composite. The modified state's
+empty field list omits all three optional fields the table declares for that outcome; a
+rejected state without an error likewise omits the optional `error` field. The
+disposition layer
 supplies the frame's `doff`, type, channel, extended header, and empty payload and
 writes the octets with `Spec.Frame.writeFrame`. The `batchable` hint is omitted, its declared
 default. The frame carries neither the delivery count nor the lock token: the table
@@ -200,6 +207,14 @@ inductive Request where
   whether the message is delivered again; the receive engine, the flow layer, and the
   peer own that. -/
   | reject (delivery : Delivery)
+  /-- Report the rejected outcome with an error: the receiver rejected the message with
+  the supplied AMQP error condition symbol and description string. The rejected state's
+  field list carries exactly one item, the described `error` composite holding the
+  condition and description in that order, and the optional `info` map is omitted. The
+  strings are carried as supplied; this layer applies no condition vocabulary or policy.
+  It does not decide whether the message is delivered again; the receive engine, the
+  flow layer, and the peer own that. -/
+  | rejectWithError (delivery : Delivery) (condition : String) (description : String)
   /-- Report that this transfer was not and will not be acted upon and that the message
   SHOULD be modified in the specified ways at the node. This policy emits the default
   modified state, omitting the optional `delivery-failed`, `undeliverable-here`, and
@@ -264,16 +279,30 @@ private def internalErrorCondition : String :=
   (choiceValue? "amqp-error" "internal-error").getD
     "the amqp-error choice declares no internal-error"
 
+/-- The generated descriptor value for a declared type, looked up by type name. A missing
+descriptor is an internal-table failure, not a malformed caller request. -/
+private def descriptorValue (typeName : String) : Except Refusal Value :=
+  match SpecAMQP.Generated.Oasis.descriptorOf typeName with
+  | some descriptor =>
+      .ok (.ulong (descriptor.domain * 2 ^ 32 + descriptor.code))
+  | none =>
+      .error { condition := internalErrorCondition, reasonClass := "unsupported",
+               message := s!"unsupported: the declared surface has no {typeName} type" }
+
 /-- A delivery state the generated table declares: the outcome's descriptor and an empty
 field list, which is the outcome's whole body. A missing descriptor is an internal-table
 failure, not a malformed caller request. -/
-private def outcomeState (outcome : String) : Except Refusal Value :=
-  match SpecAMQP.Generated.Oasis.descriptorOf outcome with
-  | some descriptor =>
-      .ok (.described (.ulong (descriptor.domain * 2 ^ 32 + descriptor.code)) (.list []))
-  | none =>
-      .error { condition := internalErrorCondition, reasonClass := "unsupported",
-               message := s!"unsupported: the declared surface has no {outcome} outcome" }
+private def outcomeState (outcome : String) : Except Refusal Value := do
+  let descriptor ← descriptorValue outcome
+  return .described descriptor (.list [])
+
+/-- The generated `error` composite with the caller's condition symbol and description
+string in their declared field order. The optional `info` map follows them and is
+omitted. A missing descriptor is an internal-table failure, not a malformed caller
+request. -/
+private def errorValue (condition description : String) : Except Refusal Value := do
+  let descriptor ← descriptorValue "error"
+  return .described descriptor (.list [.symbol condition, .string description])
 
 /-- The accepted delivery state: the descriptor the generated table declares for
 `accepted`, with an empty field list. -/
@@ -286,11 +315,21 @@ acted upon; it says nothing by itself about whether the delivery is settled. -/
 private def releasedState : Except Refusal Value :=
   outcomeState "released"
 
-/-- The rejected delivery state: the descriptor the generated table declares for
-`rejected`, with an empty field list. The generated table marks the outcome's `error`
-field optional, so a rejected state with no error is valid and the field is omitted. -/
+/-- The rejected delivery state without an error: the descriptor the generated table
+declares for `rejected`, with an empty field list. The generated table marks the
+outcome's `error` field optional, so a rejected state with no error is valid and the
+field is omitted. -/
 private def rejectedState : Except Refusal Value :=
   outcomeState "rejected"
+
+/-- The rejected delivery state with an error: the descriptor the generated table
+declares for `rejected`, with a one-item field list holding the described `error`
+composite built from the supplied condition symbol and description string. -/
+private def rejectedWithErrorState (condition description : String) :
+    Except Refusal Value := do
+  let rejected ← descriptorValue "rejected"
+  let error ← errorValue condition description
+  return .described rejected (.list [error])
 
 /-- The default modified delivery state: the descriptor the generated table declares for
 `modified`, with an empty field list. The table marks the outcome's `delivery-failed`,
@@ -388,6 +427,8 @@ private def forward (receiverMode : ReceiverSettleMode) (event : Event Request) 
   | .request (.accept delivery) => dispositionFor receiverMode acceptedState delivery
   | .request (.release delivery) => dispositionFor receiverMode releasedState delivery
   | .request (.reject delivery) => dispositionFor receiverMode rejectedState delivery
+  | .request (.rejectWithError delivery condition description) =>
+      dispositionFor receiverMode (rejectedWithErrorState condition description) delivery
   | .request (.modify delivery) => dispositionFor receiverMode modifiedState delivery
   | .octets data => .ok (.octets data)
   | .channelClosed => .ok .channelClosed
@@ -398,6 +439,7 @@ private def deliveryOf : Request → Delivery
   | .accept delivery => delivery
   | .release delivery => delivery
   | .reject delivery => delivery
+  | .rejectWithError delivery _ _ => delivery
   | .modify delivery => delivery
 
 /-- Consume one settlement event on behalf of the supplied session.
