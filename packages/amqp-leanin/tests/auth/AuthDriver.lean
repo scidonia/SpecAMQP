@@ -7,11 +7,12 @@ import AmqpLeanIn.Channel
 import AmqpLeanIn.Error
 import AmqpLeanIn.Client
 import AmqpLeanIn.Auth
+import Client.Profile.ServiceBus
 
 /-!
 # Authentication behavior-contract driver
 
-Compiled caller for the `AmqpLeanIn.Auth` contracts AUTH1–AUTH8. The scenario
+Compiled caller for the `AmqpLeanIn.Auth` contracts AUTH1–AUTH9. The scenario
 identifier is the single command-line argument. Exit status 0 means the
 scenario's own assertion holds, 1 means its own assertion failed, and 2 means a
 setup failure that never reached the assertion.
@@ -1092,6 +1093,70 @@ private def scenarioAUTH8 : IO Unit := do
   if !failures.isEmpty then
     throw (IO.userError ("ASSERT: " ++ String.intercalate " | " failures))
 
+/-! ## AUTH9 — Service Bus profile handler runs PLAIN over its offered mechanisms -/
+
+private def scenarioAUTH9 : IO Unit :=
+  withPeer #["auth-sb-plain", trustedLeaf, trustedLeafKey] fun peer => do
+    let portLine ← nextPeerIO peer "READY"
+    let port ← match parsePort portLine with
+      | some p => pure p
+      | none => throw (IO.userError "SETUP: expected READY <port>")
+    let name? ← IO.getEnv AmqpLeanIn.Auth.nameVariable
+    let key? ← IO.getEnv AmqpLeanIn.Auth.keyVariable
+    let name ← match name? with
+      | some n => pure n
+      | none => throw (IO.userError "SETUP: AUTH9 policy name variable unset")
+    let key ← match key? with
+      | some k => pure k
+      | none => throw (IO.userError "SETUP: AUTH9 policy key variable unset")
+    let clock ← newClockIO
+    let opts := { baseOptions clock with
+      sasl := some (AmqpLeanIn.Auth.handlerWith
+        SpecAMQP.Client.Profile.ServiceBus.serviceBus) }
+    let addr := Runtime.loopback port.toUInt16
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let prog : EA Unit := do
+      let res ← capture (AmqpLeanIn.Client.connect e addr "localhost" opts)
+      let client ← match res with
+        | .ok c => pure c
+        | .error _ => failAssert "AUTH9 connect did not return a client"
+      let lConn ← peerLine peer "CONNECTION"
+      require (lConn == "CONNECTION accepted") "AUTH9 expected CONNECTION accepted"
+      let lHs ← peerLine peer "HANDSHAKE"
+      require (lHs == "HANDSHAKE ok") "AUTH9 expected HANDSHAKE ok before SASL"
+      let lMechs ← peerLine peer "MECHANISMS"
+      require (lMechs == "MECHANISMS MSSBCBS,PLAIN,ANONYMOUS,EXTERNAL")
+        "AUTH9 peer mechanism offer differs from the Service Bus offer"
+      let lInit ← peerLine peer "SASL_INIT"
+      checkSaslInitEquals lInit (derivedPlain name key) "AUTH9"
+      let b ← match parseSaslInitHex lInit with
+        | some (_, bytes) => pure bytes
+        | none => failSetup "AUTH9 malformed SASL_INIT report"
+      let nm := utf8List name
+      let ky := utf8List key
+      let nearAuthz := bytesOfList (nm ++ [0] ++ nm ++ [0] ++ ky)
+      let decodedKey ← match base64Decode key with
+        | some d => pure d
+        | none => failSetup "AUTH9 base64 decode of fixed operand failed"
+      let nearDecoded := bytesOfList ([0] ++ nm ++ [0] ++ decodedKey.data.toList)
+      let nearSwap := bytesOfList ([0] ++ ky ++ [0] ++ nm)
+      let nearName := bytesOfList ([0] ++ nm ++ [0])
+      require (b != nearAuthz) "AUTH9 initial-response equals non-empty-authzid near miss"
+      require (b != nearDecoded) "AUTH9 initial-response equals base64-decoded-key near miss"
+      require (b != nearSwap) "AUTH9 initial-response equals swapped-fields near miss"
+      require (b != nearName) "AUTH9 initial-response equals name-only near miss"
+      let lTrace ← peerLine peer "TRACE"
+      checkTraceOrder lTrace "AUTH9"
+      let closeRes ← capture (AmqpLeanIn.Client.close client)
+      match closeRes with
+      | .ok _ => pure ()
+      | .error _ => failAssert "AUTH9 close returned an error"
+      let lTd ← peerLine peer "TEARDOWN"
+      checkTeardown lTd "AUTH9"
+    match ← runProgramOn e prog with
+    | .ok () => pure ()
+    | .error err => throw err
+
 end AuthContract
 
 open AuthContract
@@ -1107,6 +1172,7 @@ public def main (args : List String) : IO UInt32 := do
     | "AUTH6" => scenarioAUTH6
     | "AUTH7" => scenarioAUTH7
     | "AUTH8" => scenarioAUTH8
+    | "AUTH9" => scenarioAUTH9
     | _ => throw (IO.userError s!"SETUP: unknown scenario '{id}'")
   let id := match args with
     | [id] => id
@@ -1114,7 +1180,7 @@ public def main (args : List String) : IO UInt32 := do
   let status ←
     try
       if id.isEmpty then
-        throw (IO.userError "SETUP: usage: amqp-leanin-auth-contract AUTH1..AUTH8")
+        throw (IO.userError "SETUP: usage: amqp-leanin-auth-contract AUTH1..AUTH9")
       runOne id
       IO.println s!"{id}: pass"
       pure (0 : UInt32)

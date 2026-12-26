@@ -189,3 +189,14 @@ lean_exe «amqp-leanin-rabbitmq-smoke» where
   root := `RabbitMQSmoke
   srcDir := "tests/rabbitmq"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
+The off-gate live Service Bus smoke driver. It lives under `tests/servicebus`
+and is a separate, non-default target: it links the same native archives as the
+other drivers, and running it is an operator smoke against a configured
+Service Bus namespace rather than part of the library or gated build.
+-/
+lean_exe «amqp-leanin-servicebus-smoke» where
+  root := `ServiceBusSmoke
+  srcDir := "tests/servicebus"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

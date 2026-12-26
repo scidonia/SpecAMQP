@@ -57,6 +57,13 @@ Modes:
   SASL_INIT <1|2> <mechanism> redacted, OUTCOME 1 ok, OUTCOME 2 auth,
   TEARDOWN <1|2> eof|closed|timeout.
 
+  auth-sb-plain (AUTH9): one connection; announces the Service Bus observed
+  mechanism list MSSBCBS, PLAIN, ANONYMOUS, EXTERNAL, completes the SASL PLAIN
+  exchange followed by the AMQP Open exchange. Reports READY <port>,
+  CONNECTION accepted|none, HANDSHAKE ok|fail,
+  MECHANISMS MSSBCBS,PLAIN,ANONYMOUS,EXTERNAL, SASL_INIT <mechanism>
+  <initial-response-hex>, TRACE <events>, TEARDOWN eof|closed|timeout.
+
 Only loopback addresses are bound. Socket timeouts bound accept, setup, and
 teardown liveness; no assertion depends on elapsed time.
 """
@@ -97,6 +104,7 @@ AMQP_PERFORMATIVES = {
 }
 
 PLAIN = "PLAIN"
+SB_MECHANISMS = ("MSSBCBS", "PLAIN", "ANONYMOUS", "EXTERNAL")
 CHALLENGE_PAYLOAD = b"A2-CHALLENGE"
 OUTCOME_NAMES = {1: "auth", 2: "sys", 3: "sys-perm", 4: "sys-temp"}
 
@@ -388,6 +396,19 @@ def sasl_mechanisms_body():
     return enc_described(SASL_MECHANISMS, enc_list([enc_sym(PLAIN)]))
 
 
+def enc_sym_array(symbols):
+    """Encode a `multiple symbol` field value: array8 of symbol8 elements."""
+    encoded = [name.encode("utf-8") for name in symbols]
+    body = b"\xa3" + b"".join(
+        bytes([len(item)]) + item for item in encoded)
+    return b"\xe0" + bytes([len(body) + 1, len(symbols)]) + body
+
+
+def sasl_mechanisms_body_sb():
+    return enc_described(SASL_MECHANISMS,
+                         enc_list([enc_sym_array(SB_MECHANISMS)]))
+
+
 def sasl_challenge_body(payload):
     return enc_described(SASL_CHALLENGE, enc_list([enc_bin(payload)]))
 
@@ -609,6 +630,57 @@ def run_auth_plain(srv, context):
         trace.append("sasl-header")
         stream.sendall(SASL_HEADER)
         stream.sendall(sasl_frame(sasl_mechanisms_body()))
+        trace.append("sasl-mechanisms")
+        received = read_sasl_frame(stream)
+        if received is None or received[0] != "sasl-init":
+            note("ERROR protocol")
+            return
+        trace.append("sasl-init")
+        report_init(received[1])
+        stream.sendall(sasl_frame(sasl_outcome_body(0)))
+        trace.append("sasl-outcome")
+        head = recv_exact(stream, 8)
+        if head != AMQP_HEADER:
+            note("ERROR protocol")
+            return
+        trace.append("amqp-header")
+        if not amqp_setup_after_header(stream):
+            note("ERROR amqp")
+            return
+        trace.append("amqp-open")
+        send_flow(stream)
+        note("TRACE " + ",".join(trace))
+        note("TEARDOWN " + drain_to_eof(stream))
+    except Exception:
+        note("ERROR peer")
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def run_auth_sb_plain(srv, context):
+    conn = accept_raw(srv)
+    if conn is None:
+        note("CONNECTION none")
+        return
+    note("CONNECTION accepted")
+    stream, ok = wrap_server(conn, context)
+    if not ok:
+        note("HANDSHAKE fail")
+        return
+    note("HANDSHAKE ok")
+    trace = []
+    try:
+        head = recv_exact(stream, 8)
+        if head != SASL_HEADER:
+            note("ERROR protocol")
+            return
+        trace.append("sasl-header")
+        stream.sendall(SASL_HEADER)
+        stream.sendall(sasl_frame(sasl_mechanisms_body_sb()))
+        note("MECHANISMS " + ",".join(SB_MECHANISMS))
         trace.append("sasl-mechanisms")
         received = read_sasl_frame(stream)
         if received is None or received[0] != "sasl-init":
@@ -968,6 +1040,7 @@ def run_auth_redact(srv, context):
 
 MODES = {
     "auth-plain": run_auth_plain,
+    "auth-sb-plain": run_auth_sb_plain,
     "auth-challenge": run_auth_challenge,
     "auth-reject-matrix": run_auth_reject_matrix,
     "auth-route": run_auth_route,

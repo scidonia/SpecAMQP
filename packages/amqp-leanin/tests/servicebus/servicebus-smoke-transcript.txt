@@ -1,0 +1,121 @@
+queue: created max-delivery-count=2 lock-duration=PT1M
+az initial active=0 dlq=0
+step SB1 start
+sb1.sender-target=queue-node-name
+sb1.receiver-source=queue-node-name
+sb1.connect=ok
+sb1.open-hostname=accepted
+sb1.sasl=plain-profile-selected
+sb1.addressing=accepted
+sb1.omitted-open-hostname=refused kind=transport
+SB1: pass
+step SB1 exit=0
+az after-sb1 active=0 dlq=0
+step SB2 start
+sb2.annotation.partition-key=present
+sb2.fidelity=preserved
+sb2.msg-id-ulong=preserved
+sb2.correlation-id-uuid=preserved
+sb2.msg-id-uuid=preserved
+sb2.correlation-id-binary=preserved
+sb2.msg-id-binary=preserved
+sb2.correlation-id-ulong=preserved
+SB2: pass
+step SB2 exit=0
+az after-sb2 active=0 dlq=0
+step SB3 start
+sb3.send-outcome=sent
+sb3.accept=ok
+sb3.delivery-count=0
+sb3.first-acquirer=absent
+SB3: pass
+step SB3 exit=0
+az after-sb3 active=0 dlq=0
+step SB4 start
+sb4.redelivery1.delivery-count=0
+sb4.redelivery1.first-acquirer=absent
+sb4.redelivery1.lock-token=new
+sb4.redelivery2.delivery-count=0
+sb4.redelivery2.first-acquirer=absent
+sb4.redelivery2.lock-token=new
+sb4.redelivery3.delivery-count=0
+sb4.redelivery3.first-acquirer=absent
+sb4.redelivery3.lock-token=new
+sb4.deliveries=4
+sb4.provider-limit=release-no-increment-no-max
+SB4: pass
+step SB4 exit=0
+az after-sb4 active=0 dlq=0
+step SB5A start
+sb5a.reject-with-error=ok
+sb5a.redelivery=absent
+sb5.provider-limit=reject-deadletters-immediately-no-reason
+SB5A: pass
+step SB5A exit=0
+az after-sb5-reject active=0 dlq=1
+step SB5B start
+sb5b.dlq-message=received
+sb5b.dead-letter-reason=absent
+sb5b.dead-letter-description=absent
+sb5b.rejected-condition=absent
+sb5b.message-state=present
+sb5b.accept=ok
+SB5B: pass
+step SB5B exit=0
+az after-sb5-dlq-drain active=0 dlq=0
+step SB6 start
+sb6.delivery1=count-0-unsettled-closed
+sb6.redelivery=received
+sb6.delivery2.delivery-count=1
+sb6.delivery2.lock-token=new
+sb6.delivery2.message-state=present
+sb6.accept=ok
+SB6: pass
+step SB6 exit=0
+az after-sb6 active=0 dlq=0
+step SB7A start
+sb7a.delivery1=count-0-unsettled-closed
+sb7a.delivery2=count-1-unsettled-closed
+sb7.provider-limit=lock-expiry-increments-max-delivery-deadletters
+SB7A: pass
+step SB7A exit=0
+az after-sb7-max-delivery active=0 dlq=1
+step SB7B start
+sb7b.dlq-message=received
+sb7b.header.delivery-count=2
+sb7b.dead-letter-reason=MaxDeliveryCountExceeded
+sb7b.dead-letter-description=present
+sb7b.message-state=present
+sb7b.accept=ok
+SB7B: pass
+step SB7B exit=0
+az after-sb7-dlq-drain active=0 dlq=0
+step SB8 start
+sb8.send-a=sent
+sb8.send-b=sent
+sb8.drain-receiver=emitted
+sb8.received=2
+sb8.accepted=2
+sb8.accounting=settled
+sb8.provider-limit=drain-available-settled
+SB8: pass
+step SB8 exit=0
+az after-sb8 active=0 dlq=0
+step SB9A start
+sb9a.binary-app-property.classification=failed condition=amqp:link:message-size-exceeded description=Serialization operation failed due to unsupported type System.Byte[] for key 'bin-key'.
+SB9A: pass
+step SB9A exit=0
+az after-sb9-binary-property active=0 dlq=0
+step SB9B start
+sb9b.string-content-type.classification=failed condition=amqp:invalid-field description=The format code '0xA1' at frame buffer offset '56' is invalid or unexpected.
+SB9B: pass
+step SB9B exit=0
+az after-sb9-string-content-type active=0 dlq=0
+step SB9C start
+sb9c.string-content-encoding.classification=failed condition=amqp:invalid-field description=The format code '0xA1' at frame buffer offset '82' is invalid or unexpected.
+SB9C: pass
+step SB9C exit=0
+az after-sb9-string-content-encoding active=0 dlq=0
+result: all-steps-passed
+cleanup: queue-show=absent queue-count=0 active-before-delete=0 dlq-before-delete=0 policy-created=no
+sanitise: control=present actual=absent

@@ -36,13 +36,14 @@ inputs to this package.
 
 The package is not part of the root `lake build`. Its default library sets
 `precompileModules := true`, so it needs the `leanin` shell's native inputs;
-build the library, the echo executable, and the channel, client,
+build the library, the echo executable, the channel, client,
 authentication, supervisor, service, addressing, message and disposition
-contract drivers from the repository root with:
+contract drivers, and the Service Bus live smoke executable from the repository
+root with:
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline --no-update-lock-file .#leanin --command \
-  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-message-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-disposition-contract'
+  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-message-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-disposition-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-servicebus-smoke'
 ```
 
 The first realisation of the flake needs the network; later shell entries and
@@ -50,11 +51,15 @@ the package build are offline. `amqp-leanin-echo`,
 `amqp-leanin-channel-contract`, `amqp-leanin-client-contract`,
 `amqp-leanin-auth-contract`, `amqp-leanin-supervisor-contract`,
 `amqp-leanin-service-contract`, `amqp-leanin-addressing-contract`,
-`amqp-leanin-message-contract` and `amqp-leanin-disposition-contract` are
-non-default targets, so `lake build` alone builds only the library. The
-live-broker smoke driver `amqp-leanin-rabbitmq-smoke` is a further non-default
-target built in the `rabbitmq-smoke` shell described under
-[RabbitMQ live smoke](#rabbitmq-live-smoke). Lake 4.35
+`amqp-leanin-message-contract`, `amqp-leanin-disposition-contract` and
+`amqp-leanin-servicebus-smoke` are non-default targets, so `lake build` alone
+builds only the library. The live-broker smoke driver
+`amqp-leanin-rabbitmq-smoke` is a further non-default target built in the
+`rabbitmq-smoke` shell described under
+[RabbitMQ live smoke](#rabbitmq-live-smoke); the Service Bus smoke driver
+`amqp-leanin-servicebus-smoke` is built in the `leanin` shell and run by its
+script as described under
+[Service Bus live smoke](#service-bus-live-smoke). Lake 4.35
 keeps a compiled configuration cache in the package's own `.lake/config`, which
 is not configurable; it is transient build state.
 
@@ -393,6 +398,17 @@ otherwise runs `plainHandler` with the loaded credentials. The caller route is
 `Options.sasl := some AmqpLeanIn.Auth.handler` with
 `AmqpLeanIn.Client.connect e addr host opts`.
 
+`plainHandlerWith` and `handlerWith` take a `BrokerProfile` profile value
+(`plainHandlerWith {Profile} [BrokerProfile Profile] (profile : Profile)
+(creds : Credentials)` and `handlerWith {Profile} [BrokerProfile Profile]
+(profile : Profile)`) and run the same inline exchange through that profile's
+`selectAuthentication` mechanism selection. `plainHandler` and `handler` remain
+the RabbitMQ defaults, delegating with the RabbitMQ profile. The Service Bus
+profile selects exact `PLAIN` when it is offered and `none` otherwise, so the
+Service Bus caller route is `Options.sasl := some (AmqpLeanIn.Auth.handlerWith
+SpecAMQP.Client.Profile.ServiceBus.serviceBus)`. `AmqpLeanIn.Auth` has no
+broker-name branch: the supplied profile value alone chooses the mechanism.
+
 When `Options.sasl` is supplied, the handler runs inline on the connection owner
 lane after the verified TLS handshake and before any AMQP protocol header or
 `open` octet; no-auth passthrough writes no SASL frame, while credentials
@@ -493,7 +509,7 @@ scenario involves a `redelivered` field.
 ## Authentication behavior contracts
 
 `tests/auth/auth-contract.md` states the authentication behavior contracts
-AUTH1–AUTH8, driven through the public `AmqpLeanIn.Auth` boundary and
+AUTH1–AUTH9, driven through the public `AmqpLeanIn.Auth` boundary and
 `AmqpLeanIn.Client.connect` by the compiled `AuthDriver.lean` caller and the
 independent Python standard-library loopback TLS peer `peer.py`, reading fixed
 fixtures read-only from `tests/channel/fixtures/`. Build the contract driver and
@@ -512,7 +528,7 @@ env -u LD_LIBRARY_PATH ../../../../lean/.lake/amqp-leanin/build/bin/amqp-leanin-
 ```
 
 For each other scenario, use the command and environment settings shown in
-`tests/auth/auth-contract.md`: AUTH2–AUTH4 and AUTH6 need
+`tests/auth/auth-contract.md`: AUTH2–AUTH4, AUTH6 and AUTH9 need
 `AMQP_LEANIN_POLICY_NAME` and `AMQP_LEANIN_POLICY_KEY` set, while AUTH1 and
 AUTH8 run with both unset. Exit status 0
 means the scenario's assertion holds, 1 means its own assertion failed, and 2
@@ -524,11 +540,13 @@ stdout and stderr against the sentinel key. The scenarios cover credential
 loading and the PLAIN message as observed at the peer, inline ordering after
 verified TLS and before AMQP open, challenge refusal, the four non-ok
 `sasl-code` outcome names without reconnection, the nine-row environment matrix
-with byte controls, the untrusted-CA zero-application-byte refusal, and
-redaction with affirmative controls. Every scenario is recorded in
-`auth-contract.md` as new surface at base
-`21d48b3b15d42c69e5b58268bf9c50a02aa6df57`, with the base observation and
-detector-validity control recorded there.
+with byte controls, the untrusted-CA zero-application-byte refusal, redaction
+with affirmative controls, and (AUTH9) the Service Bus profile handler running
+PLAIN over the peer's offered `MSSBCBS`, `PLAIN`, `ANONYMOUS`, `EXTERNAL`
+mechanism list. AUTH1–AUTH8 are recorded in `auth-contract.md` as new surface
+at base `21d48b3b15d42c69e5b58268bf9c50a02aa6df57`, and AUTH9 as new surface at
+base `4cd4146548846aa8643082b6a2ff44cf002f28a9`, each with the base observation
+and detector-validity control recorded there.
 
 ## Connection supervisor
 
@@ -670,8 +688,9 @@ before loss can still be returned by a later `receiveDeferred` and reports
 `linkDetached` true with settlement refused, and an auto-settled `Received`
 queued before loss remains deliverable with its origin epoch; no exactly-once
 or deduplication guarantee is claimed beyond the ledger's detached-entry
-report. No CBS re-authentication and no live broker or Service Bus smoke are
-part of these contracts; the service host has its own contract under
+report. No CBS re-authentication is part of these contracts, and no live broker
+is part of the loopback contracts; the off-gate Service Bus smoke is documented
+under `tests/servicebus/`, and the service host has its own contract under
 `tests/service/`.
 
 ## Service host
@@ -930,6 +949,49 @@ peer or local close, a detach without an error, or a settled transfer with no
 disposition resolves `unknown`. A settled transfer gets no broker disposition,
 so `sent` is never claimed for one.
 
+## Service Bus live smoke
+
+`packages/amqp-leanin/tests/servicebus/servicebus-contract.md` states the
+off-gate live smoke scenarios SB1–SB12 for the Service Bus profile and generic
+AMQP 1.0 mechanism against a live experimental Service Bus namespace, with the
+sanitised run transcript in
+`packages/amqp-leanin/tests/servicebus/servicebus-smoke-transcript.txt`. No
+gated test invokes the network or a live broker; this smoke is manual off-gate
+evidence whose outputs are committed sanitised. The compiled driver root module
+is `ServiceBusSmoke` (Lake target `amqp-leanin-servicebus-smoke`, sources under
+`tests/servicebus/`) and the script is
+`packages/amqp-leanin/scripts/servicebus-smoke.sh`. Runtime configuration comes
+only from untracked environment variables: `SB_HOST`, `SB_PORT`, `SB_POLICY`,
+`SB_QUEUE`, `SB_SUB`, `SB_RG`, `SB_NS` and `SB_KEYS_FILE` (a JSON object with
+`primaryKey` or `secondaryKey`; values are never echoed). The script creates
+only a scratch queue with `maxDeliveryCount` 2 and `lockDuration` PT1M, uses
+the existing SAS policy named by `SB_POLICY` without creating a policy, observes
+queue and dead-letter counts through `az servicebus queue`, sanitises output
+with placeholders and a synthetic control, and deletes the scratch queue in its
+exit trap while verifying the namespace queue count is 0.
+
+The smoke exercises SASL PLAIN with the Service Bus profile handler, the
+required non-empty `open` hostname, entity node-name sender target and receiver
+source addressing (with `<queue>/$deadletterqueue` for the dead-letter queue),
+message section and property fidelity including non-string ids, symbol
+content-type/content-encoding, annotations and typed application-properties,
+raw `delivery-count` and `first-acquirer`, accept, release,
+`reject(condition, description)`, lock-expiry redelivery, drain, and
+`sendOutcome`. Observed provider limits: explicit release redelivers
+immediately without incrementing `delivery-count` or enforcing
+`maxDeliveryCount`; explicit reject dead-letters immediately with no
+`DeadLetterReason`/`DeadLetterErrorDescription` and no stored rejected
+condition or description (only `x-opt-message-state` and broker annotations
+remain); lock expiry increments `delivery-count` and at `maxDeliveryCount`
+dead-letters with `DeadLetterReason=MaxDeliveryCountExceeded` and
+`DeadLetterErrorDescription` in `application-properties`; binary
+application-properties are refused with condition
+`amqp:link:message-size-exceeded`; string `content-type` or `content-encoding`
+is refused with condition `amqp:invalid-field`; accepted unsettled sends
+resolve `.sent`; and `drainReceiver` drains available messages with settled
+accounted deliveries. The queue, entity and credential values stay untracked
+and only placeholders appear in committed files.
+
 ## Addressing behavior contracts
 
 `tests/addressing/addressing-contract.md` states the addressing behavior
@@ -983,21 +1045,25 @@ its behavior contracts under `tests/supervisor/`, the service vocabulary
 and host are `AmqpLeanIn.Service` and `AmqpLeanIn.Host` with their behavior
 contracts under `tests/service/`, the rejected-error, send-outcome and
 handler-disposition contracts are under `tests/disposition/`, the addressing
-mechanism has its behavior contracts under `tests/addressing/`, and the
-freeform message model and its raw accessors have their behavior contracts
-under `tests/message/`.
+mechanism has its behavior contracts under `tests/addressing/`, the freeform
+message model and its raw accessors have their behavior contracts under
+`tests/message/`, and the off-gate Service Bus live smoke evidence lives under
+`tests/servicebus/`.
 
 Limits of the authentication layer: `SaslHandler` carries only `Channel`, so
 the SASL exchange has no injected deadline or stop control and is not bounded
 by `Options.timeout`. Complete SASL frame assembly buffers up to the peer's
 declared frame length, with no additional product size cap. No pipelined
 post-outcome octets are accepted in the same read; trailing octets are refused
-as `.protocol` rather than forwarded. Only PLAIN via the RabbitMQ profile is
-supported: no mechanism negotiation beyond PLAIN offered or refused, no CBS,
-and no re-authentication. The carrier's sequential single-direction pump
-applies, so a write that requires peer input surfaces
-`.transport .writeNeedsRead`. The key text is carried undecoded as UTF-8, and
-no live broker or Service Bus smoke is part of these contracts.
+as `.protocol` rather than forwarded. `plainHandler` and `handler` default to
+the RabbitMQ profile, and `plainHandlerWith`/`handlerWith` accept any
+`BrokerProfile` profile value (the Service Bus profile selects exact `PLAIN`
+when offered); there is no mechanism negotiation beyond PLAIN offered or
+refused, no CBS, and no re-authentication. The carrier's sequential
+single-direction pump applies, so a write that requires peer input surfaces
+`.transport .writeNeedsRead`. The key text is carried undecoded as UTF-8. No
+live broker is part of these loopback contracts; the off-gate Service Bus
+smoke is documented under `tests/servicebus/`.
 
 ## RabbitMQ live smoke
 
