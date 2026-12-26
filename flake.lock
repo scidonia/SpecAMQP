@@ -135,6 +135,22 @@
         "type": "github"
       }
     },
+    "nixpkgs-rabbitmq": {
+      "locked": {
+        "lastModified": 1791260994,
+        "narHash": "sha256-Miqqk/ammqnTUxaoCyvtwoPeLbI1ksFyLxi/CazZpWY=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "151fa4e8ddfdd8dd25d945ad94ed54a13de9f6e4",
+        "type": "github"
+      }
+    },
     "plausible": {
       "flake": false,
       "locked": {
@@ -196,6 +212,7 @@
         "leanin": "leanin",
         "mathlib": "mathlib",
         "nixpkgs": "nixpkgs",
+        "nixpkgs-rabbitmq": "nixpkgs-rabbitmq",
         "plausible": "plausible",
         "proofwidgets": "proofwidgets",
         "quote4": "quote4",
