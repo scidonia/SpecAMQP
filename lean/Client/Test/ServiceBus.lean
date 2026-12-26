@@ -284,6 +284,53 @@ def deliveryCountScenarioFinding : Finding :=
     { label := label, passed := false,
       detail := s!"no expected header section: {message}" }
 
+/-- A mechanism a server offers, by the name its frame carries. -/
+def mechanism (name : String) : Mechanism := { name := name }
+
+/-- The selection the profile makes when it can use `PLAIN`. -/
+def plainAuthentication : Authentication := .sasl (mechanism "PLAIN")
+
+/-- One selectAuthentication case: the offered mechanism list and the exact
+expected answer. -/
+structure AuthenticationCase where
+  label : String
+  offered : List Mechanism
+  expected : Authentication
+
+/-- The offered lists bind the exact `Authentication` result: exact `PLAIN`
+at any position selects `.sasl` with the `PLAIN` mechanism; every absent,
+differently cased, longer, or non-PLAIN offer selects `.none`. -/
+def authenticationCases : List AuthenticationCase := [
+  { label := "exact PLAIN offered alone",
+    offered := [mechanism "PLAIN"],
+    expected := plainAuthentication },
+  { label := "exact PLAIN offered after ANONYMOUS",
+    offered := [mechanism "ANONYMOUS", mechanism "PLAIN"],
+    expected := plainAuthentication },
+  { label := "Service Bus offered list MSSBCBS PLAIN ANONYMOUS EXTERNAL",
+    offered := [mechanism "MSSBCBS", mechanism "PLAIN",
+      mechanism "ANONYMOUS", mechanism "EXTERNAL"],
+    expected := plainAuthentication },
+  { label := "no mechanisms offered",
+    offered := [], expected := .none },
+  { label := "only MSSBCBS offered",
+    offered := [mechanism "MSSBCBS"], expected := .none },
+  { label := "only ANONYMOUS and EXTERNAL offered",
+    offered := [mechanism "ANONYMOUS", mechanism "EXTERNAL"], expected := .none },
+  { label := "only lowercase plain offered",
+    offered := [mechanism "plain"], expected := .none },
+  { label := "only PLAIN-ish longer symbol offered",
+    offered := [mechanism "PLAINX"], expected := .none }
+]
+
+def authenticationFindings : List Finding :=
+  authenticationCases.map fun authenticationCase =>
+    let actual := BrokerProfile.selectAuthentication serviceBus authenticationCase.offered
+    { label := s!"authentication: {authenticationCase.label}",
+      passed := actual == authenticationCase.expected,
+      detail :=
+        s!"selected {repr actual}, expected {repr authenticationCase.expected}" }
+
 def report (findings : List Finding) : IO UInt32 := do
   for finding in findings do
     if finding.passed then IO.println s!"ok   {finding.label}"
@@ -299,13 +346,13 @@ def report (findings : List Finding) : IO UInt32 := do
 
 def main : IO UInt32 :=
   report
-    [ targetScenarioFinding,
-      sourceScenarioFinding,
-      topicTargetScenarioFinding,
-      subscriptionSourceScenarioFinding,
-      scheduledEnqueueScenarioFinding,
-      partitionKeyScenarioFinding,
-      deliveryCountScenarioFinding ]
+    ([ targetScenarioFinding,
+       sourceScenarioFinding,
+       topicTargetScenarioFinding,
+       subscriptionSourceScenarioFinding,
+       scheduledEnqueueScenarioFinding,
+       partitionKeyScenarioFinding,
+       deliveryCountScenarioFinding ] ++ authenticationFindings)
 
 end SpecAMQP.Client.Test.ServiceBus
 

@@ -30,7 +30,9 @@ it does check is the declared surface's own typing: the state, when supplied, mu
 described value whose declared type provides `delivery-state`. Reading that from
 `Generated.Oasis.Types` rather than matching a fixed list of outcomes keeps every declared
 delivery state — including the transaction layer's `transactional-state` — admissible and
-a value of any other type refused.
+a value of any other type refused. A rejected state supplied by the caller may carry the
+optional `error` composite with its condition symbol and description string; this layer
+carries those fields verbatim, and a rejected state supplied without one omits the field.
 
 The settled flag is likewise the caller's settlement decision; this layer does not enforce
 a negotiated sender- or receiver-settle mode, track credit, allocate delivery numbers, or

@@ -16,8 +16,9 @@ retained order on every new epoch.
 The public surface is `Supervisor`, an opaque keyed handle; `Delivery`, an
 opaque keyed handle retaining its origin epoch, delivery id, exact delivery
 tag, origin client, and origin root; the typed `Error`; and the operation set
-`connect`, `send`, `receive`, `receiveDeferred`, `accept`, `release`, `reject`,
-`drainReceiver`, `accounting`, `linkDetached`, and `close`. All connection,
+`connect`, `send`, `sendOutcome`, `receive`, `receiveDeferred`, `accept`,
+`release`, `reject`, `rejectWithError`, `drainReceiver`, `accounting`,
+`linkDetached`, and `close`. All connection,
 client, clock, and state mutation stays inside the owner-lane root; public
 callers reach it only through the mutex-guarded event queue and wake join of
 `Control`.
@@ -50,6 +51,9 @@ abbrev Message := AmqpLeanIn.Client.Message
 
 /-- A received message as `receive` reports it on an auto-settling supervisor. -/
 abbrev Received := AmqpLeanIn.Client.Received
+
+/-- The classified outcome a supervised send reports once the client resolves it. -/
+abbrev SendOutcome := AmqpLeanIn.Client.SendOutcome
 
 /-- One accepted delivery as the cumulative ledger reports it. -/
 abbrev AccountingEntry := AmqpLeanIn.Client.AccountingEntry
@@ -85,6 +89,17 @@ structure Options where
   receiverCreditWindow : Option Nat := none
   /-- Emit a clean TLS `close_notify` after the AMQP Close is flushed. -/
   closeNotify : Bool := false
+  /-- The AMQP `open` hostname field, distinct from the network host argument;
+  `none` leaves the field unset. -/
+  openHostname : Option String := none
+  /-- The sender link's optional `source` terminus address. -/
+  senderSource : Option String := none
+  /-- The sender link's optional `target` terminus address. -/
+  senderTarget : Option String := none
+  /-- The receiver link's optional `source` terminus address. -/
+  receiverSource : Option String := none
+  /-- The receiver link's optional `target` terminus address. -/
+  receiverTarget : Option String := none
 
 /-- The key a deferred delivery's representation is held behind. -/
 private inductive DeliveryKey where
@@ -246,6 +261,7 @@ private def snapshot (ledger : Ledger) : Accounting :=
 /-- What a public caller asks the owner-lane root to do. -/
 private inductive Command where
   | send (message : Message) (reply : LeanIn.Task.Join (Except Error Nat))
+  | sendOutcome (message : Message) (reply : LeanIn.Task.Join (Except Error SendOutcome))
   | receive (reply : LeanIn.Task.Join (Except Error Received))
   | receiveDeferred (reply : LeanIn.Task.Join (Except Error Delivery))
   | settle (delivery : Delivery) (decision : AmqpLeanIn.Client.SettlementDecision)
@@ -285,6 +301,7 @@ private def resolveJoinIO {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
 private def resolveCommandFailureIO (push : LeanIn.Task.Item → BaseIO Unit) :
     Command → Error → IO Unit
   | .send _ reply, e => resolveJoinIO push reply (.error e)
+  | .sendOutcome _ reply, e => resolveJoinIO push reply (.error e)
   | .receive reply, e => resolveJoinIO push reply (.error e)
   | .receiveDeferred reply, e => resolveJoinIO push reply (.error e)
   | .settle _ _ reply, e => resolveJoinIO push reply (.error e)
@@ -389,6 +406,7 @@ private structure RootState where
   timer : Option (Nat × Nat)
   timerGen : Nat
   pendingSends : List (Message × LeanIn.Task.Join (Except Error Nat))
+  pendingSendOutcomes : List (Message × LeanIn.Task.Join (Except Error SendOutcome))
   pendingReceives : List (LeanIn.Task.Join (Except Error Received))
   pendingDeferred : List (LeanIn.Task.Join (Except Error Delivery))
   receivedQueue : List Received
@@ -409,6 +427,7 @@ private def initialRootState (client : AmqpLeanIn.Client.Client) : RootState :=
     timer := none
     timerGen := 0
     pendingSends := []
+    pendingSendOutcomes := []
     pendingReceives := []
     pendingDeferred := []
     receivedQueue := []
@@ -478,7 +497,12 @@ private def clientOptionsFor (clock : LeanIn.Runtime.HarnessClock) (opts : Optio
     epoch := epoch
     writeBatchBytes := opts.writeBatchBytes
     receiverCreditWindow := opts.receiverCreditWindow
-    closeNotify := opts.closeNotify }
+    closeNotify := opts.closeNotify
+    openHostname := opts.openHostname
+    senderSource := opts.senderSource
+    senderTarget := opts.senderTarget
+    receiverSource := opts.receiverSource
+    receiverTarget := opts.receiverTarget }
 
 /-! ## Episode pump, loss, recovery, terminal -/
 
@@ -554,17 +578,21 @@ private def handleTerminal (root : Root) (error : AmqpLeanIn.Client.Error) :
       liftPinnedIO (LeanIn.Runtime.HarnessClock.cancelTimer root.clock timerId)
   | none => pure ()
   let pendingSends := state.pendingSends
+  let pendingSendOutcomes := state.pendingSendOutcomes
   let pendingReceives := state.pendingReceives
   let pendingDeferred := state.pendingDeferred
   setState root { state with
     retainedFailure := some failure
     timer := none
     pendingSends := []
+    pendingSendOutcomes := []
     pendingReceives := []
     pendingDeferred := []
     pumpGen := state.pumpGen + 1
     pumpInFlight := false }
   for (_, join) in pendingSends do
+    resolveRoot root join (.error (.client failure))
+  for (_, join) in pendingSendOutcomes do
     resolveRoot root join (.error (.client failure))
   for join in pendingReceives do
     resolveRoot root join (.error (.client failure))
@@ -584,6 +612,24 @@ private partial def servicePendingSends (root : Root) : LeanIn.Runtime.Pinned Un
           | .ok deliveryId =>
               resolveRoot root reply (.ok deliveryId)
               servicePendingSends root
+          | .error error =>
+              resolveRoot root reply (.error (.client error))
+              handleTerminal root error
+      | _, _ => pure ()
+
+private partial def servicePendingSendOutcomes (root : Root) : LeanIn.Runtime.Pinned Unit := do
+  let state ← getState root
+  match state.pendingSendOutcomes with
+  | [] => pure ()
+  | (message, reply) :: rest =>
+      match state.attached, state.retainedFailure with
+      | some (client, _), none =>
+          setState root { state with pendingSendOutcomes := rest }
+          let res ← awaitClientResult (AmqpLeanIn.Client.sendOutcome client message)
+          match res with
+          | .ok outcome =>
+              resolveRoot root reply (.ok outcome)
+              servicePendingSendOutcomes root
           | .error error =>
               resolveRoot root reply (.error (.client error))
               handleTerminal root error
@@ -620,6 +666,7 @@ private def publishAttached (root : Root) : LeanIn.Runtime.Pinned Unit := do
       let drained ← attachDrain root client
       if drained then do
         servicePendingSends root
+        servicePendingSendOutcomes root
         let after ← getState root
         match after.attached, after.retainedFailure with
         | some (client2, _), none => spawnPump root client2
@@ -676,6 +723,16 @@ private def performSend (root : Root) (client : AmqpLeanIn.Client.Client)
       resolveRoot root reply (.error (.client error))
       handleTerminal root error
 
+private def performSendOutcome (root : Root) (client : AmqpLeanIn.Client.Client)
+    (message : Message) (reply : LeanIn.Task.Join (Except Error SendOutcome)) :
+    LeanIn.Runtime.Pinned Unit := do
+  let res ← awaitClientResult (AmqpLeanIn.Client.sendOutcome client message)
+  match res with
+  | .ok outcome => resolveRoot root reply (.ok outcome)
+  | .error error =>
+      resolveRoot root reply (.error (.client error))
+      handleTerminal root error
+
 private def settleAction (client : AmqpLeanIn.Client.Client)
     (delivery : AmqpLeanIn.Client.Delivery)
     (decision : AmqpLeanIn.Client.SettlementDecision) :
@@ -684,6 +741,8 @@ private def settleAction (client : AmqpLeanIn.Client.Client)
   | .accept => AmqpLeanIn.Client.accept client delivery
   | .release => AmqpLeanIn.Client.release client delivery
   | .reject => AmqpLeanIn.Client.reject client delivery
+  | .rejectWithError condition description =>
+      AmqpLeanIn.Client.rejectWithError client delivery condition description
 
 private def handleAutoDelivery (root : Root) (client : AmqpLeanIn.Client.Client)
     (epoch : Nat) (clientDelivery : AmqpLeanIn.Client.Delivery) :
@@ -789,6 +848,7 @@ private def handleClose (root : Root)
       liftPinnedIO (LeanIn.Runtime.HarnessClock.cancelTimer root.clock timerId)
   | none => pure ()
   let pendingSends := state.pendingSends
+  let pendingSendOutcomes := state.pendingSendOutcomes
   let pendingReceives := state.pendingReceives
   let pendingDeferred := state.pendingDeferred
   let (failure?, ledger) ← closeClientLedger state
@@ -804,9 +864,12 @@ private def handleClose (root : Root)
     pumpGen := state.pumpGen + 1
     pumpInFlight := false
     pendingSends := []
+    pendingSendOutcomes := []
     pendingReceives := []
     pendingDeferred := [] }
   for (_, join) in pendingSends do
+    resolveRoot root join (.error Error.closed)
+  for (_, join) in pendingSendOutcomes do
     resolveRoot root join (.error Error.closed)
   for join in pendingReceives do
     resolveRoot root join (.error Error.closed)
@@ -830,6 +893,21 @@ private def handleCommand (root : Root) : Command → LeanIn.Runtime.Pinned Bool
           | none =>
               setState root { state with
                 pendingSends := state.pendingSends ++ [(message, reply)] }
+              pure false
+  | .sendOutcome message reply => do
+      let state ← getState root
+      match state.retainedFailure with
+      | some failure =>
+          resolveRoot root reply (.error (.client failure))
+          pure false
+      | none =>
+          match state.attached with
+          | some (client, _) =>
+              performSendOutcome root client message reply
+              pure false
+          | none =>
+              setState root { state with
+                pendingSendOutcomes := state.pendingSendOutcomes ++ [(message, reply)] }
               pure false
   | .receive reply => do
       if root.opts.receiveMode != .autoSettle then
@@ -1084,6 +1162,14 @@ def send (supervisor : Supervisor) (message : Message) :
     LeanIn.Task.EAsync Error Nat :=
   submitOpen (supervisorControl supervisor) (fun reply => .send message reply)
 
+/-- Send one message on the current attached epoch, or wait for the next attachment while
+reconnecting, and report the transfer's classified outcome. An unsent queued message is
+sent on the new epoch; a transfer already written on a lost epoch resolves `.unknown` and
+is never replayed. -/
+def sendOutcome (supervisor : Supervisor) (message : Message) :
+    LeanIn.Task.EAsync Error SendOutcome :=
+  submitOpen (supervisorControl supervisor) (fun reply => .sendOutcome message reply)
+
 /-- Wait for one message on the receiver link on an auto-settling supervisor. -/
 def receive (supervisor : Supervisor) :
     LeanIn.Task.EAsync Error Received :=
@@ -1111,6 +1197,14 @@ def reject (supervisor : Supervisor) (delivery : Delivery) :
     LeanIn.Task.EAsync Error Unit :=
   submitOpen (supervisorControl supervisor)
     (fun reply => .settle delivery .reject reply)
+
+/-- Report a deferred delivery rejected with an AMQP error condition and description on
+its origin client and epoch. -/
+def rejectWithError (supervisor : Supervisor) (delivery : Delivery)
+    (condition : String) (description : String) :
+    LeanIn.Task.EAsync Error Unit :=
+  submitOpen (supervisorControl supervisor)
+    (fun reply => .settle delivery (.rejectWithError condition description) reply)
 
 /-- Report the cumulative settled ledger and the current epoch's unsettled entries. -/
 def accounting (supervisor : Supervisor) :

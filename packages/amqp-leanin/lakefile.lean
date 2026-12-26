@@ -145,3 +145,58 @@ lean_exe «amqp-leanin-service-contract» where
   root := `ServiceDriver
   srcDir := "tests/service"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
+The addressing behavior-contract driver. It lives under `tests/addressing` and is a
+separate, non-default target: it links the same native archives as the other contract
+targets, and building or running it is the focused contract check rather than part of the
+library build.
+-/
+lean_exe «amqp-leanin-addressing-contract» where
+  root := `AddressingDriver
+  srcDir := "tests/addressing"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
+The message behavior-contract driver. It lives under `tests/message` and is a separate,
+non-default target: it links the same native archives as the other contract targets, and
+building or running it is the focused contract check rather than part of the library
+build.
+-/
+lean_exe «amqp-leanin-message-contract» where
+  root := `MessageDriver
+  srcDir := "tests/message"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
+The disposition behavior-contract driver. It lives under `tests/disposition` and is a
+separate, non-default target: it links the same native archives as the other contract
+targets, and building or running it is the focused contract check rather than part of the
+library build.
+-/
+lean_exe «amqp-leanin-disposition-contract» where
+  root := `DispositionDriver
+  srcDir := "tests/disposition"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
+The RabbitMQ live-smoke driver. It lives under `tests/rabbitmq` and is a separate,
+non-default target: it links the same native archives as the other contract drivers,
+and building or running it is the focused live check rather than part of the library
+build.
+-/
+lean_exe «amqp-leanin-rabbitmq-smoke» where
+  root := `RabbitMQSmoke
+  srcDir := "tests/rabbitmq"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
+The off-gate live Service Bus smoke driver. It lives under `tests/servicebus`
+and is a separate, non-default target: it links the same native archives as the
+other drivers, and running it is an operator smoke against a configured
+Service Bus namespace rather than part of the library or gated build.
+-/
+lean_exe «amqp-leanin-servicebus-smoke» where
+  root := `ServiceBusSmoke
+  srcDir := "tests/servicebus"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

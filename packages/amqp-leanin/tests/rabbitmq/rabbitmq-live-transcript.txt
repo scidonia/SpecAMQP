@@ -1,0 +1,63 @@
+broker: rabbitmq-version=4.3.1
+broker: tls-listener=127.0.0.1:46287 private-vhost=smoke-vh queue=smoke-q dead-letter-exchange=smoke-dlx dead-letter-queue=smoke-dlq decoy-vhost=/ decoy-queue=smoke-q
+RMQ1: open-hostname=vhost:smoke-vh sender-target=/queues/smoke-q receiver-source=/queues/smoke-q
+RMQ1: sendOutcome=sent
+RMQ1: header durable=true priority=5 ttl=60000 delivery-count=0 first-acquirer=true
+RMQ1: properties content-type=symbol:application/smoke content-encoding=symbol:identity message-id=ulong:4242 correlation-id=binary:cafebabe
+RMQ1: application-properties text/uint/ulong/flag/bytes preserved
+RMQ1: message-annotation x-smoke-marker preserved
+RMQ1: data-bytes=29
+RMQ1: accept=ok
+RMQ1: close=ok
+RMQ1: pass
+OBSERVER RMQ1 state role=scratch vhost=smoke-vh queue=smoke-q messages=0 ready=0 unacknowledged=0
+OBSERVER RMQ1 state role=decoy vhost=/ queue=smoke-q messages=0 ready=0 unacknowledged=0
+OBSERVER RMQ1 state queues-empty=true
+RMQ2: release=ok
+RMQ2: redelivery delivery-count=0 first-acquirer=false same body and properties
+RMQ2: accept=ok
+RMQ2: close=ok
+RMQ2: pass
+OBSERVER RMQ2 state role=scratch vhost=smoke-vh queue=smoke-q messages=0 ready=0 unacknowledged=0
+OBSERVER RMQ2 state role=decoy vhost=/ queue=smoke-q messages=0 ready=0 unacknowledged=0
+OBSERVER RMQ2 state queues-empty=true
+RMQ3: rejectWithError condition=synthetic:rabbitmq-reject description-present=true
+RMQ3: dlq body and properties preserved
+RMQ3: x-last-death-reason=rejected x-opt-deaths-reason=rejected
+RMQ3: supplied-condition-present=false supplied-description-present=false
+RMQ3: dlq release=ok (for independent observer)
+RMQ3: close=ok
+RMQ3: pass
+RMQ4: unsettled delivery received then connection closed
+RMQ4: redelivery delivery-count=1 first-acquirer=false same body and properties
+RMQ4: accept=ok
+RMQ4: close=ok
+RMQ4: pass
+OBSERVER RMQ4 state role=scratch vhost=smoke-vh queue=smoke-q messages=0 ready=0 unacknowledged=0
+OBSERVER RMQ4 state role=decoy vhost=/ queue=smoke-q messages=0 ready=0 unacknowledged=0
+OBSERVER RMQ4 state queues-empty=true
+RMQ5: sendOutcome=sent
+RMQ5: drainReceiver=ok
+RMQ5: accept=ok
+RMQ5: drain accounting settled=1 outstanding=0 received-unsettled=0
+RMQ5: send-after-drain=Error.closed
+RMQ5: close=ok
+RMQ5: pass
+OBSERVER RMQ5 state role=scratch vhost=smoke-vh queue=smoke-q messages=0 ready=0 unacknowledged=0
+OBSERVER RMQ5 state role=decoy vhost=/ queue=smoke-q messages=0 ready=0 unacknowledged=0
+OBSERVER RMQ5 state queues-empty=true
+OBSERVER RMQ6 dlq body-bytes=29 preserved=true
+OBSERVER RMQ6 dlq properties preserved=true content-type=symbol:application/smoke content-encoding=symbol:identity
+OBSERVER RMQ6 dlq application-properties preserved=true
+OBSERVER RMQ6 dlq x-last-death-reason=rejected x-opt-deaths-reason=rejected
+OBSERVER RMQ6 dlq reject-condition-present=false reject-description-present=false
+OBSERVER RMQ6 dlq accepted=true
+OBSERVER RMQ6 state role=scratch vhost=smoke-vh queue=smoke-q messages=0 ready=0 unacknowledged=0
+OBSERVER RMQ6 state role=decoy vhost=/ queue=smoke-q messages=0 ready=0 unacknowledged=0
+OBSERVER RMQ6 state role=dlq vhost=smoke-vh queue=smoke-dlq messages=0 ready=0 unacknowledged=0
+OBSERVER RMQ6 state queues-empty=true
+RMQ6: sanitisation positive-control=matched credential-matches=0 authorization-matches=0
+RMQ6: pass
+OBSERVER RMQ7 settle-second refusal=true condition=amqp:not-implemented description="rcv-settle-mode second not supported"
+RMQ7: pass
+cleanup: broker-stopped=true scratch-removed=true

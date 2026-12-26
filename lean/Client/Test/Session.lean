@@ -2186,14 +2186,231 @@ def peerBeginRefusalFindings : List Finding :=
       [failed "a peer begin is refused in the mapped and ending states" message]
   | .ok findings => findings
 
+/-! ## Configured attach terminus addresses
+
+Each configured attach is written on a fresh begun session and link, read back through the
+frame reader, and compared with the declared attach fields: the generated `source` and
+`target` descriptors, a single-element inner field list carrying the configured address
+at terminus field 1, the explicit null settlement placeholders, the sender's
+initial-delivery-count, and the receiver's stopped list. Default attaches keep the
+existing lists and match the frame writer's octets byte for byte.
+-/
+
+/-- The channel and fixed names and addresses the configured-attach checks use. -/
+def pc2Channel : Nat := 40
+def pc2SenderName : String := "orders-send"
+def pc2ReceiverName : String := "orders-receive"
+def pc2SenderDeliveryCount : Nat := 7
+def pc2SenderSource : String := "sender-src.c9.example"
+def pc2SenderTarget : String := "sender-tgt.c9.example"
+def pc2ReceiverSource : String := "receiver-src.c9.example"
+def pc2ReceiverTarget : String := "receiver-tgt.c9.example"
+
+/-- One attach operation's emitted frame, its detach frame, and the emitted octets. -/
+structure AttachSetup where
+  octets : Octets
+  frame : SpecAMQP.Spec.Frame.Frame
+  detachFrame : SpecAMQP.Spec.Frame.Frame
+
+/-- Begin a session, attach one link with the given name, role, delivery count and optional
+terminus addresses, then detach that name, returning the emitted attach and detach
+frames. Each call uses a fresh session and link so no check depends on another's state. -/
+def singleAttach (name : String) (role : LinkRole) (initialDeliveryCount : Nat)
+    (source target : Option String) : Except String AttachSetup := do
+  let session ← begunSession pc2Channel
+  let link := SpecAMQP.Client.Link.Link.new session
+  let (attached, effects) ←
+    match offerLink session link (.attach name role initialDeliveryCount source target) with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the attach request was refused: {refusal.condition} {refusal.message}"
+  let octets ← linkSingleFrame effects
+  let frame ← readOneFrame octets
+  let (_, detachEffects) ←
+    match offerLink session attached (.detach name) with
+    | .ok result => .ok result
+    | .error refusal =>
+        .error s!"the detach request was refused: {refusal.condition} {refusal.message}"
+  let detachOctets ← linkSingleFrame detachEffects
+  let detachFrame ← readOneFrame detachOctets
+  .ok { octets, frame, detachFrame }
+
+/-- One attach field by its declared name, absent when the field list stops short. -/
+def attachField (frame : SpecAMQP.Spec.Frame.Frame) (fieldName : String) :
+    Option SpecAMQP.Spec.Codec.Value :=
+  match frame.body with
+  | some body => SpecAMQP.Spec.Connection.fieldValue "attach" fieldName body
+  | none => none
+
+/-- The attach frame's name, role and allocated handle, bound to the handle its detach
+names, and its composite channel and performative shape. -/
+def checkAttachIdentity (setup : AttachSetup) (name : String) (role : LinkRole) :
+    Except String Nat := do
+  let _ ← frameShape setup.frame "attach" pc2Channel
+  let parsedName ← parsedString setup.frame "attach" "name"
+  if parsedName != name then
+    .error s!"the attach names {parsedName}, and {name} was requested"
+  let bit ← parsedBool setup.frame "attach" "role"
+  if bit != roleBool role then
+    .error s!"the attach's role bit is {bit}, and {roleBool role} was expected"
+  let handle ← parsedNat setup.frame "attach" "handle"
+  let _ ← frameShape setup.detachFrame "detach" pc2Channel
+  let detachHandle ← parsedNat setup.detachFrame "detach" "handle"
+  if detachHandle != handle then
+    .error s!"the detach names handle {detachHandle}, and the attach allocated handle \
+      {handle}"
+  .ok handle
+
+/-- One configured terminus field is the described composite of its declared type with
+the single-element field list carrying the configured address at terminus field 1. -/
+def checkTerminus (frame : SpecAMQP.Spec.Frame.Frame) (fieldName : String)
+    (address : String) : Except String String := do
+  let descriptor ← descriptorOf fieldName
+  let expected := SpecAMQP.Spec.Codec.Value.described descriptor
+    (SpecAMQP.Spec.Codec.Value.list [SpecAMQP.Spec.Codec.Value.string address])
+  match attachField frame fieldName with
+  | none => .error s!"the attach carries no {fieldName} field"
+  | some actual =>
+      if actual != expected then
+        .error s!"the attach's {fieldName} field is {repr actual}, not the described \
+          {fieldName} composite carrying {address}"
+      else .ok s!"{fieldName}={address}"
+
+/-- One attach field is explicitly the null value. -/
+def checkNullField (frame : SpecAMQP.Spec.Frame.Frame) (fieldName : String) :
+    Except String String :=
+  match attachField frame fieldName with
+  | some actual =>
+      if actual != SpecAMQP.Spec.Codec.Value.null then
+        .error s!"the attach's {fieldName} field is {repr actual}, not null"
+      else .ok s!"{fieldName}=null"
+  | none => .error s!"the attach carries no {fieldName} field, and null was expected"
+
+/-- One attach field is absent because the field list stops before it. -/
+def checkAbsentField (frame : SpecAMQP.Spec.Frame.Frame) (fieldName : String) :
+    Except String String :=
+  match attachField frame fieldName with
+  | none => .ok s!"{fieldName}=absent"
+  | some actual =>
+      .error s!"the attach's {fieldName} field is {repr actual}, and the field list was \
+        expected to stop before it"
+
+/-- One attach field is the unsigned integer the configured value gives. -/
+def checkUintField (frame : SpecAMQP.Spec.Frame.Frame) (fieldName : String)
+    (expected : Nat) : Except String String :=
+  match attachField frame fieldName with
+  | some actual =>
+      if actual != SpecAMQP.Spec.Codec.Value.uint expected then
+        .error s!"the attach's {fieldName} field is {repr actual}, not {expected}"
+      else .ok s!"{fieldName}={expected}"
+  | none => .error s!"the attach carries no {fieldName} field"
+
+/-- A configured sender attach: named sender role and handle, configured source and target
+composites at fields 6 and 7, null settlement placeholders at 4, 5, 8 and 9, and the
+initial-delivery-count at field 10. -/
+def configuredSenderSteps : Except String String := do
+  let setup ← singleAttach pc2SenderName .sender pc2SenderDeliveryCount
+    (some pc2SenderSource) (some pc2SenderTarget)
+  let handle ← checkAttachIdentity setup pc2SenderName .sender
+  let _ ← checkNullField setup.frame "snd-settle-mode"
+  let _ ← checkNullField setup.frame "rcv-settle-mode"
+  let _ ← checkTerminus setup.frame "source" pc2SenderSource
+  let _ ← checkTerminus setup.frame "target" pc2SenderTarget
+  let _ ← checkNullField setup.frame "unsettled"
+  let _ ← checkNullField setup.frame "incomplete-unsettled"
+  let _ ← checkUintField setup.frame "initial-delivery-count" pc2SenderDeliveryCount
+  .ok s!"sender handle {handle} with source {pc2SenderSource} and target {pc2SenderTarget}"
+
+/-- A configured receiver attach with both addresses: named receiver role and handle,
+configured source and target composites, explicit null settlement placeholders at 4 and 5,
+and no field 8, 9, or 10. -/
+def configuredReceiverBothSteps : Except String String := do
+  let setup ← singleAttach pc2ReceiverName .receiver 0
+    (some pc2ReceiverSource) (some pc2ReceiverTarget)
+  let handle ← checkAttachIdentity setup pc2ReceiverName .receiver
+  let _ ← checkNullField setup.frame "snd-settle-mode"
+  let _ ← checkNullField setup.frame "rcv-settle-mode"
+  let _ ← checkTerminus setup.frame "source" pc2ReceiverSource
+  let _ ← checkTerminus setup.frame "target" pc2ReceiverTarget
+  let _ ← checkAbsentField setup.frame "unsettled"
+  let _ ← checkAbsentField setup.frame "incomplete-unsettled"
+  let _ ← checkAbsentField setup.frame "initial-delivery-count"
+  .ok s!"receiver handle {handle} with both terminus composites"
+
+/-- A receiver attach with only a source configured: the list stops at field 6, so field 7
+and fields 8, 9, and 10 are absent, while fields 4 and 5 are explicit nulls. -/
+def configuredReceiverSourceOnlySteps : Except String String := do
+  let setup ← singleAttach pc2ReceiverName .receiver 0 (some pc2ReceiverSource) none
+  let handle ← checkAttachIdentity setup pc2ReceiverName .receiver
+  let _ ← checkNullField setup.frame "snd-settle-mode"
+  let _ ← checkNullField setup.frame "rcv-settle-mode"
+  let _ ← checkTerminus setup.frame "source" pc2ReceiverSource
+  let _ ← checkAbsentField setup.frame "target"
+  let _ ← checkAbsentField setup.frame "unsettled"
+  let _ ← checkAbsentField setup.frame "incomplete-unsettled"
+  let _ ← checkAbsentField setup.frame "initial-delivery-count"
+  .ok s!"receiver handle {handle} with source only stopping at field 6"
+
+/-- A receiver attach with only a target configured: field 6 is explicit null, field 7 is
+the target composite, and fields 8, 9, and 10 are absent. -/
+def configuredReceiverTargetOnlySteps : Except String String := do
+  let setup ← singleAttach pc2ReceiverName .receiver 0 none (some pc2ReceiverTarget)
+  let handle ← checkAttachIdentity setup pc2ReceiverName .receiver
+  let _ ← checkNullField setup.frame "snd-settle-mode"
+  let _ ← checkNullField setup.frame "rcv-settle-mode"
+  let _ ← checkNullField setup.frame "source"
+  let _ ← checkTerminus setup.frame "target" pc2ReceiverTarget
+  let _ ← checkAbsentField setup.frame "unsettled"
+  let _ ← checkAbsentField setup.frame "incomplete-unsettled"
+  let _ ← checkAbsentField setup.frame "initial-delivery-count"
+  .ok s!"receiver handle {handle} with null source and target only"
+
+/-- Default sender and receiver attaches carry no address arguments; their emitted bytes
+equal the frame writer's output for the declared existing attach bodies byte for byte,
+with the receiver's list stopping after the role. -/
+def defaultAttachSteps : Except String String := do
+  let senderSetup ← singleAttach pc2SenderName .sender pc2SenderDeliveryCount none none
+  let senderHandle ← checkAttachIdentity senderSetup pc2SenderName .sender
+  let senderBody ← performativeBody "attach"
+    [.string pc2SenderName, .uint senderHandle, roleField .sender,
+     .null, .null, .null, .null, .null, .null, .uint pc2SenderDeliveryCount]
+  let _ ← writerMatches (frameOn pc2Channel senderBody) senderSetup.octets
+  let receiverSetup ← singleAttach pc2ReceiverName .receiver 0 none none
+  let receiverHandle ← checkAttachIdentity receiverSetup pc2ReceiverName .receiver
+  let _ ← checkAbsentField receiverSetup.frame "snd-settle-mode"
+  let _ ← checkAbsentField receiverSetup.frame "rcv-settle-mode"
+  let _ ← checkAbsentField receiverSetup.frame "source"
+  let _ ← checkAbsentField receiverSetup.frame "target"
+  let _ ← checkAbsentField receiverSetup.frame "unsettled"
+  let _ ← checkAbsentField receiverSetup.frame "incomplete-unsettled"
+  let _ ← checkAbsentField receiverSetup.frame "initial-delivery-count"
+  let receiverBody ← performativeBody "attach"
+    [.string pc2ReceiverName, .uint receiverHandle, roleField .receiver]
+  let _ ← writerMatches (frameOn pc2Channel receiverBody) receiverSetup.octets
+  .ok s!"sender handle {senderHandle} and receiver handle {receiverHandle} match the \
+    writer's default attach octets"
+
+/-- The configured attach and unchanged-default checks. -/
+def configuredAttachFindings : List Finding :=
+  [ checked "the configured sender attach emits source and target composites at fields 6 and 7 with null placeholders and initial-delivery-count"
+      configuredSenderSteps,
+    checked "the configured receiver attach emits source and target composites at fields 6 and 7 with null placeholders and no field 10"
+      configuredReceiverBothSteps,
+    checked "a receiver attach with only a source configured stops at field 6"
+      configuredReceiverSourceOnlySteps,
+    checked "a receiver attach with only a target configured emits a null source and the target composite at field 7"
+      configuredReceiverTargetOnlySteps,
+    checked "the default sender and receiver attach bytes equal the frame writer's output"
+      defaultAttachSteps ]
+
 /-- Every check the module makes, in the order the report names them. -/
 def allFindings : List Finding :=
   lifecycleFindings ++ illegalTransitionFindings ++
   linkRoundTripFindings ++ remoteHandleReuseFindings ++ unattachedDetachFindings ++ emissionAgreementFindings ++ sessionStateFindings ++ identityFindings ++
   channelBoundaryFindings ++ receiveStateMatrixFindings ++ peerBeginMappingFindings ++
   peerEndMappingFindings ++
-  peerEndedCompletionFindings ++
-  peerBeginRefusalFindings
+  peerEndedCompletionFindings ++ peerBeginRefusalFindings ++
+  configuredAttachFindings
 
 /-- Report every check, then the count, and fail the run if any check did not pass. -/
 def report (findings : List Finding) : IO UInt32 := do

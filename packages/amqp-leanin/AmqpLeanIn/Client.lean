@@ -9,14 +9,18 @@ vocabulary types, and declares the opaque handle and operations a caller uses.
 
 * `Client` is an opaque connected client handle.
 * `Options` carries the TLS, clock, connect-budget, receive-mode, epoch, SASL, and
-  batch-threshold settings, plus the additive receiver credit window
+  batch-threshold settings, the additive receiver credit window
   (`receiverCreditWindow : Option Nat := none`) and clean TLS close option
-  (`closeNotify : Bool := false`). With the defaults, the receiver link grants a fixed
-  credit of 8 once and close writes only the AMQP Close; a configured positive window
-  grants that credit initially, bounds unsettled inbound deliveries by it, replenishes
-  one credit at each settlement, and `closeNotify := true` starts a clean TLS
-  `close_notify` after the AMQP Close is flushed. A zero window is refused at `connect`
-  before any AMQP octet.
+  (`closeNotify : Bool := false`), and the optional addressing fields
+  (`openHostname`, `senderSource`, `senderTarget`, `receiverSource`, and
+  `receiverTarget`, each `Option String := none`) whose configured strings are emitted
+  verbatim at the AMQP `open` hostname and the link `source`/`target` terminus fields.
+  With the defaults, the receiver link grants a fixed credit of 8 once, close writes
+  only the AMQP Close, and the open and attach bytes carry no hostname or terminus
+  address; a configured positive window grants that credit initially, bounds unsettled
+  inbound deliveries by it, replenishes one credit at each settlement, and
+  `closeNotify := true` starts a clean TLS `close_notify` after the AMQP Close is
+  flushed. A zero window is refused at `connect` before any AMQP octet.
 * `Error` is a typed failure: `transport` carries the channel's own error, `closed` is
   the terminal client state, `authentication` names a SASL failure, `config` reports an
   environment policy failure, and `protocol` carries an engine or inbound-path refusal.
@@ -26,10 +30,10 @@ vocabulary types, and declares the opaque handle and operations a caller uses.
 * `Accounting` lists peer-confirmed sent deliveries, outstanding sent deliveries, and
   received deliveries still unsettled by this client.
 
-The operations are `connect`, `send`, `receive`, `receiveDeferred`, `accept`, `release`,
-`reject`, `drainReceiver`, `accounting`, `drain`, `observations`, and `close`. `connect`
-must be called from a step on an owner lane of the supplied executor; the executor's
-carrier loop must stay alive until `close` completes.
+The operations are `connect`, `send`, `sendOutcome`, `receive`, `receiveDeferred`,
+`accept`, `release`, `reject`, `rejectWithError`, `drainReceiver`, `accounting`, `drain`,
+`observations`, and `close`. `connect` must be called from a step on an owner lane of the
+supplied executor; the executor's carrier loop must stay alive until `close` completes.
 -/
 
 namespace AmqpLeanIn.Client
@@ -59,6 +63,11 @@ transfer carries. -/
 def send (client : Client) (message : Message) : LeanIn.Task.EAsync Error Nat :=
   submitSend (client ClientKey.key).control message
 
+/-- Send one message on the client's sender link and wait for its classified outcome. -/
+def sendOutcome (client : Client) (message : Message) :
+    LeanIn.Task.EAsync Error SendOutcome :=
+  submitSendOutcome (client ClientKey.key).control message
+
 /-- Wait for one message the peer delivered on the client's receiver link, on an
 auto-settling client. -/
 def receive (client : Client) : LeanIn.Task.EAsync Error Received :=
@@ -79,6 +88,12 @@ def release (client : Client) (delivery : Delivery) : LeanIn.Task.EAsync Error U
 /-- Report a deferred delivery rejected. -/
 def reject (client : Client) (delivery : Delivery) : LeanIn.Task.EAsync Error Unit :=
   submitSettlement (client ClientKey.key).control delivery .reject
+
+/-- Report a deferred delivery rejected with an AMQP error condition and description. -/
+def rejectWithError (client : Client) (delivery : Delivery)
+    (condition : String) (description : String) : LeanIn.Task.EAsync Error Unit :=
+  submitSettlement (client ClientKey.key).control delivery
+    (.rejectWithError condition description)
 
 /-- Emit the receiver Flow with the AMQP `drain` flag and no new link credit. -/
 def drainReceiver (client : Client) : LeanIn.Task.EAsync Error Unit :=

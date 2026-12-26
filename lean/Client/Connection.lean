@@ -32,12 +32,13 @@ Three boundaries keep the engine honest about that:
 send and is legal from `START` and from the states that have only received a header.
 `Request.open` writes an `open` frame on channel 0, which is legal only where the
 table's send column reads `OPEN` — so a client sends its header first and the `open`
-follows it. The `open` carries the container id the application supplies and leaves
-the optional fields unset, which installs their declared defaults: `max-frame-size`
-4294967295 and `channel-max` 65535. Until the partner's `open` arrives the send is
-measured against the a priori limits (MIN-MAX-FRAME-SIZE octets and channel 0), so a
-container id long enough to push the frame past MIN-MAX-FRAME-SIZE is refused by the
-table's limit rule rather than written.
+follows it. The `open` carries the container id the application supplies, and an
+optional hostname the application configures is emitted at the generated `hostname`
+field when present; the remaining optional fields are left unset, which installs their
+declared defaults: `max-frame-size` 4294967295 and `channel-max` 65535. Until the
+partner's `open` arrives the send is measured against the a priori limits
+(MIN-MAX-FRAME-SIZE octets and channel 0), so a container id long enough to push the
+frame past MIN-MAX-FRAME-SIZE is refused by the table's limit rule rather than written.
 
 `Request.close` writes a `close` frame on channel 0, which the table admits where its
 send column reads `*` or `**` — the rows for a connection-level frame that is not
@@ -101,9 +102,10 @@ inductive Request where
   /-- Write this peer's protocol header. The version and protocol id are the declared
   surface's, not the caller's. -/
   | sendHeader
-  /-- Write an `open` naming the given container id. Legal only where the table's send
-  column reads `OPEN`. -/
-  | open (containerId : String)
+  /-- Write an `open` naming the given container id, with an optional configured hostname
+  emitted at the generated `hostname` field. Legal only where the table's send column reads
+  `OPEN`. -/
+  | open (containerId : String) (hostname : Option String := none)
   /-- Write a `close` reporting no error. Legal only where the table's send column
   admits a connection-level frame that is not `open`, which is its `*` and `**` rows. -/
   | close
@@ -120,12 +122,17 @@ private def descriptorOf (typeName : String) : Option Value :=
   | none => none
 
 /-- The body of an `open`: the performative's descriptor and a field list holding the
-container id. The remaining fields are left to their declared defaults, which is AMQP's
-trailing-null rule rather than an omission: a list that stops short of a field leaves it
-unset. -/
-private def openBody (containerId : String) : Except Refusal Value :=
+container id and, when configured, the hostname at the generated `hostname` field. The
+remaining fields are left to their declared defaults, which is AMQP's trailing-null rule
+rather than an omission: a list that stops short of a field leaves it unset. -/
+private def openBody (containerId : String) (hostname : Option String) :
+    Except Refusal Value :=
+  let items :=
+    match hostname with
+    | none => [.string containerId]
+    | some host => [.string containerId, .string host]
   match descriptorOf "open" with
-  | some descriptor => .ok (.described descriptor (.list [.string containerId]))
+  | some descriptor => .ok (.described descriptor (.list items))
   | none =>
     .error (SpecAMQP.Spec.Connection.refusal "unsupported"
       "the declared surface does not define the open performative")
@@ -214,8 +221,8 @@ def step (engine : Engine) (event : Event Request) :
     | .error reason => .error reason
     | .ok (engine, octets) =>
       .ok (engine, octets.map (fun data => Effect.octets data))
-  | .request (.open containerId) =>
-    match openBody containerId with
+  | .request (.open containerId hostname) =>
+    match openBody containerId hostname with
     | .error reason => .error reason
     | .ok body => sendBody engine body
   | .request .close =>

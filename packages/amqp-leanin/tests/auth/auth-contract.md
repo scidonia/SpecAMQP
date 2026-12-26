@@ -624,6 +624,154 @@ byte-pinned tree while its absence search finds no `AmqpLeanIn.Auth` token.
 - **Exit status:** 0 holds; 1 own assertion failed; 2 setup failure before
   assertion.
 
+## AUTH9
+
+**The Service Bus profile handler runs the PLAIN exchange over the offered Service Bus mechanism list.**
+
+- **Actor:** compiled `AuthDriver.lean` caller (`amqp-leanin-auth-contract
+  AUTH9`), one owner-lane connect episode with the profile-parameterised
+  environment handler for the Service Bus profile.
+- **Boundary/public operations:** `AmqpLeanIn.Auth.handlerWith` with
+  `SpecAMQP.Client.Profile.ServiceBus.serviceBus` (and the underlying
+  `AmqpLeanIn.Auth.plainHandlerWith` path it invokes), supplied through
+  `Options.sasl := some ...` to
+  `AmqpLeanIn.Client.connect e addr "localhost" opts`; the independent loopback
+  TLS peer `peer.py auth-sb-plain`; `AmqpLeanIn.Client.close`. No production
+  branch on broker name is involved; mechanism selection is the Service Bus
+  profile's `BrokerProfile.selectAuthentication` over the announced offer.
+- **Given:** fixed synthetic process environment
+  `AMQP_LEANIN_POLICY_NAME=A2-TEST-POLICY` and
+  `AMQP_LEANIN_POLICY_KEY=A2-SYNTHETIC-KEY`; peer mode `auth-sb-plain` on the
+  fixed loopback fixtures `../channel/fixtures/trusted-leaf.pem` /
+  `trusted-leaf-key.pem`, announcing the Service Bus observed mechanism list
+  `MSSBCBS`, `PLAIN`, `ANONYMOUS`, `EXTERNAL` in that order; caller trusts
+  `../channel/fixtures/trusted-ca.pem`, host `"localhost"`, `HarnessClock`.
+- **When:** caller connects once with
+  `Options.sasl := some (AmqpLeanIn.Auth.handlerWith
+  SpecAMQP.Client.Profile.ServiceBus.serviceBus)`; reads the peer report from
+  `READY` through `TRACE` (including the `MECHANISMS` line); closes the
+  returned client; reads through `TEARDOWN`.
+- **Then:** (1) exactly one `CONNECTION accepted` after `READY`, then
+  `HANDSHAKE ok` before SASL, then
+  `MECHANISMS MSSBCBS,PLAIN,ANONYMOUS,EXTERNAL` exactly (the protocol's actual
+  announced offer, so a peer advertising only `PLAIN` cannot pass); (2)
+  `SASL_INIT` mechanism is exactly `"PLAIN"` and its decoded initial-response
+  bytes equal `[0] ++ name.toUTF8 ++ [0] ++ key.toUTF8` derived from the
+  driver's own `IO.getEnv AmqpLeanIn.Auth.nameVariable` and
+  `IO.getEnv AmqpLeanIn.Auth.keyVariable` values, and the bytes differ from the
+  non-empty-authzid, base64-decoded-key, swapped-fields and name-only
+  near-misses derived from the same operands; (3) `TRACE` is exactly
+  `TRACE sasl-header,sasl-mechanisms,sasl-init,sasl-outcome,amqp-header,amqp-open`;
+  (4) `connect` returns a client, `close` returns without error, and peer
+  teardown is `TEARDOWN eof` or `TEARDOWN closed`; (5) no failure output
+  contains credential bytes.
+- **Why:** the Service Bus profile's own `selectAuthentication` drives the
+  PLAIN exchange over its offered mechanisms and the caller supplies no
+  broker-name branch.
+- **Reachability:** `new surface` at base revision
+  `4cd4146548846aa8643082b6a2ff44cf002f28a9`. No pre-fix assertion red is
+  manufactured and no cut is staged; the base observation below establishes
+  that the profile-generic `AmqpLeanIn.Auth` boundary is absent under any
+  name. The base observation was made on a fresh tree extracted with
+  `git archive 4cd4146548846aa8643082b6a2ff44cf002f28a9` into a directory
+  outside the repository, without adding the AUTH9 tests to that tree.
+
+  *Absence evidence (observed base refusal for the absent name), on the
+  extracted tree:*
+
+  ```sh
+  grep -n -E 'handlerWith|plainHandlerWith|BrokerProfile|ServiceBus' \
+    packages/amqp-leanin/AmqpLeanIn/Auth.lean
+  # exit 1, no output
+
+  grep -n -E 'AUTH9|auth-sb-plain|SB_MECHANISMS' \
+    packages/amqp-leanin/tests/auth/AuthDriver.lean \
+    packages/amqp-leanin/tests/auth/peer.py \
+    packages/amqp-leanin/tests/auth/auth-contract.md
+  # exit 1, no output
+  ```
+
+  *Equivalent-exposure check (under another name), on the extracted tree:*
+
+  ```sh
+  grep -R -n -E 'ServiceBus|BrokerProfile|handlerWith|plainHandlerWith|handlerFor|plainHandlerFor|withProfile' \
+    packages/amqp-leanin/AmqpLeanIn
+  # exit 1, no output
+
+  grep -n -E 'profile' packages/amqp-leanin/AmqpLeanIn/Auth.lean
+  # exit 0, matches:
+  #   33:profile, `AmqpLeanIn.Channel` for reads and writes, and the frame layer for
+  #   128:private def profile : SpecAMQP.Client.Profile.RabbitMQ.Profile := {}
+  #   199:      match SpecAMQP.Client.Sasl.step profile engine (.octets header.data) with
+  #   225:            match SpecAMQP.Client.Sasl.step profile engine
+  #   239:                  match SpecAMQP.Client.Sasl.step profile engine'
+  #   249:  match SpecAMQP.Client.Sasl.step profile SpecAMQP.Client.Sasl.Engine.initial
+  ```
+
+  The only profile reference at base is the fixed file-private
+  `profile : SpecAMQP.Client.Profile.RabbitMQ.Profile := {}` and its uses;
+  public `plainHandler` and `handler` take no profile parameter, and
+  `Client.Sasl.step`'s generic profile parameter is not exposed through any
+  `AmqpLeanIn.Auth` boundary at base.
+
+  *Detector-validity control (separate role, the same search detector on
+  byte-pinned existing base surfaces), against commit `4cd4146`:*
+
+  | Path | Blob id | `git show` SHA-256 |
+  |---|---|---|
+  | `packages/amqp-leanin/AmqpLeanIn/Auth.lean` | `419f2602dabcb008ab9beb3bfa98e021043f236c` | `bb173e1e691746d84afe84ba7e1c89ece8223591c201fa08f24375ccc5678e0c` |
+  | `packages/amqp-leanin/tests/auth/AuthDriver.lean` | `f48652d1bbf947618a887eda19ac9488adc5aec7` | `8eee51e2f5ada78d03366c43ac116d29346b05719547fcdd072cd32f752d491f` |
+  | `packages/amqp-leanin/tests/auth/peer.py` | `8f8d8138857bcbdafeac749afc95e1dbf01f5b28` | `607e85ed3fb6e17d5361f6da427c2774b66fa7bc6d3e26430e6d857aa8e22e0f` |
+  | `packages/amqp-leanin/tests/auth/auth-contract.md` | `63bedc812321add652494bfac9d508de0da34be8` | `891a3804d1e3696d74a2e007fac0438e0db3f2ab9a93fb3bfec6efb86d41242e` |
+
+  The same grep detector finds known base symbols on the extracted tree:
+
+  ```sh
+  grep -n -E 'RabbitMQ\.Profile|profile|plainHandler|handler' \
+    packages/amqp-leanin/AmqpLeanIn/Auth.lean
+  # exit 0, matches include:
+  #   128:private def profile : SpecAMQP.Client.Profile.RabbitMQ.Profile := {}
+  #   258:def plainHandler (creds : Credentials) : AmqpLeanIn.Client.SaslHandler := fun ch =>
+  #   267:def handler : AmqpLeanIn.Client.SaslHandler := fun ch =>
+  # plus doc/use lines 27, 28, 30, 33, 199, 225, 239, 249, 281
+
+  grep -n -E '^## AUTH[1-8]$' \
+    packages/amqp-leanin/tests/auth/auth-contract.md
+  # exit 0, matches lines 172, 219, 262, 308, 362, 447, 503, 584: ## AUTH1 .. ## AUTH8
+
+  grep -n -E 'sasl_mechanisms_body|^PLAIN = ' \
+    packages/amqp-leanin/tests/auth/peer.py
+  # exit 0, matches: line 99 PLAIN = "PLAIN"; line 387 def sasl_mechanisms_body();
+  # and its call sites on lines 582, 611, 659, 707, 826, 937
+
+  grep -n -E 'scenarioAUTH[1-8]|"AUTH[1-8]"' \
+    packages/amqp-leanin/tests/auth/AuthDriver.lean
+  # exit 0, matches scenarioAUTH1..scenarioAUTH8 at lines 495, 556, 599, 644, 742, 852,
+  # 923, 1028 and dispatch strings at lines 1102..1109
+  ```
+
+  The detectors therefore find the known existing base symbols on the
+  byte-pinned tree while the absence searches find no `handlerWith`,
+  `plainHandlerWith`, `AUTH9`, `auth-sb-plain` or `SB_MECHANISMS` token.
+- **Mock shape:** `peer.py auth-sb-plain`: independent stdlib TLS server and
+  SASL/AMQP value parser over the fixed trusted loopback fixtures; sends one
+  `sasl-mechanisms` frame carrying exactly `MSSBCBS`, `PLAIN`, `ANONYMOUS`,
+  `EXTERNAL`; reports `READY <port>`, `CONNECTION accepted|none`,
+  `HANDSHAKE ok|fail`, `MECHANISMS MSSBCBS,PLAIN,ANONYMOUS,EXTERNAL`,
+  `SASL_INIT <mechanism> <initial-response-hex>`, `TRACE <events>`,
+  `TEARDOWN eof|closed|timeout`; asserts nothing. Existing modes
+  (`auth-plain`, `auth-challenge`, `auth-reject-matrix`, `auth-route`,
+  `auth-tls-gate`, `auth-redact`), their helper functions, and
+  `sasl_mechanisms_body` stay byte-identical.
+- **Command (from `packages/amqp-leanin/tests/auth`):**
+  ```sh
+  env -u LD_LIBRARY_PATH AMQP_LEANIN_POLICY_NAME=A2-TEST-POLICY \
+    AMQP_LEANIN_POLICY_KEY=A2-SYNTHETIC-KEY \
+    ../../../../lean/.lake/amqp-leanin/build/bin/amqp-leanin-auth-contract AUTH9
+  ```
+- **Exit status:** 0 holds; 1 own assertion failed; 2 setup failure before
+  assertion.
+
 ## Limits
 
 - The `SaslHandler` seam passes only `Channel`, so the SASL exchange has no
@@ -636,9 +784,11 @@ byte-pinned tree while its absence search finds no `AmqpLeanIn.Auth` token.
   does not accept pipelined post-outcome octets in the same buffered read;
   trailing octets are refused as `.protocol` framing failures rather than
   forwarded.
-- Only PLAIN via the RabbitMQ profile's selection is supported: no mechanism
-  negotiation beyond "PLAIN offered or refused", no CBS, no re-authentication,
-  and no storage of credentials beyond the handler closure.
+- PLAIN via the RabbitMQ profile's selection is the default, and the
+  profile-parameterised `plainHandlerWith`/`handlerWith` route runs the Service
+  Bus profile's PLAIN path (AUTH9): no mechanism negotiation beyond "PLAIN
+  offered or refused", no CBS, no re-authentication, and no storage of
+  credentials beyond the handler closure.
 - The carrier's sequential single-direction pump applies; a write that requires
   peer input surfaces `.transport .writeNeedsRead`.
 - The key text is carried undecoded as UTF-8; no live broker or Service Bus

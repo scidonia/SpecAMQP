@@ -24,10 +24,14 @@ slots, and the slot names one handler-pool worker. The handler pool is one
 dedicated OS thread owning a `concurrency`-worker executor with carriers, per-worker
 `WorkerBinding`s, and capacity-one `StreamJobOwner` mailboxes; a submitted job
 carries a reply join that the worker resolves with the source's captured resume
-push after running the handler inline on its carrier. A normal return settles the
-delivery accepted; a typed failure settles it by `Options.failureDisposition`, and
-a raw failure is mapped to a typed `amqp:internal-error` protocol failure. The
-source owner applies the settlement on its own lane and then releases the slot.
+push after running the handler inline on its carrier. A successful return carries
+the handler's chosen `Service.Disposition` (`accept`, `release`, or
+`reject condition description`); a typed error return, a raw exception, a worker
+mailbox refusal, or a lost worker is a fault. The source owner applies the
+disposition on its own lane directly through the supervisor and then releases
+the slot: a returned disposition settles the delivery as chosen, while a fault
+releases the delivery (or leaves it unsettled when release is refused or the
+epoch is lost), never accepting and never auto-rejecting.
 
 `Host.drain` stops admission, arms an optional per-source drain deadline timer on
 each pending source's injected `HarnessClock` (no product deadline when
@@ -241,8 +245,8 @@ private def queueClose {α : Type} (queue : Queue α) : IO (List α) := do
 /-! ## Handler jobs -/
 
 private inductive HandlerOutcome where
-  | accepted
-  | failed (error : AmqpLeanIn.Client.Error)
+  | decided (disposition : AmqpLeanIn.Service.Disposition)
+  | fault
 
 private structure Job where
   delivery : AmqpLeanIn.Supervisor.Delivery
@@ -253,10 +257,10 @@ private structure Job where
 
 private def handlerOutcome (job : Job) : LeanIn.Task.Async HandlerOutcome :=
   ⟨fun k ctx => (job.handler job.message : LeanIn.Task.Async
-      (Except AmqpLeanIn.Client.Error Unit)).step
+      (Except AmqpLeanIn.Client.Error AmqpLeanIn.Service.Disposition)).step
     (fun r ctx' => k (match r with
-      | .ok () => HandlerOutcome.accepted
-      | .error err => HandlerOutcome.failed err) ctx') ctx⟩
+      | .ok disposition => HandlerOutcome.decided disposition
+      | .error _ => HandlerOutcome.fault) ctx') ctx⟩
 
 private def runJobBody (job : Job) : LeanIn.Task.Async (Except IO.Error Unit) := do
   let outcome ← handlerOutcome job
@@ -267,10 +271,8 @@ private def runJob (job : Job) : LeanIn.Task.Async (Except IO.Error Unit) :=
   ⟨fun k ctx => do
     try
       (runJobBody job).step k ctx
-    catch err => do
-      let _ ← resolveJoin job.reply job.replyPush
-        (HandlerOutcome.failed
-          (.protocol "amqp:internal-error" "unsupported" (toString err)))
+    catch _ => do
+      let _ ← resolveJoin job.reply job.replyPush HandlerOutcome.fault
       k (.ok ()) ctx⟩
 
 /-! ## Host lock state, admission pool, and pools -/
@@ -396,7 +398,6 @@ private structure SrcShared where
   commands : Queue Command
   supRef : IO.Ref (Option AmqpLeanIn.Supervisor.Supervisor)
   handler : AmqpLeanIn.Service.Handler
-  disposition : AmqpLeanIn.Service.FailureDisposition
   owners : Array (LeanIn.Runtime.StreamJobOwner Job Unit)
 
 private structure SourceCtl where
@@ -433,7 +434,12 @@ private def supOptionsFor (source : AmqpLeanIn.Service.Source)
     receiveMode := .deferred
     writeBatchBytes := 16384
     receiverCreditWindow := some 1
-    closeNotify := true }
+    closeNotify := true
+    openHostname := source.openHostname
+    senderSource := source.senderSource
+    senderTarget := source.senderTarget
+    receiverSource := source.receiverSource
+    receiverTarget := source.receiverTarget }
 
 private def readGate (src : SrcShared) :
     LeanIn.Task.EAsync AmqpLeanIn.Supervisor.Error (Bool × Bool) :=
@@ -571,11 +577,14 @@ private def applyOutcome (src : SrcShared) (delivery : AmqpLeanIn.Supervisor.Del
   | some sup =>
       let result ←
         match outcome with
-        | .accepted => captureSup (AmqpLeanIn.Supervisor.accept sup delivery)
-        | .failed _ =>
-            match src.disposition with
+        | .decided disposition =>
+            match disposition with
+            | .accept => captureSup (AmqpLeanIn.Supervisor.accept sup delivery)
             | .release => captureSup (AmqpLeanIn.Supervisor.release sup delivery)
-            | .reject => captureSup (AmqpLeanIn.Supervisor.reject sup delivery)
+            | .reject condition description =>
+                captureSup (AmqpLeanIn.Supervisor.rejectWithError sup delivery
+                  condition description)
+        | .fault => captureSup (AmqpLeanIn.Supervisor.release sup delivery)
       match result with
       -- A settlement refused on a lost epoch leaves the delivery unsettled on that
       -- epoch; the supervisor ledger reports it as link-detached.
@@ -627,10 +636,7 @@ where
       if ← submitJob src worker job then
         pure ()
       else do
-        let _ ← ioSup (resolveJoin reply src.push
-          (HandlerOutcome.failed
-            (.protocol "amqp:internal-error" "unsupported"
-              "the handler worker mailbox refused the job")))
+        let _ ← ioSup (resolveJoin reply src.push HandlerOutcome.fault)
         pure ()
       let outcome ← awaitSup reply
       let (_, suspendedAfter) ← readGate src
@@ -692,7 +698,6 @@ private def sourceBody {cap : Nat} (e : LeanIn.Runtime.Executor cap)
       commands := commands
       supRef := supRef
       handler := source.handler
-      disposition := options.failureDisposition
       owners := owners }
   let _ ← ioSup (srcRef.set (some src))
   match ← captureSup (liftResolve (LeanIn.Runtime.Io.resolveHost source.host source.port)) with

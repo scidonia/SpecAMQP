@@ -29,7 +29,11 @@ Reports:
                                     a client Flow; drain is true, false, or -
   P1_DISPOSITION role=<role> first=<first> last=<last> settled=<settled> state=<state> [conn=<n>]
                                     a client Disposition; state is accepted,
-                                    released, rejected, or the canonical marker
+                                    released, rejected, or the canonical marker;
+                                    a rejected state additionally appends
+                                    rejected_fields=<n|-> error_fields=<n|->
+                                    error_condition=<sym|-> error_description=<str|->
+                                    info=<absent|present>
   CLOSE_RECEIVED conn=<n> dispositions=<n> flows=<n>
                                     the per-connection counts when a client Close
                                     is parsed; conn is its CONNECT number
@@ -91,8 +95,9 @@ Modes, selected by the first argument:
   sv4     two tagged sessions for the per-link ordering and cross-link
           parallelism scenario; session 1 maps to source A and session 2 to
           source B
-  sv5     one tagged session for the release failure-disposition scenario
-  sv6     one tagged session for the reject failure-disposition scenario
+  sv5     one tagged session for the handler release-decision scenario
+  sv6     one tagged session for the handler reject-with-error and fault
+          scenario
   sv7     one tagged session for the deferred-settlement handoff scenario;
           every parsed outbound Transfer is settled accepted and reported with
           a BARRIER snapshot of the caller's receiver dispositions parsed
@@ -139,6 +144,7 @@ PEER_SENDER_INITIAL_DELIVERY_COUNT = A1.SENDER_INITIAL_DELIVERY_COUNT
 SESSION_INCOMING_WINDOW = A1.PEER_SESSION_INCOMING_WINDOW
 SESSION_OUTGOING_WINDOW = A1.PEER_SESSION_OUTGOING_WINDOW
 PEER_SENDER_CREDIT = 8
+ERROR_DESCRIPTOR = 0x1D
 
 SESSION_MODES = ("sv1", "sv12", "sv2", "sv3", "sv4", "sv5", "sv6", "sv7",
                  "sv8", "sv9", "sv10")
@@ -185,6 +191,42 @@ def state_word(value):
         if code == A1.REJECTED_OUTCOME_CODE:
             return "rejected"
     return A1.state_marker(value)
+
+
+def rejected_fields_text(value):
+    """Return the trailing rejected-state tokens, or empty for other states."""
+    if value is None or value[0] != "described":
+        return ""
+    if A1.int_of(value[1]) != A1.REJECTED_OUTCOME_CODE:
+        return ""
+    body = value[2]
+    fields = body[1] if body[0] == "list" else []
+    rejected_fields = len(fields)
+    error = A1.field(fields, 1)
+    if error is None or error[0] == "null":
+        return (f" rejected_fields={rejected_fields} error_fields=- "
+                f"error_condition=- error_description=- info=absent")
+    if error[0] == "described" and A1.int_of(error[1]) == ERROR_DESCRIPTOR:
+        error_body = error[2]
+        error_fields = error_body[1] if error_body[0] == "list" else []
+        condition_value = A1.field(error_fields, 1)
+        description_value = A1.field(error_fields, 2)
+        condition = (f"sym:{condition_value[1]}"
+                     if condition_value and condition_value[0] == "sym"
+                     else "-")
+        description = (f"str:{description_value[1]}"
+                       if description_value and description_value[0] == "str"
+                       else "-")
+        info_value = A1.field(error_fields, 3)
+        info = ("present"
+                if info_value is not None and info_value[0] != "null"
+                else "absent")
+        return (f" rejected_fields={rejected_fields} "
+                f"error_fields={len(error_fields)} "
+                f"error_condition={condition} "
+                f"error_description={description} info={info}")
+    return (f" rejected_fields={rejected_fields} error_fields=- "
+            f"error_condition=- error_description=- info=absent")
 
 
 class Counters:
@@ -462,12 +504,14 @@ class Peer:
         first = A1.int_of(A1.field(fields, 2))
         last = A1.int_of(A1.field(fields, 3))
         settled = A1.bool_of(A1.field(fields, 4))
-        state = state_word(A1.field(fields, 5))
+        state_value = A1.field(fields, 5)
+        state = state_word(state_value)
         shown = lambda value: "-" if value is None else str(value)
         settled_text = "-" if settled is None else ("true" if settled else "false")
         suffix = f" conn={conn_id}" if self.tagged and conn_id is not None else ""
         note(f"P1_DISPOSITION role={role} first={shown(first)} "
-             f"last={shown(last)} settled={settled_text} state={state}{suffix}")
+             f"last={shown(last)} settled={settled_text} state={state}{suffix}"
+             f"{rejected_fields_text(state_value)}")
         counters.disposition_parsed()
         if role == "receiver":
             conn.receiver_dispositions.append(

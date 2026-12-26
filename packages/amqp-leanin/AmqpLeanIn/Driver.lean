@@ -76,6 +76,24 @@ inductive SettlementDecision where
   | release
   /-- Report the delivery rejected. -/
   | reject
+  /-- Report the delivery rejected with an AMQP error condition symbol and description
+  string, carried verbatim on the wire. -/
+  | rejectWithError (condition : String) (description : String)
+deriving Repr, BEq, DecidableEq
+
+/-- What an unsettled transfer's eventual outcome is, classified from the peer's wire
+events for a caller of `sendOutcome`. -/
+inductive SendOutcome where
+  /-- The peer sent an accepted disposition for the transfer. -/
+  | sent
+  /-- The peer rejected the transfer, or the sender link detached carrying an error
+  composite. The condition and description are the fields the wire carried, each
+  absent when the wire omitted it. -/
+  | failed (condition : Option String) (description : Option String)
+  /-- The transfer was written but no disposition resolved it before a link detach
+  without an error, connection or link loss, peer or local close, or a settled
+  transfer with no expected disposition. -/
+  | unknown
 deriving Repr, BEq, DecidableEq
 
 /-- What a client operation reports instead of a diagnostic string. -/
@@ -134,6 +152,17 @@ structure Options where
   /-- Whether `close` starts a clean TLS `close_notify` after flushing the AMQP Close;
   `false` keeps the AMQP Close byte path without a TLS shutdown. -/
   closeNotify : Bool := false
+  /-- The AMQP `open` hostname field, distinct from the network `host` argument;
+  `none` leaves the field unset. -/
+  openHostname : Option String := none
+  /-- The sender link's optional `source` terminus address; `none` leaves the field null. -/
+  senderSource : Option String := none
+  /-- The sender link's optional `target` terminus address; `none` leaves the field null. -/
+  senderTarget : Option String := none
+  /-- The receiver link's optional `source` terminus address; `none` leaves the field null. -/
+  receiverSource : Option String := none
+  /-- The receiver link's optional `target` terminus address; `none` leaves the field null. -/
+  receiverTarget : Option String := none
 
 /-- A message the peer delivered on the client's receiver link. -/
 structure Received where
@@ -212,6 +241,7 @@ deriving Repr, BEq, DecidableEq
 /-- What a public caller asks the owner lane to do. -/
 private inductive Command where
   | send (message : Message) (reply : LeanIn.Task.Join (Except Error Nat))
+  | sendOutcome (message : Message) (reply : LeanIn.Task.Join (Except Error SendOutcome))
   | receive (reply : LeanIn.Task.Join (Except Error Received))
   | receiveDeferred (reply : LeanIn.Task.Join (Except Error Delivery))
   | settle (deliveryId : Nat) (deliveryTag : Octets) (epoch : Nat)
@@ -229,6 +259,7 @@ private structure ControlState where
   waiter : Option (LeanIn.Task.Join Unit) := none
   readSlot : Option ReadSlot := none
   terminal : Option (Except Error Accounting) := none
+  pendingOutcomes : List (Nat × LeanIn.Task.Join (Except Error SendOutcome)) := []
 
 private inductive ControlKey where
   | key
@@ -254,6 +285,7 @@ private def resolveJoinIO {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
 private def resolveCommandFailureIO (push : LeanIn.Task.Item → BaseIO Unit) :
     Command → Error → IO Unit
   | .send _ reply, e => resolveJoinIO push reply (.error e)
+  | .sendOutcome _ reply, e => resolveJoinIO push reply (.error e)
   | .receive reply, e => resolveJoinIO push reply (.error e)
   | .receiveDeferred reply, e => resolveJoinIO push reply (.error e)
   | .settle _ _ _ _ reply, e => resolveJoinIO push reply (.error e)
@@ -345,16 +377,48 @@ private def Control.resolveReadyImpl (control : Control) (res : Except Error Uni
   let impl := controlOf control
   resolveJoinIO impl.push impl.ready res
 
+private def Control.registerOutcomeImpl (control : Control) (deliveryId : Nat)
+    (join : LeanIn.Task.Join (Except Error SendOutcome)) : IO Bool := do
+  let impl := controlOf control
+  let (registered, terminal) ← impl.mutex.atomically do
+    let s ← get
+    match s.terminal with
+    | some _ => pure (false, true)
+    | none =>
+        set { s with pendingOutcomes := s.pendingOutcomes ++ [(deliveryId, join)] }
+        pure (true, false)
+  if !registered && terminal then
+    resolveJoinIO impl.push join (.ok SendOutcome.unknown)
+  pure registered
+
+private def Control.resolveOutcomeImpl (control : Control) (deliveryId : Nat)
+    (outcome : SendOutcome) : IO Unit := do
+  let impl := controlOf control
+  let join? ← impl.mutex.atomically do
+    let s ← get
+    match s.pendingOutcomes.find? (fun entry => entry.1 == deliveryId) with
+    | some entry =>
+        set { s with
+          pendingOutcomes := s.pendingOutcomes.filter (fun item => item.1 != deliveryId) }
+        pure (some entry.2)
+    | none => pure none
+  match join? with
+  | some join => resolveJoinIO impl.push join (.ok outcome)
+  | none => pure ()
+
 private def Control.setTerminalImpl (control : Control) (outcome : Except Error Accounting) :
     IO Unit := do
   let impl := controlOf control
-  let (cmds, waiter?) ← impl.mutex.atomically do
+  let (cmds, pendingOutcomes, waiter?) ← impl.mutex.atomically do
     let s ← get
     let w := s.waiter
-    set { s with terminal := some outcome, queue := [], waiter := none }
-    pure (s.queue, w)
+    let pending := s.pendingOutcomes
+    set { s with terminal := some outcome, queue := [], waiter := none, pendingOutcomes := [] }
+    pure (s.queue, pending, w)
   for cmd in cmds do
     resolveCommandTerminalIO impl.push cmd outcome
+  for (_, join) in pendingOutcomes do
+    resolveJoinIO impl.push join (.ok SendOutcome.unknown)
   match waiter? with
   | some j => resolveJoinIO impl.push j ()
   | none => pure ()
@@ -436,6 +500,8 @@ private structure State where
   deferredQueue : List Delivery
   pendingReceive : List (LeanIn.Task.Join (Except Error Received))
   pendingDeferred : List (LeanIn.Task.Join (Except Error Delivery))
+  pendingSendOutcomes : List Nat
+  outcomeResolutions : List (Nat × SendOutcome)
   demuxBuf : ByteArray
   demuxExpectHeader : Bool
   writeBuf : ByteArray
@@ -503,6 +569,23 @@ private def sortEntries : List AccountingEntry → List AccountingEntry
 private def Outstanding.toEntry (entry : Outstanding) : AccountingEntry :=
   { epoch := entry.epoch, deliveryId := entry.deliveryId,
     deliveryTag := entry.deliveryTag, outcome := entry.outcome }
+
+private def resolveSendOutcome (st : State) (deliveryId : Nat)
+    (outcome : SendOutcome) : State :=
+  if st.pendingSendOutcomes.contains deliveryId then
+    { st with
+        pendingSendOutcomes :=
+          st.pendingSendOutcomes.filter (fun id => id != deliveryId)
+        outcomeResolutions := st.outcomeResolutions ++ [(deliveryId, outcome)] }
+  else st
+
+private def resolveAllSendOutcomes (st : State) (outcomeFor : Nat → SendOutcome) : State :=
+  if st.pendingSendOutcomes.isEmpty then st
+  else
+    { st with
+        pendingSendOutcomes := []
+        outcomeResolutions := st.outcomeResolutions ++
+          st.pendingSendOutcomes.map (fun id => (id, outcomeFor id)) }
 
 private def ReceivedUnsettled.toEntry (entry : ReceivedUnsettled) : AccountingEntry :=
   { epoch := entry.epoch, deliveryId := entry.deliveryId,
@@ -756,6 +839,60 @@ private def handleAttach (st : State) (octets : Octets) (body : Value) :
             | some initialCount => sendReceiverFlow st2 initialCount
           else .ok st2
 
+private def parseErrorComposite (value : Value) : Option String × Option String :=
+  match value with
+  | .described descriptor _ =>
+      match SpecAMQP.Spec.Frame.typeOfDescriptor descriptor with
+      | some declaration =>
+          if declaration.name == "error" then
+            let condition :=
+              match fieldValue "error" "condition" value with
+              | some (.symbol text) => some text
+              | _ => none
+            let description :=
+              match fieldValue "error" "description" value with
+              | some (.string text) => some text
+              | _ => none
+            (condition, description)
+          else (none, none)
+      | none => (none, none)
+  | _ => (none, none)
+
+private def rejectedStateError (state : Value) : Option String × Option String :=
+  match state with
+  | .described descriptor _ =>
+      match SpecAMQP.Spec.Frame.typeOfDescriptor descriptor with
+      | some declaration =>
+          if declaration.name == "rejected" then
+            match fieldValue "rejected" "error" state with
+            | some (.null) => (none, none)
+            | some error => parseErrorComposite error
+            | none => (none, none)
+          else (none, none)
+      | none => (none, none)
+  | _ => (none, none)
+
+private def dispositionOutcomeOf (state : Value) : SendOutcome :=
+  match state with
+  | .described descriptor _ =>
+      match SpecAMQP.Spec.Frame.typeOfDescriptor descriptor with
+      | some declaration =>
+          if declaration.name == "accepted" then .sent
+          else if declaration.name == "rejected" then
+            let (condition, description) := rejectedStateError state
+            .failed condition description
+          else .failed none none
+      | none => .failed none none
+  | _ => .failed none none
+
+private def detachOutcomeOf (body : Value) : SendOutcome :=
+  match fieldValue "detach" "error" body with
+  | none => .unknown
+  | some .null => .unknown
+  | some error =>
+      let (condition, description) := parseErrorComposite error
+      .failed condition description
+
 private def handleDetach (st : State) (octets : Octets) (body : Value) :
     Except Error State := do
   match SpecAMQP.Client.Link.Link.step st.session st.link (.octets octets) with
@@ -764,11 +901,24 @@ private def handleDetach (st : State) (octets : Octets) (body : Value) :
   | .ok (link, effects) =>
       let st1 ← applyEffects { st with link := link } effects
       let released := (fieldValue "detach" "handle" body).bind valueNat
+      let senderDetached : Bool :=
+        match released with
+        | some handle =>
+            match st1.peerRoutes.find? (fun route =>
+              route.handle == handle && route.name == sendLinkName) with
+            | some _ => true
+            | none => false
+        | none => false
+      let st2 :=
+        if senderDetached then
+          let outcome := detachOutcomeOf body
+          resolveAllSendOutcomes st1 (fun _ => outcome)
+        else st1
       let routes :=
         match released with
         | some handle => st1.peerRoutes.filter (fun route => route.handle != handle)
         | none => st1.peerRoutes
-      pure { st1 with peerRoutes := routes }
+      pure { st2 with peerRoutes := routes }
 
 private def settleInbound (st : State) (decision : SettlementDecision)
     (deliveryId : Nat) : Except Error State := do
@@ -779,6 +929,8 @@ private def settleInbound (st : State) (decision : SettlementDecision)
     | .accept => .accept delivery
     | .release => .release delivery
     | .reject => .reject delivery
+    | .rejectWithError condition description =>
+        .rejectWithError delivery condition description
   match SpecAMQP.Client.Settlement.Settlement.step st.session st.settlement
       (.request request) with
   | .error reason =>
@@ -941,6 +1093,18 @@ private def handleDisposition (st : State) (body : Value) : Except Error State :
   if role != .receiver then pure st
   else
     let newOutcome := fieldValue "disposition" "state" body
+    let resolution? : Option SendOutcome :=
+      match newOutcome with
+      | some .null => if settled then some .unknown else none
+      | some value => some (dispositionOutcomeOf value)
+      | none => if settled then some .unknown else none
+    let inRangeId := fun id : Nat => first <= id && id <= last
+    let resolvedState :=
+      match resolution? with
+      | some outcome =>
+          (st.pendingSendOutcomes.filter inRangeId).foldl
+            (fun s id => resolveSendOutcome s id outcome) st
+      | none => st
     let inRange := fun entry : Outstanding =>
       entry.role == .sender && first <= entry.deliveryId && entry.deliveryId <= last
     let updated := st.outstanding.map (fun entry =>
@@ -951,14 +1115,14 @@ private def handleDisposition (st : State) (body : Value) : Except Error State :
             | none => entry.outcome) }
       else entry)
     let matched := updated.filter inRange
-    if matched.isEmpty then pure st
+    if matched.isEmpty then pure resolvedState
     else
       let kept := updated.filter (fun entry => !inRange entry)
       let settledNow :=
         if settled then st.settled ++ matched.map (fun entry => entry.toEntry)
         else st.settled
       let outstandingNow := if settled then kept else updated
-      pure { st with outstanding := outstandingNow, settled := settledNow }
+      pure { resolvedState with outstanding := outstandingNow, settled := settledNow }
 
 private def handleFlow (st : State) (body : Value) : Except Error State := do
   let sessionField (name : String) : Except Error Nat :=
@@ -1062,7 +1226,7 @@ private def handlePeerClose (st : State) : Except Error State := do
         | .ok next => pure next
         | .error _ => pure st
       else pure st
-    pure { st1 with phase := .closed }
+    pure (resolveAllSendOutcomes { st1 with phase := .closed } (fun _ => .unknown))
 
 private def processFrameBytes (st : State) (bytes : ByteArray) : Except Error State := do
   if st.phase == .closed then pure st
@@ -1070,7 +1234,8 @@ private def processFrameBytes (st : State) (bytes : ByteArray) : Except Error St
     let octets : Octets := bytes.data
     let st1 ← stepConnectionOctets st octets
     match st1.connection.endpoint.state with
-    | .discarding | .end => pure st1
+    | .discarding | .end =>
+        pure (resolveAllSendOutcomes st1 (fun _ => .unknown))
     | _ =>
         match SpecAMQP.Spec.Frame.readFrame octets with
         | .error reason =>
@@ -1087,7 +1252,11 @@ private def processFrameBytes (st : State) (bytes : ByteArray) : Except Error St
                   | some "begin" =>
                       let st2 ← stepSessionOctets st1 octets
                       applyPeerBegin st2 body
-                  | some "end" => stepSessionOctets st1 octets
+                  | some "end" =>
+                      match stepSessionOctets st1 octets with
+                      | .error failure => .error failure
+                      | .ok st2 =>
+                          pure (resolveAllSendOutcomes st2 (fun _ => .unknown))
                   | some "attach" => handleAttach st1 octets body
                   | some "detach" => handleDetach st1 octets body
                   | some "transfer" =>
@@ -1236,6 +1405,15 @@ private partial def serviceWaiters (owner : Owner) : DM Unit := do
           serviceWaiters owner
       | _, _ => pure ()
 
+private def deliverOutcomeReplies (owner : Owner) : DM Unit := do
+  let st ← getState owner
+  if st.outcomeResolutions.isEmpty then pure ()
+  else do
+    setState owner { st with outcomeResolutions := [] }
+    dmIO do
+      for (deliveryId, outcome) in st.outcomeResolutions do
+        Control.resolveOutcomeImpl owner.control deliveryId outcome
+
 private def failPendingReceives (owner : Owner) (e : Error) : DM Unit := do
   let st ← getState owner
   let rs := st.pendingReceive
@@ -1285,7 +1463,7 @@ private def flushBeforePark (owner : Owner) : DM Unit := do
   if st.writeBuf.isEmpty then pure ()
   else flushBuffer owner .prePark
 
-private def advanceHandshakeOnce (st : State) :
+private def advanceHandshakeOnce (opts : Options) (st : State) :
     Except Error (State × Bool) :=
   match st.handshake with
   | .awaitHeader =>
@@ -1293,7 +1471,7 @@ private def advanceHandshakeOnce (st : State) :
         .ok ({ st with handshake := .needOpen }, true)
       else .ok (st, false)
   | .needOpen =>
-      match stepConnectionRequest st (.open containerId) with
+      match stepConnectionRequest st (.open containerId opts.openHostname) with
       | .error e => .error e
       | .ok st' => .ok ({ st' with handshake := .awaitOpened }, false)
   | .awaitOpened =>
@@ -1304,10 +1482,10 @@ private def advanceHandshakeOnce (st : State) :
       else .ok (st, false)
   | .awaitMapped =>
       if SpecAMQP.Client.Session.Session.status st.session == .mapped then
-        match stepLinkRequest st (.attach sendLinkName .sender 0) with
+        match stepLinkRequest st (.attach sendLinkName .sender 0 opts.senderSource opts.senderTarget) with
         | .error e => .error e
         | .ok st1 =>
-            match stepLinkRequest st1 (.attach receiveLinkName .receiver 0) with
+            match stepLinkRequest st1 (.attach receiveLinkName .receiver 0 opts.receiverSource opts.receiverTarget) with
             | .error e => .error e
             | .ok st2 => .ok ({ st2 with handshake := .awaitReady }, false)
       else .ok (st, false)
@@ -1315,7 +1493,7 @@ private def advanceHandshakeOnce (st : State) :
 
 private partial def advanceHandshake (owner : Owner) : DM Unit := do
   let st ← getState owner
-  match advanceHandshakeOnce st with
+  match advanceHandshakeOnce owner.opts st with
   | .error e => throw e
   | .ok (st', again) =>
       setState owner st'
@@ -1381,6 +1559,7 @@ private partial def processBuffered (owner : Owner) : DM Bool := do
         | .error e => throw e
         | .ok st1 =>
             setState owner st1
+            deliverOutcomeReplies owner
             afterEvent owner
             let _ ← processBuffered owner
             pure true
@@ -1395,7 +1574,10 @@ private def markFailure (owner : Owner) (e : Error) : DM Unit := do
     match st.phase with
     | .open | .draining | .connecting => .closed
     | p => p
-  setState owner { st with failure := some stored, phase := phase, writeBuf := ByteArray.empty }
+  let resolved := resolveAllSendOutcomes st (fun _ => .unknown)
+  setState owner { resolved with
+    failure := some stored, phase := phase, writeBuf := ByteArray.empty }
+  deliverOutcomeReplies owner
   failPendingReceives owner stored
 
 /-! ## Owner-lane read arm -/
@@ -1501,6 +1683,10 @@ private def handleClose (owner : Owner)
       resolveReply owner reply outcome
       setState owner { st with shutdown := true }
   | none => do
+      let pendingResolved := resolveAllSendOutcomes st (fun _ => .unknown)
+      setState owner pendingResolved
+      deliverOutcomeReplies owner
+      let st ← getState owner
       let stored := st.failure
       let skipTeardown := st.phase == .closed && stored.isNone
       let stBase := { st with phase := .closing }
@@ -1581,6 +1767,36 @@ private def handleCommand (owner : Owner) : Command → DM Unit
               let st2 ← getState owner
               setState owner { st2 with outstanding := entry :: st2.outstanding }
               resolveReply owner reply (.ok deliveryId)
+  | .sendOutcome message reply => do
+      let st ← getState owner
+      match st.failure with
+      | some failure => resolveReply owner reply (.error failure)
+      | none =>
+          match prepareSend st message with
+          | .error e => resolveReply owner reply (.error e)
+          | .ok (st1, deliveryId, entry) => do
+              setState owner st1
+              let flushed : Except Error Unit ←
+                try
+                  flushAfterEvent owner
+                  pure (.ok ())
+                catch e => pure (.error e)
+              match flushed with
+              | .error e =>
+                  resolveReply owner reply (.ok .unknown)
+                  if fatalFailure e then markFailure owner e else pure ()
+              | .ok () =>
+                  let st2 ← getState owner
+                  let st3 := { st2 with outstanding := entry :: st2.outstanding }
+                  setState owner { st3 with
+                    pendingSendOutcomes := st3.pendingSendOutcomes ++ [deliveryId] }
+                  let registered ← dmIO
+                    (Control.registerOutcomeImpl owner.control deliveryId reply)
+                  if !registered then do
+                    let st4 ← getState owner
+                    setState owner { st4 with
+                      pendingSendOutcomes :=
+                        st4.pendingSendOutcomes.filter (fun id => id != deliveryId) }
   | .receive reply => do
       let st ← getState owner
       match st.failure with
@@ -1737,6 +1953,8 @@ private def initialHandshakeState (origin : IO.Ref Unit) (opts : Options)
     deferredQueue := []
     pendingReceive := []
     pendingDeferred := []
+    pendingSendOutcomes := []
+    outcomeResolutions := []
     demuxBuf := ByteArray.empty
     demuxExpectHeader := true
     writeBuf := ByteArray.empty
@@ -1942,6 +2160,11 @@ private def submitClose (control : Control) :
 def submitSend (control : Control) (message : Message) :
     LeanIn.Task.EAsync Error Nat :=
   submitOpen control (fun reply => .send message reply)
+
+/-- Send one message on the client's sender link and report its classified outcome. -/
+def submitSendOutcome (control : Control) (message : Message) :
+    LeanIn.Task.EAsync Error SendOutcome :=
+  submitOpen control (fun reply => .sendOutcome message reply)
 
 /-- Wait for one message on an auto-settling client. -/
 def submitReceive (control : Control) : LeanIn.Task.EAsync Error Received := do

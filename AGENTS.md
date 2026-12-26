@@ -60,7 +60,7 @@ proved is the point of that track's record.
   land, the client's state, broker-profile vocabulary and emitters. It imports `lean/Spec/` and
   not the proof tree, is unproved, and is planned and evidenced in `ROADMAP.md`; it is not part
   of the specification and not covered by the endpoint conformance proof.
-- `packages/amqp-leanin/` — the LeanIn adapter package, being reshaped onto LeanIn v0.34.0
+- `packages/amqp-leanin/` — the LeanIn adapter package on LeanIn v0.34.0
   and `sc_tls` v0.9.0 (`RECORD/LeanIn034Reshape.md`): it holds the pinned
   `connectPinned`/`PinnedConn` echo scaffold, the pinned TLS byte carrier over sc_tls
   sessions (`AmqpLeanIn.Channel`, `AmqpLeanIn.Error`), the owner-lane client driver
@@ -71,8 +71,22 @@ proved is the point of that track's record.
   and redaction of credentials in renderings and errors. The connection supervisor
   `AmqpLeanIn.Supervisor` has its behavior contract under `tests/supervisor/`,
   and the service vocabulary and host (`AmqpLeanIn.Service`, `AmqpLeanIn.Host`)
-  have their behavior contract under `tests/service/`. It is unproved IO code, a
-  separate Lake package, and not part of the root `lake build`.
+  have their behavior contract under `tests/service/`, re-pinned for the
+  handler-returned disposition. The addressing options on
+  the client driver, supervisor and service source (`AmqpLeanIn.Client`,
+  `AmqpLeanIn.Supervisor`, `AmqpLeanIn.Service.Source`) have their behavior
+  contract under `tests/addressing/`. The freeform message model's raw section
+  and header accessors (`SpecAMQP.Client.Message`) have their behavior contract
+  under `tests/message/`. The handler-returned disposition, reject-with-error and
+  send outcome (`AmqpLeanIn.Service.Handler`, `AmqpLeanIn.Client`,
+  `AmqpLeanIn.Supervisor`) have their behavior contract under
+  `tests/disposition/`. The Service Bus profile's PLAIN selection, the
+  profile-parameterised `AmqpLeanIn.Auth` handler and the off-gate live smoke
+  driver/script (`tests/servicebus/`, `scripts/servicebus-smoke.sh`,
+  `amqp-leanin-servicebus-smoke`) are covered by the authentication contract
+  (`tests/auth/`, AUTH9) and the Service Bus smoke contract under
+  `tests/servicebus/`. It is unproved IO code, a separate Lake
+  package, and not part of the root `lake build`.
 - `scripts/` — generators, the ledger, the fetch/verify script, the endpoint drivers, and
   `loopback/`'s two-process transport evidence and shim.
 - `tests/contracts/` — the observable contracts; `fixtures/` holds planted
