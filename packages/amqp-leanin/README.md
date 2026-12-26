@@ -37,20 +37,21 @@ inputs to this package.
 The package is not part of the root `lake build`. Its default library sets
 `precompileModules := true`, so it needs the `leanin` shell's native inputs;
 build the library, the echo executable, and the channel, client,
-authentication, supervisor, service and addressing contract drivers from the
-repository root with:
+authentication, supervisor, service, addressing and message contract drivers
+from the repository root with:
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline --no-update-lock-file .#leanin --command \
-  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract'
+  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-message-contract'
 ```
 
 The first realisation of the flake needs the network; later shell entries and
 the package build are offline. `amqp-leanin-echo`,
 `amqp-leanin-channel-contract`, `amqp-leanin-client-contract`,
 `amqp-leanin-auth-contract`, `amqp-leanin-supervisor-contract`,
-`amqp-leanin-service-contract` and `amqp-leanin-addressing-contract` are
-non-default targets, so `lake build` alone builds only the library. Lake 4.35
+`amqp-leanin-service-contract`, `amqp-leanin-addressing-contract` and
+`amqp-leanin-message-contract` are non-default targets, so `lake build` alone
+builds only the library. Lake 4.35
 keeps a compiled configuration cache in the package's own `.lake/config`, which
 is not configurable; it is transient build state.
 
@@ -182,7 +183,7 @@ The public surface is:
 
 - opaque keyed `Client` and `Delivery`, the latter with read-only accessors
   `message`, `deliveryId`, `deliveryTag` and `epoch`;
-- `Message := SpecAMQP.Client.Message`;
+- `Message := SpecAMQP.Client.Message`, the freeform message model below;
 - `Options` with `clock : LeanIn.Runtime.Clock` and optional fields `caFile :=
   none`, `timeout := none`, `stop := none`, `receiveMode := .autoSettle`,
   `epoch := 1`, `sasl := none`, `writeBatchBytes := 16384` (`0` flushes
@@ -204,6 +205,53 @@ The public surface is:
   Std.Net.SocketAddress) (host : String) (opts : Options) : LeanIn.Task.EAsync
   Error Client`, `send`, `receive`, `receiveDeferred`, `accept`, `release`,
   `reject`, `drainReceiver`, `accounting`, `drain`, `observations` and `close`.
+
+`Message` is the freeform message model: `sections : List Value` holds each
+section as the complete described `Spec.Codec.Value` in wire order, preserving
+unknown described types and section duplicates, and `encodeMessage` /
+`decodeMessage` round-trip by value (`BEq`/`Spec.Codec.sameValue`) without
+rewriting, reordering, defaulting or normalizing any section.
+
+The pure message module also exposes raw, descriptor-resolving accessors in
+namespace `SpecAMQP.Client`, available through the package's import of
+`Client.Message`. Every accessor returns the decoded `Spec.Codec.Value` exactly
+as the codec read it, with no constructor coercion and no declared default, so
+present and absent are distinct:
+
+- `AnnotationSection` (`.delivery | .message`) and `AnnotationKey`
+  (`.symbol text | .ulong code`) name the two annotation sections and the two
+  AMQP annotation key forms;
+- `sectionByDescriptor? message typeName` returns the complete section whose
+  descriptor matches the declared type name through the generated descriptor
+  table — either its generated ulong descriptor code or its declared symbolic
+  descriptor name — first in wire order, without merging duplicate sections;
+  an unknown type name or absent section yields `none`;
+- `sectionField? message typeName fieldName` returns the raw value of a declared
+  field of a list-bodied section resolved by the generated `(owner, fieldName)`
+  table; an absent section, unknown field name, non-list body, list shorter
+  than the field's 1-based index, or explicit `.null` entry yields `none`;
+- `headerDeliveryCount?` and `headerFirstAcquirer?` are raw header fields over
+  `sectionField? "header" ...`; `some` only when the field is present and
+  non-null (including `.uint 0` and `.boolean false`), `none` when absent or
+  explicit `.null`, with no declared default applied;
+- `propertiesField? message fieldName` is a raw declared standard properties
+  field: symbol `content-type` and `content-encoding` stay `.symbol`, and
+  non-string `message-id` / `correlation-id` keep their decoded constructors;
+- `applicationProperty? message key` looks up a string-keyed
+  `application-properties` entry; only a `.string` key matches, an absent
+  section, map body or key yields `none`, and a present key whose value is
+  `.null` yields `some .null`;
+- `annotation? message sectionKind key` looks up `delivery-annotations`
+  (`.delivery`) or `message-annotations` (`.message`) for a `.symbol text` or
+  `.ulong code` key, matching the exact key constructor only (no
+  string/symbol, uint/ulong or reserved-range coercion); an absent section, map
+  body or key yields `none`, and a present key whose value is `.null` yields
+  `some .null`.
+
+There is no `redelivered` header field or accessor — the AMQP 1.0 header
+declares `durable`, `priority`, `ttl`, `first-acquirer` and `delivery-count`
+only — and no attempt-count convention such as `delivery-count + 1` is applied;
+broker or provider policy stays outside the message model.
 
 `connect` must be called from a step on an owner lane of the supplied executor,
 and the executor's carrier loop must stay alive until `close` completes; a
@@ -363,6 +411,57 @@ before the AMQP open and a failing handler, malformed peer Flow/Begin/dispositio
 refusals beside valid controls, a retained fatal failure across close, outcome
 retention across settlement, session-window exhaustion and reopen, drain of
 sends, and connect deadline and stop settlement.
+
+## Message behavior contracts
+
+The raw accessors and the freeform message model have pure checks in
+`lean/Client/Test/Message.lean` and loopback behavior contracts MS1–MS4 in
+`tests/message/message-contract.md`. The pure checks run from `lean/` with:
+
+```sh
+cd lean && lake env lean --run Client/Test/Message.lean
+```
+
+They report one `ok`/`FAIL` line per check and a summary of the form
+`message model: <n> check(s) passed` or `message model: <n> of <m> check(s)
+failed`, exiting 0 when every check passes, 1 on a failing check, and 2 on a
+setup failure.
+
+`tests/message/message-contract.md` states the message behavior contracts
+MS1–MS4, driven through the public `AmqpLeanIn.Client` and
+`AmqpLeanIn.Supervisor` message surfaces and the `SpecAMQP.Client.Message` raw
+accessors by the compiled `MessageDriver.lean` caller (Lake target
+`amqp-leanin-message-contract`, root module `MessageDriver`) and the independent
+Python standard-library loopback TLS peer `peer.py` with fixed certificates
+read-only from `tests/channel/fixtures/`. Build the contract driver and run one
+scenario from `packages/amqp-leanin/tests/message`, since `peer.py` and the
+fixture paths are relative to that directory:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline \
+  --no-update-lock-file .#leanin --command bash -euc '
+cd packages/amqp-leanin
+LAKE_NO_CACHE=1 lake build
+LAKE_NO_CACHE=1 lake build amqp-leanin-message-contract
+cd tests/message
+env -u LD_LIBRARY_PATH ../../../../lean/.lake/amqp-leanin/build/bin/amqp-leanin-message-contract MS1
+'
+```
+
+Use another `MS1`–`MS4` identifier for the other scenarios. Exit status 0 means
+the scenario's assertion holds (`<ID>: pass`), 1 means its own assertion failed,
+and 2 means a setup failure that never reached the assertion. The scenarios
+cover the fixed message with standard properties (symbol `content-type` and
+`content-encoding`), typed application-properties, symbol- and ulong-keyed
+annotation maps, an unknown described section and one Data body surviving send
+and receive with every accessor bound to its raw value (MS1); peer-supplied
+header `delivery-count` and `first-acquirer` raw values across deferred release
+and redelivery (MS2); present zero/false fields, explicit null and omitted list
+fields, absent keys, null-valued map entries, wrong key constructors and a
+Data-only message distinguished at the client boundary (MS3); and sections and
+raw header values surviving supervisor reattachment across two epochs under the
+injected `HarnessClock` (MS4). No assertion reads elapsed host time, and no
+scenario involves a `redelivered` field.
 
 ## Authentication behavior contracts
 
@@ -739,8 +838,9 @@ Authentication is supplied by `AmqpLeanIn.Auth` with its behavior contracts
 under `tests/auth/`, the connection supervisor is `AmqpLeanIn.Supervisor` with
 its behavior contracts under `tests/supervisor/`, the service vocabulary
 and host are `AmqpLeanIn.Service` and `AmqpLeanIn.Host` with their behavior
-contracts under `tests/service/`, and the addressing mechanism has its behavior
-contracts under `tests/addressing/`.
+contracts under `tests/service/`, the addressing mechanism has its behavior
+contracts under `tests/addressing/`, and the freeform message model and its raw
+accessors have their behavior contracts under `tests/message/`.
 
 Limits of the authentication layer: `SaslHandler` carries only `Channel`, so
 the SASL exchange has no injected deadline or stop control and is not bounded
