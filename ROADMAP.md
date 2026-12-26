@@ -440,8 +440,8 @@ vectors.
       ]
     }
   ],
-  "collector": "dag/amqp-servicebus",
-  "base": "origin/main",
+  "collector": "dag/first-bus",
+  "base": "main",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
@@ -1198,10 +1198,226 @@ vectors.
         "the transcript is sanitised and contains no credentials or target identifiers"
       ],
       "commit": "leanin: add the live service smoke"
+    },
+    {
+      "id": "B1",
+      "title": "Addressable links and connection host name",
+      "outcome": "A connection opens with an optional configured host name and its sender and receiver links attach with optional configured terminus addresses: sender source and target, receiver source and target. Service Bus requires a non-empty open hostname and entity node names in the sender target and receiver source; RabbitMQ takes vhost:<name> in the open hostname and /queues/... or /exchanges/... targets from its profile. Every new field defaults to none and preserves the existing open and attach bytes.",
+      "dependsOn": [
+        "A1",
+        "S1",
+        "F2",
+        "R1",
+        "A3"
+      ],
+      "consumes": [
+        "ENGINE-CONN",
+        "ENGINE-SESSION",
+        "CLIENT",
+        "SERVICE",
+        "CHANNEL",
+        "BROKER-PROFILE",
+        "RABBITMQ-PROFILE",
+        "SERVICEBUS-PROFILE"
+      ],
+      "ownedPaths": [
+        "lean/Client/Connection.lean",
+        "lean/Client/Link.lean",
+        "lean/Client/Test/Connection.lean",
+        "lean/Client/Test/Session.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Driver.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Client.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Supervisor.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Service.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Host.lean",
+        "packages/amqp-leanin/tests/addressing",
+        "packages/amqp-leanin/lakefile.lean",
+        "packages/amqp-leanin/README.md"
+      ],
+      "overlap": "serialize",
+      "order": 1,
+      "overlapNote": "Shares Driver, Client, Supervisor, Service, Host, lakefile.lean and README.md with B2 and B3; the items land serially because the same modules change.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "the pure connection open request carries an optional hostname and the link attach request carries optional source and target terminus addresses; pure client tests pin the encodings and the unchanged default bytes",
+        "a loopback peer parses the open hostname and the sender target and receiver source on a configured connection, including distinct sender target and receiver source and profile-rendered Service Bus node names and RabbitMQ /queues/... paths",
+        "the driver, supervisor and host source options carry the host name and the link addresses per source with defaults preserving the existing parameters",
+        "AC1-AC20, SC1-SC13 and SV1-SV13b pass on the unchanged defaults and the aggregate gate passes"
+      ],
+      "commit": "leanin: address links and connections",
+      "branch": "wi/b1-firstbus"
+    },
+    {
+      "id": "B2",
+      "title": "Message section fidelity and raw header accessors",
+      "outcome": "Client.Message preserves every section through send, receive, reattach and redelivery, and exposes raw AMQP accessors for the header facts (delivery-count, first-acquirer), standard properties, application-properties and delivery and message annotations, with present and absent distinct. No redelivered field is invented (the AMQP header has none) and no attempt-count convention is applied.",
+      "dependsOn": [
+        "A1",
+        "E1",
+        "S1"
+      ],
+      "consumes": [
+        "MESSAGE",
+        "CLIENT",
+        "SERVICE"
+      ],
+      "ownedPaths": [
+        "lean/Client/Message.lean",
+        "lean/Client/Test/Message.lean",
+        "packages/amqp-leanin/tests/message",
+        "packages/amqp-leanin/lakefile.lean",
+        "packages/amqp-leanin/README.md"
+      ],
+      "overlap": "serialize",
+      "order": 2,
+      "overlapNote": "Shares lakefile.lean and README.md with B1 and B3; the items land serially because the package targets and API docs change.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "Client.Message exposes descriptor-resolving raw accessors for header delivery-count and first-acquirer, standard properties, application-properties, delivery annotations and message annotations; present and absent are distinct and decoded value types are preserved",
+        "a loopback contract sends standard properties with symbol content-type and content-encoding, application-properties of string, uint, ulong, long, boolean and binary values and one Data body, receives the message unchanged, and observes the broker-provided header delivery-count and first-acquirer raw values across release or reattach without normalization",
+        "the existing AC, SC and SV wire pins stay unchanged and the aggregate gate passes"
+      ],
+      "commit": "leanin: add message section accessors",
+      "branch": "wi/b2-firstbus"
+    },
+    {
+      "id": "B3",
+      "title": "Rejected-with-error, handler disposition, and send outcome",
+      "outcome": "A rejected outcome can carry an AMQP error (condition symbol and description) through settlement, disposition, client and supervisor. The host handler returns the delivery disposition (accept, release, or reject with condition and description) instead of a host success or failure policy; a handler or worker fault leaves the delivery unsettled or released, never accepted and never auto-rejected. A send reports sent, failed, or unknown. Existing no-error accept, release and reject and the delivery-number send stay for the existing contracts.",
+      "dependsOn": [
+        "A1",
+        "S1",
+        "E5"
+      ],
+      "consumes": [
+        "SETTLEMENT",
+        "CLIENT",
+        "SERVICE",
+        "MESSAGE"
+      ],
+      "ownedPaths": [
+        "lean/Client/Settlement.lean",
+        "lean/Client/Disposition.lean",
+        "lean/Client/Test/Settlement.lean",
+        "lean/Client/Test/Transfer.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Driver.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Client.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Supervisor.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Service.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Host.lean",
+        "packages/amqp-leanin/tests/disposition",
+        "packages/amqp-leanin/tests/service",
+        "packages/amqp-leanin/lakefile.lean",
+        "packages/amqp-leanin/README.md"
+      ],
+      "overlap": "serialize",
+      "order": 3,
+      "overlapNote": "Shares Driver, Client, Supervisor, Service, Host, lakefile.lean and README.md with B1 and B2; the items land serially because the same modules change.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "the settlement and disposition layers emit a rejected outcome carrying an error (condition symbol, description string); the existing reject without error emits the same bytes as before",
+        "a loopback contract observes the rejected error condition and description at the peer; the handler's accept, release and reject(condition, description) decisions produce the matching dispositions; a handler fault or lost worker leaves the delivery unsettled or released and never accepted or rejected",
+        "a send reports sent on an accepted disposition of an unsettled transfer, failed on a rejected disposition or link error, and unknown when the connection is lost before a disposition; no FailureDisposition policy remains in Service or Host",
+        "the service scenarios are re-pinned for the handler-returned disposition; SV1-SV13b, SC1-SC13, AC1-AC20 and the aggregate gate pass"
+      ],
+      "commit": "leanin: add rejection errors and send outcomes",
+      "branch": "wi/b3-firstbus"
+    },
+    {
+      "id": "B4",
+      "title": "RabbitMQ live smoke",
+      "outcome": "A recorded off-gate run against a local RabbitMQ from the pinned nixpkgs proves the generic mechanism over AMQP 1.0: vhost in the open hostname, /queues addressing, property and section fidelity, raw delivery-count and first-acquirer, accept, release and reject(condition, description) including the broker's dead-letter policy, redelivery after detach or connection loss, drain, and send outcome, confirmed by an independent observation.",
+      "dependsOn": [
+        "B1",
+        "B2",
+        "B3",
+        "R1"
+      ],
+      "consumes": [
+        "CLIENT",
+        "SERVICE",
+        "RABBITMQ-PROFILE"
+      ],
+      "ownedPaths": [
+        "packages/amqp-leanin/scripts/rabbitmq-smoke.sh",
+        "packages/amqp-leanin/tests/rabbitmq",
+        "flake.nix"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "a recorded off-gate run starts a local RabbitMQ 4.3.1 from the pinned nixpkgs with a TLS listener, declares a queue with its dead-letter exchange and queue, and exercises vhost hostname, /queues addressing, property and section preservation, raw delivery-count and first-acquirer, accept, release, reject(condition, description) into the dead-letter queue, and redelivery after detach or connection loss",
+        "an independent observation confirms the queue and dead-letter queue state and the message body and properties; the sanitised transcript contains no credentials or target identifiers",
+        "the smoke records that RabbitMQ's dead-letter x-death reason is the broker's rejected and does not carry the error description, and that receiver settle mode second is refused"
+      ],
+      "commit": "leanin: add the RabbitMQ live smoke",
+      "branch": "wi/b4-firstbus"
+    },
+    {
+      "id": "B5",
+      "title": "Service Bus profile auth wiring and live smoke",
+      "outcome": "The Service Bus profile selects SASL PLAIN when it is offered, and the authentication layer runs its PLAIN path with that profile as it does for RabbitMQ. A recorded off-gate run against an empty experimental Service Bus namespace proves the generic mechanism over AMQP 1.0: SASL PLAIN with a SAS policy, the required open hostname, entity node-name source and target addressing, property and section fidelity, raw delivery-count and first-acquirer, accept, release and reject(condition, description) with the broker's dead-letter behaviour and lock-expiry delivery count, redelivery after loss, drain, and send outcome, confirmed by an independent observation.",
+      "dependsOn": [
+        "B1",
+        "B2",
+        "B3",
+        "A3"
+      ],
+      "consumes": [
+        "SERVICEBUS-PROFILE",
+        "CLIENT",
+        "CHANNEL",
+        "SERVICE"
+      ],
+      "ownedPaths": [
+        "lean/Client/Profile/ServiceBus.lean",
+        "lean/Client/Test/ServiceBus.lean",
+        "packages/amqp-leanin/AmqpLeanIn/Auth.lean",
+        "packages/amqp-leanin/tests/auth",
+        "packages/amqp-leanin/tests/servicebus",
+        "packages/amqp-leanin/scripts/servicebus-smoke.sh",
+        "packages/amqp-leanin/lakefile.lean",
+        "packages/amqp-leanin/README.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "Service Bus profile tests pin selectAuthentication choosing PLAIN when offered and none otherwise; the authentication layer runs its PLAIN path for the Service Bus profile",
+        "a recorded off-gate run reads the namespace, entity and credentials only from untracked environment, creates and deletes a scratch queue, and exercises open hostname, entity addressing, section and property preservation, raw delivery-count and first-acquirer, accept, release, reject(condition, description), lock-expiry redelivery and send outcome",
+        "an independent observation (queue and dead-letter counts) confirms the broker state; the sanitised transcript contains no namespace, resource-group, subscription, or credential strings",
+        "the run records the provider limits: explicit release does not increment delivery-count or reach maxDeliveryCount; lock expiry increments delivery-count and dead-letters at maxDeliveryCount with DeadLetterReason in application-properties; explicit reject dead-letters with no dead-letter reason or description; binary application-properties and string content-type or content-encoding are refused"
+      ],
+      "commit": "leanin: wire the Service Bus profile and live smoke",
+      "branch": "wi/b5-firstbus"
     }
   ]
 }
 ```
+
+## First-bus DAG (2026-12-26)
+
+The reshape landed on main at `ef3b7a9`. The next DAG, `dag/first-bus` over base `main`, adds the
+generic AMQP mechanisms a downstream workflow bus adapter needs. The split agreed with the
+`sc-workflow-lean` session is mechanism over policy: SpecAMQP provides named queue addressing and
+connection host name or vhost (B1), freeform message section fidelity and raw header accessors (B2),
+rejected-with-error plus handler-chosen disposition and send outcome (B3), and provider verification
+on RabbitMQ (B4) and Service Bus (B5). Workflow policy stays in the downstream adapter: envelope
+schema, `attempts = delivery-count + 1`, settle-intent mapping, operator-visible reject-reason
+reporting, queue topology, broker dead-letter policy, and deadline scans.
+
+A deep spike on 2026-12-26 (`RECORD/FirstBusSpike.md`) probed both providers at the wire level and
+recorded the requirements and provider limits: Service Bus requires SASL PLAIN with a SAS policy, a
+non-empty open hostname and entity node names on sender target and receiver source; RabbitMQ takes
+`vhost:<name>` in the open hostname and `/queues/...` targets, and refuses receiver settle mode
+second. Neither provider stores a rejected error condition or description in its dead-letter queue;
+Service Bus release does not increment `delivery-count` (lock expiry does and dead-letters at
+maxDeliveryCount with `DeadLetterReason` in application-properties); the AMQP header carries
+`delivery-count` and `first-acquirer`, and no `redelivered` field. Every new API field defaults to
+none or additive paths so the existing AC, SC and SV contracts stay valid, except the service
+handler disposition re-pin in B3.
 
 # Future work (not on the DAG)
 
