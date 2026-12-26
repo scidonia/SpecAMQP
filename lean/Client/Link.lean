@@ -68,12 +68,17 @@ fields are read and written by name through the generated field table, so a rege
 table moves this module with it.
 
 The attach carries its three mandatory fields in their declared order — `name`, `handle`,
-and `role` — and, when this endpoint is the link's sender, its mandatory
-`initial-delivery-count` at the position the table declares. A receiver's attach stops
-after the role, which leaves the optional fields that follow it null. The detach carries
-its one mandatory field, `handle`; `closed` and `error` are omitted, so a detach this
-layer writes never claims the link was closed with an error. The role's boolean is the
-generated `role` choice the declared name names, not a typed truth value.
+and `role` — and configured terminus addresses are emitted at the generated `source` and
+`target` fields as described composites whose address is terminus field 1. A sender's
+attach reaches its mandatory `initial-delivery-count` at the position the table declares,
+with unconfigured optional fields left null. A receiver's attach stops after the role when
+neither address is configured, which leaves the optional fields that follow it null; when
+an address is configured it writes explicit null `snd-settle-mode` and `rcv-settle-mode`
+placeholders and stops at the last configured terminus field, never emitting fields 8, 9,
+or 10. The detach carries its one mandatory field, `handle`; `closed` and `error` are
+omitted, so a detach this layer writes never claims the link was closed with an error.
+The role's boolean is the generated `role` choice the declared name names, not a typed
+truth value.
 
 ## Inbound frames
 
@@ -204,10 +209,14 @@ private def roleOfValue (value : Value) : Option Role :=
 
 The attach carries the link's name and role, plus the initial delivery-count a sender's
 attach must declare. A receiver's attach does not carry that field, so the value is
-unused when the role is receiver. -/
+unused when the role is receiver. Optional source and target terminus addresses, when
+configured, are emitted as described composites at the attach's `source` and `target`
+fields. -/
 inductive Request where
-  /-- Attach a locally initiated link under this name and role. -/
+  /-- Attach a locally initiated link under this name and role, with optional configured
+  source and target terminus addresses. -/
   | attach (name : String) (role : Role) (initialDeliveryCount : Nat)
+      (source : Option String := none) (target : Option String := none)
   /-- Detach the locally attached link with this name. -/
   | detach (name : String)
 deriving Repr, BEq, DecidableEq
@@ -347,21 +356,46 @@ private def octetsOf (frame : Frame) : Except Refusal Octets :=
       .error { condition := internalErrorCondition, reasonClass := failure.reasonClass,
                message := failure.message, closesChannel := false }
 
-/-- The attach body: `name`, `handle`, and `role` in their declared order, and a sender's
-mandatory `initial-delivery-count` at the position the generated field table declares.
-A receiver's attach stops after the role, leaving the optional fields that follow it
-null. -/
+/-- A terminus composite for one optional configured address: the generated type's
+descriptor with a field list holding the address at terminus field 1 and no trailing
+terminus fields, or `.null` when the address is unconfigured. -/
+private def terminusOf (typeName : String) : Option String → Except Refusal Value
+  | none => .ok .null
+  | some address => do
+      let descriptor ← descriptorOf typeName
+      return .described descriptor (.list [.string address])
+
+/-- The attach body: `name`, `handle`, and `role` in their declared order, optional
+source and target terminus composites at the generated `source` and `target` fields, and
+a sender's mandatory `initial-delivery-count` at the position the generated field table
+declares. A receiver's attach with neither address configured stops after the role,
+leaving the optional fields that follow it null; with an address configured it writes
+explicit null settle-mode placeholders and stops at the last configured terminus field. -/
 private def attachBody (name : String) (handle : Nat) (role : Role)
-    (initialDeliveryCount : Nat) : Except Refusal Value := do
+    (initialDeliveryCount : Nat) (source : Option String) (target : Option String) :
+    Except Refusal Value := do
   let descriptor ← descriptorOf "attach"
+  let sourceValue ← terminusOf "source" source
+  let targetValue ← terminusOf "target" target
   let items :=
     match role with
     | .sender =>
         [.string name, .uint handle, .boolean (roleValue .sender),
-         .null, .null, .null, .null, .null, .null,
+         .null, .null, sourceValue, targetValue, .null, .null,
          .uint initialDeliveryCount]
     | .receiver =>
-        [.string name, .uint handle, .boolean (roleValue .receiver)]
+        match source, target with
+        | none, none =>
+            [.string name, .uint handle, .boolean (roleValue .receiver)]
+        | some _, none =>
+            [.string name, .uint handle, .boolean (roleValue .receiver),
+             .null, .null, sourceValue]
+        | none, some _ =>
+            [.string name, .uint handle, .boolean (roleValue .receiver),
+             .null, .null, .null, targetValue]
+        | some _, some _ =>
+            [.string name, .uint handle, .boolean (roleValue .receiver),
+             .null, .null, sourceValue, targetValue]
   return .described descriptor (.list items)
 
 /-- The detach body: its one mandatory field, `handle`. The optional `closed` and `error`
@@ -420,10 +454,11 @@ private def checkUint (field : String) (value : Nat) : Except Refusal Unit :=
 /-- The attach operation: allocate a handle, write the attach, and bind the link to the
 handle under the caller's name.
 
-The name identifies the link to the caller from here on, and the role decides whether
-the sender's `initial-delivery-count` field is written. -/
+The name identifies the link to the caller from here on, the role decides whether the
+sender's `initial-delivery-count` field is written, and optional source and target
+addresses are emitted as terminus composites. -/
 private def attach (link : LinkImpl) (name : String) (role : Role)
-    (initialDeliveryCount : Nat) :
+    (initialDeliveryCount : Nat) (source : Option String) (target : Option String) :
     Except Refusal (LinkImpl × List (Effect Notification)) := do
   if link.localLinks.any (fun entry => entry.name == name && entry.role == role) then
     .error (refusal illegalStateCondition "illegalState"
@@ -433,7 +468,7 @@ private def attach (link : LinkImpl) (name : String) (role : Role)
     if role == .sender then checkUint "initial-delivery-count" initialDeliveryCount
     else pure ()
   let handle ← allocateHandle link
-  let body ← attachBody name handle role initialDeliveryCount
+  let body ← attachBody name handle role initialDeliveryCount source target
   let octets ← octetsOf (frameOf link body)
   return ({ link with localLinks := { name, handle, role } :: link.localLinks },
     [Effect.octets octets, Effect.notification (.attached name)])
@@ -609,8 +644,8 @@ private def receive (session : SpecAMQP.Client.Session.Session) (link : LinkImpl
 private def handle (link : LinkImpl) (request : Request) :
     Except Refusal (LinkImpl × List (Effect Notification)) :=
   match request with
-  | .attach name role initialDeliveryCount =>
-      attach link name role initialDeliveryCount
+  | .attach name role initialDeliveryCount source target =>
+      attach link name role initialDeliveryCount source target
   | .detach name => detach link name
 
 /-- Refuse a step offered a session other than the one the link belongs to. The channel

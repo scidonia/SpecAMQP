@@ -85,6 +85,17 @@ structure Options where
   receiverCreditWindow : Option Nat := none
   /-- Emit a clean TLS `close_notify` after the AMQP Close is flushed. -/
   closeNotify : Bool := false
+  /-- The AMQP `open` hostname field, distinct from the network host argument;
+  `none` leaves the field unset. -/
+  openHostname : Option String := none
+  /-- The sender link's optional `source` terminus address. -/
+  senderSource : Option String := none
+  /-- The sender link's optional `target` terminus address. -/
+  senderTarget : Option String := none
+  /-- The receiver link's optional `source` terminus address. -/
+  receiverSource : Option String := none
+  /-- The receiver link's optional `target` terminus address. -/
+  receiverTarget : Option String := none
 
 /-- The key a deferred delivery's representation is held behind. -/
 private inductive DeliveryKey where
@@ -478,7 +489,12 @@ private def clientOptionsFor (clock : LeanIn.Runtime.HarnessClock) (opts : Optio
     epoch := epoch
     writeBatchBytes := opts.writeBatchBytes
     receiverCreditWindow := opts.receiverCreditWindow
-    closeNotify := opts.closeNotify }
+    closeNotify := opts.closeNotify
+    openHostname := opts.openHostname
+    senderSource := opts.senderSource
+    senderTarget := opts.senderTarget
+    receiverSource := opts.receiverSource
+    receiverTarget := opts.receiverTarget }
 
 /-! ## Episode pump, loss, recovery, terminal -/
 

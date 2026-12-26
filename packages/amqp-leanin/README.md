@@ -37,22 +37,22 @@ inputs to this package.
 The package is not part of the root `lake build`. Its default library sets
 `precompileModules := true`, so it needs the `leanin` shell's native inputs;
 build the library, the echo executable, and the channel, client,
-authentication, supervisor and service contract drivers from the repository root
-with:
+authentication, supervisor, service and addressing contract drivers from the
+repository root with:
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline --no-update-lock-file .#leanin --command \
-  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract'
+  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract'
 ```
 
 The first realisation of the flake needs the network; later shell entries and
 the package build are offline. `amqp-leanin-echo`,
 `amqp-leanin-channel-contract`, `amqp-leanin-client-contract`,
-`amqp-leanin-auth-contract`, `amqp-leanin-supervisor-contract` and
-`amqp-leanin-service-contract` are non-default targets, so `lake build` alone
-builds only the library. Lake 4.35 keeps a compiled configuration cache in the
-package's own `.lake/config`, which is not configurable; it is transient build
-state.
+`amqp-leanin-auth-contract`, `amqp-leanin-supervisor-contract`,
+`amqp-leanin-service-contract` and `amqp-leanin-addressing-contract` are
+non-default targets, so `lake build` alone builds only the library. Lake 4.35
+keeps a compiled configuration cache in the package's own `.lake/config`, which
+is not configurable; it is transient build state.
 
 ## API surface
 
@@ -186,7 +186,9 @@ The public surface is:
 - `Options` with `clock : LeanIn.Runtime.Clock` and optional fields `caFile :=
   none`, `timeout := none`, `stop := none`, `receiveMode := .autoSettle`,
   `epoch := 1`, `sasl := none`, `writeBatchBytes := 16384` (`0` flushes
-  every append), `receiverCreditWindow := none`, and `closeNotify := false`;
+  every append), `receiverCreditWindow := none`, `closeNotify := false`, and
+  the addressing fields `openHostname := none`, `senderSource := none`,
+  `senderTarget := none`, `receiverSource := none` and `receiverTarget := none`;
 - `ReceiveMode` (`.autoSettle | .deferred`), `SettlementDecision` (`.accept |
   .release | .reject`), and `Error` (`.transport AmqpLeanIn.Error | .closed |
   .authentication mechanism outcome | .config | .protocol condition reasonClass
@@ -249,6 +251,48 @@ Because the adapter drives the pure engines, the package requires the root
 modules and `Client.Profile`, keeps the `Client.Test.*` modules in a separate
 default `ClientTest` library, and sets `roots := #[]` on all eight no-root
 default libraries so a precompiled consumer can load `Client:shared`.
+
+## Addressing
+
+The pure client and the adapter expose the AMQP addressing mechanism without
+broker policy: configured strings are emitted verbatim, and no provider
+validation, rewriting or default is applied.
+
+`SpecAMQP.Client.Connection.Request.open` takes an optional `hostname :
+Option String := none`, emitted at AMQP `open` field 2 when configured and
+omitted otherwise, so the default `open` bytes are unchanged.
+`SpecAMQP.Client.Link.Request.attach` takes optional `source` and `target :
+Option String := none`, emitted as described `source` and `target` terminus
+composites (the generated descriptor with the address at terminus field 1) at
+attach fields 6 and 7. With both addresses unset, a sender attach keeps its
+ten-field list with null optional fields and `initial-delivery-count` at field
+10, and a receiver attach stops after the role; a configured receiver writes
+explicit null `snd-settle-mode` and `rcv-settle-mode` placeholders (the declared
+settle-mode default stays `first`) and stops at the last configured terminus
+field, never emitting fields 8, 9 or 10.
+
+The same five options are `Option String := none` fields on
+`AmqpLeanIn.Client.Options` (`AmqpLeanIn.Driver`), on
+`AmqpLeanIn.Supervisor.Options` (passed unchanged to every connection epoch and
+reattachment), and on `AmqpLeanIn.Service.Source` (passed per source by
+`AmqpLeanIn.Host`):
+
+- `openHostname` — the AMQP `open` hostname field, distinct from the network
+  `host` argument and emitted raw;
+- `senderSource` and `senderTarget` — the `"send"` link's source and target
+  terminus addresses;
+- `receiverSource` and `receiverTarget` — the `"receive"` link's source and
+  target terminus addresses.
+
+With all five at `none`, the emitted `open` and `attach` bytes are unchanged,
+the link names and order stay `"send"` then `"receive"`, and receiver
+settlement behavior is unchanged. The values are opaque wire strings supplied
+already rendered by the deployment or caller: Service Bus entity node names come
+from `BrokerProfile.renderAddress` with `Profile.ServiceBus.serviceBus` (its
+open hostname is the caller-supplied non-empty host string), RabbitMQ
+`/queues/...` and `/exchanges/...` paths come from `BrokerProfile.renderAddress`
+with `Profile.RabbitMQ.Profile`, and the RabbitMQ `vhost:<name>` value is
+supplied raw in `openHostname`.
 
 ## Authentication
 
@@ -372,10 +416,12 @@ detector-validity control recorded there.
   AmqpLeanIn.Client.AccountingEntry`;
 - `Options` with required `clock : LeanIn.Runtime.HarnessClock` and optional
   fields `caFile := none`, `sasl := none`, `receiveMode := .autoSettle`,
-  `writeBatchBytes := 16384`, `receiverCreditWindow := none` and
-  `closeNotify := false`; the two client options are passed through to every
-  connection epoch, and no connect timeout or stop control is accepted,
-  because the supervisor owns close and recovery;
+  `writeBatchBytes := 16384`, `receiverCreditWindow := none`,
+  `closeNotify := false`, `openHostname := none`, `senderSource := none`,
+  `senderTarget := none`, `receiverSource := none` and `receiverTarget := none`;
+  the receiver credit window, close-notify and addressing options are passed
+  through to every connection epoch and reattachment, and no connect timeout or
+  stop control is accepted, because the supervisor owns close and recovery;
 - `Error` (`.client AmqpLeanIn.Client.Error | .linkDetached epoch | .closed |
   .foreignDelivery`);
 - `Accounting { epoch, settled, outstanding, receivedUnsettled, linkDetached }`;
@@ -506,10 +552,12 @@ the host that serves a configured list of sources:
   `.protocol "amqp:internal-error" "unsupported"` client failure and handled
   the same way;
 - `Source` with `name : String`, `host : String`, `port : UInt16`,
-  `clock : LeanIn.Runtime.HarnessClock`, `handler : Handler` and
+  `clock : LeanIn.Runtime.HarnessClock`, `handler : Handler`,
   `prepare : AmqpLeanIn.Supervisor.Supervisor → LeanIn.Task.EAsync
-  AmqpLeanIn.Client.Error Unit := fun _ => pure ()`; `prepare` runs once on the
-  source's owner lane with the connected supervisor handle before the source
+  AmqpLeanIn.Client.Error Unit := fun _ => pure ()`, and per-source addressing
+  fields `openHostname := none`, `senderSource := none`, `senderTarget := none`,
+  `receiverSource := none` and `receiverTarget := none`; `prepare` runs once on
+  the source's owner lane with the connected supervisor handle before the source
   serves;
 - `Options` with `caFile : Option System.FilePath := none`, `concurrency : Nat
   := 1`, `failureDisposition := .release` and `drainDeadline : Option
@@ -541,10 +589,11 @@ An empty source list is accepted: accounting is empty, drain settles
 immediately, and close returns an empty ledger. `start` owns one dedicated OS
 thread per source, running a one-worker executor whose owner lane runs
 `AmqpLeanIn.Supervisor.connect` with the source's `HarnessClock`, deferred
-receive, receiver credit window `some 1`, `closeNotify := true` and
-`writeBatchBytes := 16384`. Every supervisor operation for a source runs on
-that source's owner lane; host operations reach a source only through its
-command mailbox and resolve replies with the caller's captured resume push.
+receive, receiver credit window `some 1`, `closeNotify := true`,
+`writeBatchBytes := 16384` and the source's addressing fields. Every supervisor
+operation for a source runs on that source's owner lane; host operations reach
+a source only through its command mailbox and resolve replies with the caller's
+captured resume push.
 
 The host owns one dedicated handler-pool OS thread with an executor of
 `Options.concurrency` workers, one `WorkerBinding.forWorker` per worker and a
@@ -639,6 +688,40 @@ control. Every scenario is recorded in `service-contract.md` as new surface at
 base `a178156f52206199ccca123e25336efdb9eb2c7b`, with the base observations and
 detector-validity controls recorded there.
 
+## Addressing behavior contracts
+
+`tests/addressing/addressing-contract.md` states the addressing behavior
+contracts AD1–AD5, driven through the public `AmqpLeanIn.Client`,
+`AmqpLeanIn.Supervisor` and `AmqpLeanIn.Host` boundaries by the compiled
+`AddressingDriver.lean` caller (Lake target `amqp-leanin-addressing-contract`,
+root module `AddressingDriver`) and the independent Python standard-library
+loopback TLS peer `peer.py` with fixed certificates and the shared AMQP codec
+read-only from `tests/channel/fixtures/` and `tests/client/peer.py`. Build the
+contract driver and run one scenario from
+`packages/amqp-leanin/tests/addressing`, since the peer and fixture paths are
+relative to that directory:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline \
+  --no-update-lock-file .#leanin --command bash -euc '
+cd packages/amqp-leanin
+LAKE_NO_CACHE=1 lake build
+LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract
+cd tests/addressing
+env -u LD_LIBRARY_PATH ../../../../lean/.lake/amqp-leanin/build/bin/amqp-leanin-addressing-contract AD1
+'
+```
+
+Use another `AD1`–`AD5` identifier for the other scenarios. Exit status 0 means
+the scenario's assertion holds and prints `<ID>: pass`, 1 means its own
+assertion failed, and 2 means a setup failure that never reached the assertion.
+The scenarios cover a configured client connection carrying an open hostname and
+all four distinct link terminus addresses, Service Bus profile-rendered node
+names, RabbitMQ profile-rendered `/queues/...` paths with a raw `vhost:<name>`
+hostname, supervisor pass-through on initial and replacement epochs, and
+per-source pass-through for two host sources; the default `open` and `attach`
+lists are unchanged when the addressing options are unconfigured.
+
 Limits of the client driver: the driver never recalls or cancels an accepted
 native read; `close` with a parked read returns without awaiting or cancelling
 it and skips `Channel.close` (the parked read settles inertly when the
@@ -654,9 +737,10 @@ threshold-timing guarantees.
 
 Authentication is supplied by `AmqpLeanIn.Auth` with its behavior contracts
 under `tests/auth/`, the connection supervisor is `AmqpLeanIn.Supervisor` with
-its behavior contracts under `tests/supervisor/`, and the service vocabulary
+its behavior contracts under `tests/supervisor/`, the service vocabulary
 and host are `AmqpLeanIn.Service` and `AmqpLeanIn.Host` with their behavior
-contracts under `tests/service/`.
+contracts under `tests/service/`, and the addressing mechanism has its behavior
+contracts under `tests/addressing/`.
 
 Limits of the authentication layer: `SaslHandler` carries only `Channel`, so
 the SASL exchange has no injected deadline or stop control and is not bounded
