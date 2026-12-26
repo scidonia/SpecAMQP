@@ -23,10 +23,11 @@ An address of another shape is refused rather than rendered as a guess, because 
 node name on the wire is a link error rather than a diagnostic. A refusal carries what
 was seen, so a caller can report it.
 
-The profile is pure. `name` is a diagnostic; `selectAuthentication` currently has no
-Service Bus route to choose and answers `none`; `annotate` adds nothing; `mapOutcome`
-keeps the disposition vocabulary unchanged; and no capability is declared, so the
-profile does not claim behavior it does not implement.
+The profile is pure. `name` is a diagnostic; `selectAuthentication` selects the exact
+`PLAIN` mechanism when the offered mechanism list contains it and answers `none`
+otherwise; `annotate` adds nothing; `mapOutcome` keeps the disposition vocabulary
+unchanged; and no capability is declared, so the profile does not claim behavior it
+does not implement.
 
 Reference: Microsoft Learn, "AMQP 1.0 in Azure Service Bus", sections *Connections and
 sessions* and *Links*, which names a queue by its relative entity name, gives a topic
@@ -48,6 +49,15 @@ structure ServiceBusProfile where
 /-- The profile value. -/
 def serviceBus : ServiceBusProfile := {}
 
+/-- The mechanism this profile selects when a server offers it. -/
+private def plain : Mechanism := { name := "PLAIN" }
+
+/-- Select exactly `PLAIN` when the offer carries it, wherever it appears in the list;
+answer `none` otherwise. -/
+def selectAuthentication (_profile : ServiceBusProfile)
+    (mechanisms : List Mechanism) : Authentication :=
+  if mechanisms.contains plain then .sasl plain else .none
+
 instance : BrokerProfile ServiceBusProfile where
   name _ := "service-bus"
   renderAddress _ address role :=
@@ -61,7 +71,7 @@ instance : BrokerProfile ServiceBusProfile where
         { message :=
             s!"a Service Bus address of {segments.length} segment(s) has no node name for \
               this role; a queue is one segment and a topic/subscription link is two" }
-  selectAuthentication _ _ := .none
+  selectAuthentication := selectAuthentication
   annotate _ annotations := annotations
   mapOutcome _ outcome := outcome
   capabilities _ := Capabilities.empty

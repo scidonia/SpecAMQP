@@ -2,6 +2,7 @@ import LeanIn
 import AmqpLeanIn.Client
 import AmqpLeanIn.Channel
 import Client.Sasl
+import Client.BrokerProfile
 import Client.Profile.RabbitMQ
 import Spec.Codec
 import Spec.Connection
@@ -24,13 +25,19 @@ written.
   other combination is a typed `.config` failure.
 * `plainResponse` builds the PLAIN message, empty authorization identity, NUL,
   the policy name as UTF-8, NUL, and the key text as UTF-8, undecoded.
-* `plainHandler` runs the inline SASL exchange with given credentials.
-* `handler` is the plug-in route: it reads the environment on each invocation on
-  the owner lane, applies `load`, selects no authentication for absent/absent,
-  and runs `plainHandler` for credentials.
+* `plainHandlerWith` runs the inline SASL exchange with given credentials and a
+  broker profile value, threading that value through every SASL engine step.
+* `handlerWith` is the plug-in route over a broker profile value: it reads the
+  environment on each invocation on the owner lane, applies `load`, selects no
+  authentication for absent/absent, and runs `plainHandlerWith` for credentials.
+* `plainHandler` and `handler` are the RabbitMQ defaults: they delegate to
+  `plainHandlerWith` and `handlerWith` with the RabbitMQ profile value and have
+  unchanged names, signatures, and behavior.
 
-The exchange uses the pure `SpecAMQP.Client.Sasl` engine with the RabbitMQ
-profile, `AmqpLeanIn.Channel` for reads and writes, and the frame layer for
+The exchange uses the pure `SpecAMQP.Client.Sasl` engine, parameterised over a
+`SpecAMQP.Client.BrokerProfile.BrokerProfile` profile type and value so mechanism
+selection is the supplied profile's; the defaults use the RabbitMQ profile. It
+uses `AmqpLeanIn.Channel` for reads and writes, and the frame layer for
 framing and performative identification. A refused authentication is reported
 as `.authentication "PLAIN"` with the declared outcome name; a challenge after
 the PLAIN initial response is refused with `"challenge"` and sends no response;
@@ -125,8 +132,6 @@ private def pmLift {α : Type} (a : LeanIn.Runtime.Pinned α) : PM α :=
   LeanIn.Runtime.Pinned.bind a (fun value =>
     LeanIn.Runtime.Pinned.ret (Except.ok value))
 
-private def profile : SpecAMQP.Client.Profile.RabbitMQ.Profile := {}
-
 private def be32 (bytes : ByteArray) (start : Nat) : Nat :=
   (bytes.data.extract start (start + sizeOctets)).foldl
     (fun acc byte => acc * 256 + byte.toNat) 0
@@ -186,13 +191,15 @@ private def isSaslChallenge (frame : Frame) : Bool :=
 /-- The inline exchange loop: the protocol header, then complete SASL frames
 split by their four-octet size prefix, each fed to the pure engine with every
 emitted octet written once. -/
-private partial def exchangeLoop (creds : Credentials)
+private partial def exchangeLoop {Profile : Type}
+    [SpecAMQP.Client.BrokerProfile.BrokerProfile Profile]
+    (profile : Profile) (creds : Credentials)
     (ch : AmqpLeanIn.Channel) (engine : SpecAMQP.Client.Sasl.Engine)
     (buf : ByteArray) (headerDone sentInit : Bool) : PM Unit := do
   if !headerDone then
     if buf.size < headerOctets then
       let more ← readSome ch
-      exchangeLoop creds ch engine (buf ++ more) false sentInit
+      exchangeLoop profile creds ch engine (buf ++ more) false sentInit
     else do
       let header := buf.extract 0 headerOctets
       let rest := buf.extract headerOctets buf.size
@@ -200,10 +207,10 @@ private partial def exchangeLoop (creds : Credentials)
       | .error refusal => throw (refusalError refusal)
       | .ok (engine', effects) => do
           writeEffects ch effects
-          exchangeLoop creds ch engine' rest true sentInit
+          exchangeLoop profile creds ch engine' rest true sentInit
   else if buf.size < sizeOctets then
     let more ← readSome ch
-    exchangeLoop creds ch engine (buf ++ more) true sentInit
+    exchangeLoop profile creds ch engine (buf ++ more) true sentInit
   else do
     let size := be32 buf 0
     if size < headerOctets then
@@ -211,7 +218,7 @@ private partial def exchangeLoop (creds : Credentials)
         s!"SIZE {size} is below the {headerOctets}-octet frame header")
     else if buf.size < size then
       let more ← readSome ch
-      exchangeLoop creds ch engine (buf ++ more) true sentInit
+      exchangeLoop profile creds ch engine (buf ++ more) true sentInit
     else do
       let frameBytes := buf.extract 0 size
       let rest := buf.extract size buf.size
@@ -241,30 +248,47 @@ private partial def exchangeLoop (creds : Credentials)
                   | .error refusal => throw (initiationError refusal)
                   | .ok (engine'', effects') => do
                       writeEffects ch effects'
-                      exchangeLoop creds ch engine'' rest true true
+                      exchangeLoop profile creds ch engine'' rest true true
                 else
-                  exchangeLoop creds ch engine' rest true sentInit
+                  exchangeLoop profile creds ch engine' rest true sentInit
 
-private def runPlain (creds : Credentials) (ch : AmqpLeanIn.Channel) : PM Unit := do
+private def runPlain {Profile : Type}
+    [SpecAMQP.Client.BrokerProfile.BrokerProfile Profile]
+    (profile : Profile) (creds : Credentials) (ch : AmqpLeanIn.Channel) : PM Unit := do
   match SpecAMQP.Client.Sasl.step profile SpecAMQP.Client.Sasl.Engine.initial
       (.request .sendHeader) with
   | .error refusal => throw (refusalError refusal)
   | .ok (engine, effects) => do
       writeEffects ch effects
-      exchangeLoop creds ch engine ByteArray.empty false false
+      exchangeLoop profile creds ch engine ByteArray.empty false false
 
-/-- Run the SASL PLAIN exchange with these credentials on the connection's owner
-lane, after verified TLS and before any AMQP octet. -/
-def plainHandler (creds : Credentials) : AmqpLeanIn.Client.SaslHandler := fun ch =>
+/-- Run the SASL PLAIN exchange with these credentials and a broker profile value
+on the connection's owner lane, after verified TLS and before any AMQP octet.
+Every SASL engine step uses the supplied profile. -/
+def plainHandlerWith {Profile : Type}
+    [SpecAMQP.Client.BrokerProfile.BrokerProfile Profile]
+    (profile : Profile) (creds : Credentials) : AmqpLeanIn.Client.SaslHandler := fun ch =>
   LeanIn.Runtime.Pinned.handle
-    (runPlain creds ch)
+    (runPlain profile creds ch)
     (fun ioErr => pure (.error (.transport (.net (.io (toString ioErr))))))
 
-/-- The supported authentication plug-in: reads the two environment variables on
-each invocation on the owner lane, selects no authentication when both are
-absent, and otherwise runs the inline PLAIN exchange or reports the
-configuration failure before any application byte is written. -/
-def handler : AmqpLeanIn.Client.SaslHandler := fun ch =>
+/-- The RabbitMQ profile value used by the default `plainHandler` and `handler`. -/
+private def defaultProfile : SpecAMQP.Client.Profile.RabbitMQ.Profile := {}
+
+/-- Run the SASL PLAIN exchange with these credentials using the default RabbitMQ
+profile, on the connection's owner lane, after verified TLS and before any AMQP
+octet. -/
+def plainHandler (creds : Credentials) : AmqpLeanIn.Client.SaslHandler :=
+  plainHandlerWith defaultProfile creds
+
+/-- The authentication plug-in over a broker profile value: reads the two
+environment variables on each invocation on the owner lane, selects no
+authentication when both are absent, and otherwise runs the inline PLAIN exchange
+with the supplied profile or reports the configuration failure before any
+application byte is written. -/
+def handlerWith {Profile : Type}
+    [SpecAMQP.Client.BrokerProfile.BrokerProfile Profile]
+    (profile : Profile) : AmqpLeanIn.Client.SaslHandler := fun ch =>
   LeanIn.Runtime.Pinned.handle
     (LeanIn.Runtime.Pinned.bind
       (LeanIn.Runtime.PinnedConn.liftIO (IO.getEnv nameVariable))
@@ -278,8 +302,15 @@ def handler : AmqpLeanIn.Client.SaslHandler := fun ch =>
               else none
             match load env with
             | .ok none => pure (.ok () : Except AmqpLeanIn.Client.Error Unit)
-            | .ok (some creds) => plainHandler creds ch
+            | .ok (some creds) => plainHandlerWith profile creds ch
             | .error e => pure (.error e : Except AmqpLeanIn.Client.Error Unit))))
     (fun ioErr => pure (.error (.transport (.net (.io (toString ioErr))))))
+
+/-- The supported authentication plug-in: the RabbitMQ-profile
+`handlerWith`. Reads the two environment variables on each invocation on the
+owner lane, selects no authentication when both are absent, and otherwise runs
+the inline PLAIN exchange or reports the configuration failure before any
+application byte is written. -/
+def handler : AmqpLeanIn.Client.SaslHandler := handlerWith defaultProfile
 
 end AmqpLeanIn.Auth
