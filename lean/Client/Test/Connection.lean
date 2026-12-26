@@ -135,8 +135,8 @@ the declared `sasl-init` descriptor naming the selected mechanism. The expected 
 assembled from the declared surface and the selection, never by reading the emitted buffer
 back.
 
-A selector (`C1`, `C2`, `C3`, `C4`, `C5`, `C6`, `C7`, `C8o`, `C8c` or `C8s`) runs only
-the check of that name.
+A selector (`C1`, `C2`, `C3`, `C4`, `C5`, `C6`, `C7`, `C8o`, `C8c`, `C8s` or `C9`) runs
+only the check of that name.
 -/
 
 namespace SpecAMQP.Client.Test.Connection
@@ -1007,11 +1007,206 @@ def c8sFindings : Except String (List Finding) := do
   return [exactFrameFinding c8sThen (.ok expected)
     (SpecAMQP.Client.Sasl.step profile setup.client (.request .initiate))]
 
+/-- The container id the configured-hostname check requests. -/
+def c9ContainerId : String := "client-c9"
+
+/-- The configured hostname the C9 check emits at the open's generated `hostname` field. -/
+def c9Hostname : String := "broker.c9.example"
+
+/-- The name of the configured-hostname check. -/
+def c9Then : String :=
+  "C9 Then: a configured open hostname is emitted at open field 2 and the default open bytes are unchanged"
+
+/-- The open frame the C9 check expects when the hostname is configured: the declared
+`open` performative naming the container id and hostname the request carries, in the
+connection-level frame envelope. -/
+def expectedConfiguredOpenFrame : Except String Frame := do
+  let descriptor ← declaredDescriptor "open"
+  return performativeFrame (.described descriptor
+    (.list [.string c9ContainerId, .string c9Hostname]))
+
+/-- The open frame the C9 default check expects: the declared `open` performative naming
+only the container id, as the existing default open carries. -/
+def expectedDefaultOpenFrame : Except String Frame := do
+  let descriptor ← declaredDescriptor "open"
+  return performativeFrame (.described descriptor (.list [.string c9ContainerId]))
+
+/-- Set up the configured-hostname check with the client's header received by the peer and
+the peer's own header sent, leaving the client in `HDR_SENT` and the peer in `HDR_EXCH`,
+so the peer's receipt of the client's `open` moves it to `OPEN_RCVD`.
+
+A refusal, a malformed peer header, or either endpoint landing anywhere else leaves the
+exchange outside the state the check starts from and is reported as setup. -/
+def c9Setup : Except String Setup := do
+  let setup ← preamble
+  let peerHeader ← peerProtocolHeader
+  match SpecAMQP.Spec.Connection.step setup.peer true (.header peerHeader) with
+  | .error refusal =>
+      .error s!"the peer's protocol header was refused with {refusal.condition}: \
+        {refusal.detail}"
+  | .ok sent =>
+      if sent.endpoint.state != .hdrExch then
+        .error s!"the peer is in {sent.endpoint.state.name} after sending its protocol \
+          header, not HDR_EXCH"
+      else .ok { client := setup.client, peer := sent.endpoint }
+
+/-- The configured-hostname check: the public `open` with a hostname emits exactly the
+writer's bytes for the declared two-field open, the reader parses the container id and
+hostname at their generated fields on channel 0, and the local peer accepts the emitted
+octets and reaches `OPEN_RCVD`. -/
+def c9ConfiguredFinding (setup : Setup)
+    (result : Except Refusal
+      (SpecAMQP.Client.Connection.Engine × List (Effect Empty))) : Finding :=
+  let label := c9Then
+  match result with
+  | .error refusal =>
+    { label, passed := false,
+      detail := s!"the configured open request was refused with {refusal.condition}: \
+        {refusal.detail}" }
+  | .ok (client, effects) =>
+    match octetsEffect effects with
+    | none =>
+      { label, passed := false,
+        detail := s!"the configured open request produced {effects.length} effect(s), \
+          and the emitted frame is one octets effect" }
+    | some emitted =>
+      if client.endpoint.state != .openPipe then
+        { label, passed := false,
+          detail := s!"the client is in {client.endpoint.state.name} after writing open, \
+            not OPEN_PIPE" }
+      else
+        match expectedConfiguredOpenFrame with
+        | .error message => { label, passed := false, detail := message }
+        | .ok frame =>
+          match SpecAMQP.Spec.Frame.writeFrame frame with
+          | .error refusal =>
+            { label, passed := false,
+              detail := s!"the frame writer refused the expected configured open frame \
+                with {refusal.reasonClass}: {refusal.message}" }
+          | .ok expectedBytes =>
+            if emitted != expectedBytes then
+              { label, passed := false,
+                detail := s!"the emitted {emitted.size}-octet buffer is not the writer's \
+                  {expectedBytes.size}-octet output for the declared open naming \
+                  container {c9ContainerId} and hostname {c9Hostname}: emitted \
+                  {SpecAMQP.Harness.toHex emitted}, expected \
+                  {SpecAMQP.Harness.toHex expectedBytes}" }
+            else
+              match SpecAMQP.Spec.Frame.readFrame emitted with
+              | .error refusal =>
+                { label, passed := false,
+                  detail := s!"the emitted {emitted.size}-octet buffer does not read as a \
+                    frame: {refusal.message}" }
+              | .ok (parsed, consumed) =>
+                if consumed != emitted.size then
+                  { label, passed := false,
+                    detail := s!"the frame reader consumed {consumed} of the \
+                      {emitted.size} emitted octets, leaving {emitted.size - consumed} \
+                      unconsumed; one complete frame was expected" }
+                else if parsed.frameType != .amqp then
+                  { label, passed := false,
+                    detail := "the emitted configured open is not an AMQP frame" }
+                else if parsed.channel != 0 then
+                  { label, passed := false,
+                    detail := s!"the emitted configured open is on channel \
+                      {parsed.channel}, not channel 0" }
+                else match parsed.body with
+                | none =>
+                  { label, passed := false,
+                    detail := "the emitted configured open carries no performative" }
+                | some body =>
+                  match SpecAMQP.Spec.Connection.fieldValue "open" "container-id" body,
+                      SpecAMQP.Spec.Connection.fieldValue "open" "hostname" body with
+                  | some (.string declaredId), some (.string declaredHost) =>
+                    if declaredId != c9ContainerId then
+                      { label, passed := false,
+                        detail := s!"the open declares container id {declaredId}, not \
+                          {c9ContainerId}" }
+                    else if declaredHost != c9Hostname then
+                      { label, passed := false,
+                        detail := s!"the open declares hostname {declaredHost}, not \
+                          {c9Hostname}" }
+                    else
+                      match SpecAMQP.Spec.Connection.step setup.peer false
+                          (.arriving emitted) with
+                      | .error refusal =>
+                        { label, passed := false,
+                          detail := s!"the local peer refused the configured open frame \
+                            with {refusal.condition}: {refusal.detail}" }
+                      | .ok accepted =>
+                        if accepted.endpoint.state != .openRcvd then
+                          { label, passed := false,
+                            detail := s!"the peer is in \
+                              {accepted.endpoint.state.name} after the configured open \
+                              frame, not OPEN_RCVD" }
+                        else { label, passed := true, detail := "" }
+                  | _, _ =>
+                    { label, passed := false,
+                      detail := "the emitted open does not carry string container-id and \
+                        string hostname values at generated fields 1 and 2" }
+
+/-- The default-open equivalence check: the one-argument constructor call and the
+explicit `none` call emit byte-identical octets, and both equal the writer's output for
+the declared open naming only the container id. -/
+def c9DefaultEquivalence : Except String Unit := do
+  let setupA ← preamble
+  let emittedA ←
+    match SpecAMQP.Client.Connection.step setupA.client
+        (.request (.open c9ContainerId)) with
+    | .error refusal =>
+        .error s!"the default open request was refused with {refusal.condition}: \
+          {refusal.detail}"
+    | .ok (_, effects) =>
+        match octetsEffect effects with
+        | some data => .ok data
+        | none =>
+            .error s!"the default open request produced {effects.length} effect(s), \
+              and the emitted frame is one octets effect"
+  let setupB ← preamble
+  let emittedB ←
+    match SpecAMQP.Client.Connection.step setupB.client
+        (.request (.open c9ContainerId none)) with
+    | .error refusal =>
+        .error s!"the explicit-none open request was refused with {refusal.condition}: \
+          {refusal.detail}"
+    | .ok (_, effects) =>
+        match octetsEffect effects with
+        | some data => .ok data
+        | none =>
+            .error s!"the explicit-none open request produced {effects.length} \
+              effect(s), and the emitted frame is one octets effect"
+  let frame ← expectedDefaultOpenFrame
+  let expectedBytes ←
+    match SpecAMQP.Spec.Frame.writeFrame frame with
+    | .ok octets => .ok octets
+    | .error refusal =>
+        .error s!"the frame writer refused the expected default open frame with \
+          {refusal.reasonClass}: {refusal.message}"
+  if emittedA != emittedB then
+    .error "the default open and the explicit-none open emit different octets"
+  else if emittedA != expectedBytes || emittedB != expectedBytes then
+    .error s!"the default open is not the writer's output for the declared one-field \
+      open: emitted {SpecAMQP.Harness.toHex emittedA}, expected \
+      {SpecAMQP.Harness.toHex expectedBytes}"
+  else .ok ()
+
+/-- The C9 check: configured hostname emission at field 2 and unchanged default bytes. -/
+def c9Findings : Except String (List Finding) := do
+  let setup ← c9Setup
+  let configured := c9ConfiguredFinding setup
+    (SpecAMQP.Client.Connection.step setup.client
+      (.request (.open c9ContainerId (some c9Hostname))))
+  if !configured.passed then return [configured]
+  match c9DefaultEquivalence with
+  | .ok () => return [configured]
+  | .error message =>
+      return [{ label := c9Then, passed := false, detail := message }]
+
 /-- Every check pinned in this module, by selector. -/
 def pinned : List (String × Except String (List Finding)) :=
   [("C1", c1Findings), ("C2", c2Findings), ("C3", c3Findings), ("C4", c4Findings),
     ("C5", c5Findings), ("C6", c6Findings), ("C7", c7Findings), ("C8o", c8oFindings),
-    ("C8c", c8cFindings), ("C8s", c8sFindings)]
+    ("C8c", c8cFindings), ("C8s", c8sFindings), ("C9", c9Findings)]
 
 /-- The checks one invocation runs: every pinned check when no selector is given, and the
 one named check otherwise. -/

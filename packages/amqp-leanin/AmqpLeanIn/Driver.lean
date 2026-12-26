@@ -134,6 +134,17 @@ structure Options where
   /-- Whether `close` starts a clean TLS `close_notify` after flushing the AMQP Close;
   `false` keeps the AMQP Close byte path without a TLS shutdown. -/
   closeNotify : Bool := false
+  /-- The AMQP `open` hostname field, distinct from the network `host` argument;
+  `none` leaves the field unset. -/
+  openHostname : Option String := none
+  /-- The sender link's optional `source` terminus address; `none` leaves the field null. -/
+  senderSource : Option String := none
+  /-- The sender link's optional `target` terminus address; `none` leaves the field null. -/
+  senderTarget : Option String := none
+  /-- The receiver link's optional `source` terminus address; `none` leaves the field null. -/
+  receiverSource : Option String := none
+  /-- The receiver link's optional `target` terminus address; `none` leaves the field null. -/
+  receiverTarget : Option String := none
 
 /-- A message the peer delivered on the client's receiver link. -/
 structure Received where
@@ -1285,7 +1296,7 @@ private def flushBeforePark (owner : Owner) : DM Unit := do
   if st.writeBuf.isEmpty then pure ()
   else flushBuffer owner .prePark
 
-private def advanceHandshakeOnce (st : State) :
+private def advanceHandshakeOnce (opts : Options) (st : State) :
     Except Error (State × Bool) :=
   match st.handshake with
   | .awaitHeader =>
@@ -1293,7 +1304,7 @@ private def advanceHandshakeOnce (st : State) :
         .ok ({ st with handshake := .needOpen }, true)
       else .ok (st, false)
   | .needOpen =>
-      match stepConnectionRequest st (.open containerId) with
+      match stepConnectionRequest st (.open containerId opts.openHostname) with
       | .error e => .error e
       | .ok st' => .ok ({ st' with handshake := .awaitOpened }, false)
   | .awaitOpened =>
@@ -1304,10 +1315,10 @@ private def advanceHandshakeOnce (st : State) :
       else .ok (st, false)
   | .awaitMapped =>
       if SpecAMQP.Client.Session.Session.status st.session == .mapped then
-        match stepLinkRequest st (.attach sendLinkName .sender 0) with
+        match stepLinkRequest st (.attach sendLinkName .sender 0 opts.senderSource opts.senderTarget) with
         | .error e => .error e
         | .ok st1 =>
-            match stepLinkRequest st1 (.attach receiveLinkName .receiver 0) with
+            match stepLinkRequest st1 (.attach receiveLinkName .receiver 0 opts.receiverSource opts.receiverTarget) with
             | .error e => .error e
             | .ok st2 => .ok ({ st2 with handshake := .awaitReady }, false)
       else .ok (st, false)
@@ -1315,7 +1326,7 @@ private def advanceHandshakeOnce (st : State) :
 
 private partial def advanceHandshake (owner : Owner) : DM Unit := do
   let st ← getState owner
-  match advanceHandshakeOnce st with
+  match advanceHandshakeOnce owner.opts st with
   | .error e => throw e
   | .ok (st', again) =>
       setState owner st'

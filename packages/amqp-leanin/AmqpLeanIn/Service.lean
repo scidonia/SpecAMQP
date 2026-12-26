@@ -64,6 +64,16 @@ structure Source where
   source starts serving. -/
   prepare : AmqpLeanIn.Supervisor.Supervisor → LeanIn.Task.EAsync AmqpLeanIn.Client.Error Unit :=
     fun _ => pure ()
+  /-- The AMQP `open` hostname field for this source; `none` leaves the field unset. -/
+  openHostname : Option String := none
+  /-- The sender link's optional `source` terminus address for this source. -/
+  senderSource : Option String := none
+  /-- The sender link's optional `target` terminus address for this source. -/
+  senderTarget : Option String := none
+  /-- The receiver link's optional `source` terminus address for this source. -/
+  receiverSource : Option String := none
+  /-- The receiver link's optional `target` terminus address for this source. -/
+  receiverTarget : Option String := none
 
 /-- Options for one host over a list of sources. -/
 structure Options where

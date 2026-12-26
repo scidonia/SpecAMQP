@@ -433,7 +433,12 @@ private def supOptionsFor (source : AmqpLeanIn.Service.Source)
     receiveMode := .deferred
     writeBatchBytes := 16384
     receiverCreditWindow := some 1
-    closeNotify := true }
+    closeNotify := true
+    openHostname := source.openHostname
+    senderSource := source.senderSource
+    senderTarget := source.senderTarget
+    receiverSource := source.receiverSource
+    receiverTarget := source.receiverTarget }
 
 private def readGate (src : SrcShared) :
     LeanIn.Task.EAsync AmqpLeanIn.Supervisor.Error (Bool × Bool) :=
