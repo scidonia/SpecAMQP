@@ -17,8 +17,15 @@ operations reach the source only through its bounded command mailbox, and every
 reply is resolved with the caller's captured resume push so a caller parked on its
 own executor driver wakes correctly.
 
-Inbound deliveries are received deferred with a receiver credit window of one, so
-a link has at most one unsettled delivery in flight. A delivery is admitted only
+For a default source (`Service.Source.senderOnly := false`), inbound deliveries are
+received deferred with a receiver credit window of one, so a link has at most one
+unsettled delivery in flight. A source configured with
+`Service.Source.senderOnly := true` connects its supervisor sender-only, so no
+receiver link attaches and no receiver credit is granted; the source pump's pending
+`Supervisor.receiveDeferred` waits without deliveries and the source stays serving,
+`Host.accounting` reports its empty accounting row, `Host.drain` posts the
+supervisor's `drainReceiver` no-op and completes `.settled`, and `Host.close`
+completes and returns the rows. A delivery is admitted only
 after reserving a slot in the host-wide admission pool of `Options.concurrency`
 slots, and the slot names one handler-pool worker. The handler pool is one
 dedicated OS thread owning a `concurrency`-worker executor with carriers, per-worker
@@ -439,7 +446,8 @@ private def supOptionsFor (source : AmqpLeanIn.Service.Source)
     senderSource := source.senderSource
     senderTarget := source.senderTarget
     receiverSource := source.receiverSource
-    receiverTarget := source.receiverTarget }
+    receiverTarget := source.receiverTarget
+    senderOnly := source.senderOnly }
 
 private def readGate (src : SrcShared) :
     LeanIn.Task.EAsync AmqpLeanIn.Supervisor.Error (Bool × Bool) :=

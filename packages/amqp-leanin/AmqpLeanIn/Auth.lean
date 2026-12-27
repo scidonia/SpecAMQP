@@ -33,6 +33,19 @@ written.
 * `plainHandler` and `handler` are the RabbitMQ defaults: they delegate to
   `plainHandlerWith` and `handlerWith` with the RabbitMQ profile value and have
   unchanged names, signatures, and behavior.
+* `ConnectionStringError` is the typed refusal of a connection string: a
+  malformed segment, a duplicate or unsupported field, a missing or invalid
+  endpoint, or a missing or empty key name or key. Every constructor is
+  payload-free and its `Repr` and `ToString` carry a fixed label only.
+* `parseConnectionString` is the pure connection-string rule: it splits on `;`,
+  reads the case-sensitive fields `Endpoint`, `SharedAccessKeyName`,
+  `SharedAccessKey` and an optional ignored `EntityPath`, validates the endpoint
+  against `sb://<namespace>.servicebus.windows.net`, and yields opaque
+  `Credentials` or a `ConnectionStringError` holding no input text.
+* For a publish-only Service Bus connection, the caller supplies
+  `Options.senderOnly := true` with
+  `plainHandlerWith SpecAMQP.Client.Profile.ServiceBus.serviceBus creds`, where
+  `creds` comes from `parseConnectionString`.
 
 The exchange uses the pure `SpecAMQP.Client.Sasl` engine, parameterised over a
 `SpecAMQP.Client.BrokerProfile.BrokerProfile` profile type and value so mechanism
@@ -98,6 +111,147 @@ def plainResponse (creds : Credentials) : ByteArray :=
   let bytes : List UInt8 :=
     [0] ++ creds.name.toUTF8.data.toList ++ [0] ++ creds.key.toUTF8.data.toList
   ByteArray.mk bytes.toArray
+
+/-! ## Connection-string parsing -/
+
+/-- Why a connection string was refused. Every constructor is payload-free, so no
+part of the input, including the key or the full connection string, can appear in
+an error value or rendering. -/
+inductive ConnectionStringError where
+  /-- A non-empty segment without `=`. -/
+  | malformedSegment
+  /-- A recognized field appears more than once. -/
+  | duplicateField
+  /-- A field name other than the recognized ones. -/
+  | unsupportedField
+  /-- The `Endpoint` field is absent. -/
+  | missingEndpoint
+  /-- The `Endpoint` value is not a valid Service Bus endpoint. -/
+  | invalidEndpoint
+  /-- The `SharedAccessKeyName` field is absent. -/
+  | missingSharedAccessKeyName
+  /-- The `SharedAccessKeyName` value is empty. -/
+  | emptySharedAccessKeyName
+  /-- The `SharedAccessKey` field is absent. -/
+  | missingSharedAccessKey
+  /-- The `SharedAccessKey` value is empty. -/
+  | emptySharedAccessKey
+deriving Repr, BEq, DecidableEq
+
+instance : ToString ConnectionStringError where
+  toString
+    | .malformedSegment => "malformedSegment"
+    | .duplicateField => "duplicateField"
+    | .unsupportedField => "unsupportedField"
+    | .missingEndpoint => "missingEndpoint"
+    | .invalidEndpoint => "invalidEndpoint"
+    | .missingSharedAccessKeyName => "missingSharedAccessKeyName"
+    | .emptySharedAccessKeyName => "emptySharedAccessKeyName"
+    | .missingSharedAccessKey => "missingSharedAccessKey"
+    | .emptySharedAccessKey => "emptySharedAccessKey"
+
+private structure ConnectionStringState where
+  endpoint : Option String := none
+  keyName : Option String := none
+  key : Option String := none
+  entityPathSeen : Bool := false
+
+/-- Split one segment at its first `=`; a value keeps any further `=` verbatim. -/
+private def splitField (segment : String) : Option (String × String) :=
+  match segment.splitOn "=" with
+  | name :: parts =>
+      if parts.isEmpty then none
+      else some (name, "=".intercalate parts)
+  | [] => none
+
+private def applySegment (state : ConnectionStringState) (segment : String) :
+    Except ConnectionStringError ConnectionStringState :=
+  if segment.isEmpty then .ok state
+  else
+    match splitField segment with
+    | none => .error .malformedSegment
+    | some (field, value) =>
+        match field with
+        | "Endpoint" =>
+            match state.endpoint with
+            | some _ => .error .duplicateField
+            | none => .ok { state with endpoint := some value }
+        | "SharedAccessKeyName" =>
+            match state.keyName with
+            | some _ => .error .duplicateField
+            | none => .ok { state with keyName := some value }
+        | "SharedAccessKey" =>
+            match state.key with
+            | some _ => .error .duplicateField
+            | none => .ok { state with key := some value }
+        | "EntityPath" =>
+            if state.entityPathSeen then .error .duplicateField
+            else .ok { state with entityPathSeen := true }
+        | _ => .error .unsupportedField
+
+private def scanSegments (state : ConnectionStringState) :
+    List String → Except ConnectionStringError ConnectionStringState
+  | [] => .ok state
+  | segment :: rest =>
+      match applySegment state segment with
+      | .error e => .error e
+      | .ok next => scanSegments next rest
+
+private def serviceBusSuffix : String := ".servicebus.windows.net"
+
+private def isNamespaceChar (c : Char) : Bool :=
+  ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') || c == '-'
+
+/-- `sb://<namespace>.servicebus.windows.net`, with an optional single trailing
+`/`; the namespace is non-empty and contains only ASCII letters, digits and `-`. -/
+private def validEndpoint (endpoint : String) : Bool :=
+  let core : String :=
+    if endpoint.endsWith "/" then
+      (endpoint.dropEnd 1).copy
+    else
+      endpoint
+  if core.startsWith "sb://" then
+    let rest : String := (core.drop 5).copy
+    if rest.endsWith serviceBusSuffix then
+      let ns : String := (rest.dropEnd serviceBusSuffix.length).copy
+      !ns.isEmpty && ns.toList.all isNamespaceChar
+    else
+      false
+  else
+    false
+
+private def validateState (state : ConnectionStringState) :
+    Except ConnectionStringError Credentials :=
+  match state.endpoint with
+  | none => .error .missingEndpoint
+  | some endpoint =>
+      if !validEndpoint endpoint then .error .invalidEndpoint
+      else
+        match state.keyName with
+        | none => .error .missingSharedAccessKeyName
+        | some name =>
+            if name.isEmpty then .error .emptySharedAccessKeyName
+            else
+              match state.key with
+              | none => .error .missingSharedAccessKey
+              | some key =>
+                  if key.isEmpty then .error .emptySharedAccessKey
+                  else .ok ⟨name, key⟩
+
+/-- Parse a Service Bus connection string into opaque credentials. Empty segments
+are ignored. Each non-empty segment is split at its first `=`, keeping further
+`=` in the value verbatim. Recognized field names are exact and case-sensitive:
+`Endpoint`, `SharedAccessKeyName`, `SharedAccessKey`, and an optional `EntityPath`
+that is accepted and ignored. An unknown field, a duplicate of any recognized
+field, or a segment without `=` is refused. After scanning, the endpoint must
+match `sb://<namespace>.servicebus.windows.net` with an optional single trailing
+`/`, and the key name and key must both be present and non-empty. The error
+carries no input text. -/
+def parseConnectionString (connectionString : String) :
+    Except ConnectionStringError Credentials :=
+  match scanSegments {} (connectionString.splitOn ";") with
+  | .error e => .error e
+  | .ok state => validateState state
 
 /-! ## The inline SASL exchange -/
 

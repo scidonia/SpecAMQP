@@ -24,9 +24,12 @@ around the whole list.
   accepting and never auto-rejecting. The additive `Coe Unit Disposition` maps a
   unit return to `.accept` for existing handlers written as `fun _ => pure ()`.
 * `Source` carries the endpoint `host`/`port`, the source name (host accounting and
-  errors report it), the `HarnessClock`, the handler, and `prepare`, which runs once
+  errors report it), the `HarnessClock`, the handler, `prepare`, which runs once
   on the source's owner lane with the connected `Supervisor` handle before the
-  source starts serving. `prepare` defaults to a no-op.
+  source starts serving, and the per-source `senderOnly` option (`false` by
+  default: both links attach and receiver credit is granted as before; `true`:
+  the source's supervisor attaches only the sender link and grants no receiver
+  credit). `prepare` defaults to a no-op.
 * `Options` carries the optional CA bundle path, the host-wide handler concurrency
   (at least one; the bounded admission pool size and the handler worker count),
   and the optional drain deadline in milliseconds on each source's injected
@@ -87,6 +90,10 @@ structure Source where
   receiverSource : Option String := none
   /-- The receiver link's optional `target` terminus address for this source. -/
   receiverTarget : Option String := none
+  /-- Attach only the sender link `"send"` for this source, with no receiver link attach
+  and no receiver credit Flow; `false` (the default) attaches both links and grants the
+  receiver credit as before. -/
+  senderOnly : Bool := false
 
 /-- Options for one host over a list of sources. -/
 structure Options where

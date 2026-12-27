@@ -7,61 +7,72 @@ The LeanIn adapter package for the SpecAMQP client.
 This is a separate Lake package, not part of the root `lake build`: its LeanIn
 runtime, socket layer, and later TLS session are unproved IO code, while the
 root `specamqp` package holds the specification and its proofs. It depends on
-the root package for the pure client engines that the adapter drives, so
-elaborating its library compiles those modules from source as well.
+the root package's `lean/` subdirectory for the pure client engines that the
+adapter drives, so elaborating its library compiles those modules from source
+as well.
 
-`leanin`, `«leanin-core»`, and `tls` are path requirements into the writable
-copy the shells provision under the gitignored
-`lean/.lake/amqp-leanin/packages` from the sources the root flake materialises
-at the revisions in `flake.lock`. LeanIn 0.34 declares only its sibling
-`leanin-core` package; it declares no `sc_tls` requirement, so `tls` is a
-direct requirement of this package alongside `leanin` and `«leanin-core»`.
-`specamqp` is a path requirement into this repository's `lean/` package, and
-`packagesDir` names that package's provisioned closure rather than a directory
-under this one: Lake stores the Git dependencies a manifest inherits, which
-here are mathlib's own dependencies, under the requiring package's
-`packagesDir`, so a package-local directory would fetch and duplicate that
-closure instead of reusing the pinned copies. The path requirements above are
-unaffected, because a path dependency is used where it is declared. The
-package manifest records all of these resolutions, so a build resolves every
-dependency locally. Build results are likewise written under the ignored tree,
-so the only package-local residue is Lake's non-configurable configuration
-cache.
+Every direct dependency is a pinned Git requirement: `leanin` from
+scidonia/leanin at the v0.34.1 release commit, `tls` from scidonia/sc-tls-lean
+at v0.9.0, `specamqp` from scidonia/specamqp at the pinned revision in the
+`lean` subdirectory, and `mathlib` from leanprover-community/mathlib4 at the
+pinned revision (required last, so its manifest entry wins over transitive
+upstream requirements and an external consumer resolves the closure from this
+package's manifest). LeanIn declares no `sc_tls` requirement, so `tls` is a
+direct requirement of this package alongside `leanin`.
 
-The default library now needs the `leanin` shell's native inputs: its
-`precompileModules` facet builds the LeanIn native archives, and the executable
-links libuv and OpenSSL.
+`«leanin-core»` is not a separate direct Git requirement: it is LeanIn's
+sibling package, pinned by the LeanIn v0.34.1 commit and resolved from the
+pinned LeanIn checkout through LeanIn's own manifest path requirement. Upstream
+LeanIn hardcodes its sibling core build path as `__dir__/leanin-core`, so a
+separate direct Git require would materialise `leanin-core` outside the LeanIn
+checkout and break the `LeanIn:shared` link. This package's committed manifest
+omits the `«leanin-core»` path entry entirely because external Lake rebases a
+committed path entry when it inherits that manifest; external consumers get the
+path entry from LeanIn's own manifest, while in-repository builds resolve it
+through the package-local `.lake/package-overrides.json` path entry provisioned
+by the pinned shell.
+
+The pinned shells materialise that closure offline and stage a writable copy
+under the gitignored package-local `.lake/packages`. Lake compiles dependency
+modules into each package's own `.lake/build`, so the copy is writable while
+the store closure it is staged from stays read-only. The default library needs
+the `leanin` shell's native inputs: its `precompileModules` facet builds the
+LeanIn native archives, and the executable links libuv and OpenSSL.
 -/
 
 package «amqp-leanin» where
   fixedToolchain := true
-  packagesDir := "../../lean/.lake/packages"
-  buildDir := "../../lean/.lake/amqp-leanin/build"
   -- Lake compiles an executable's root module as its own single-module
   -- library, so the package setting is what lets that root module resolve
   -- the required packages' shared libraries while Lean emits its C.
   precompileModules := true
 
-require leanin from "../../lean/.lake/amqp-leanin/packages/LeanIn"
+require leanin from git "https://github.com/scidonia/leanin" @ "8fd028ee28d00368e40c2fcfad1c31258f4ef099"
 
-require «leanin-core» from "../../lean/.lake/amqp-leanin/packages/LeanIn/leanin-core"
-
-require tls from "../../lean/.lake/amqp-leanin/packages/sc_tls"
+require tls from git "https://github.com/scidonia/sc-tls-lean" @ "d6496a88f9a08288b9fb418a40144095175deb86"
 
 /--
-The root package, for the client engines.
+The root package's `lean/` subdirectory, for the client engines.
 
-A path requirement, not a Git one: the client vocabulary and the state, session,
-link, transfer, disposition, and settlement engines live in this repository's
-`lean/` package and are what the adapter drives.
+A Git requirement at a pinned revision with subdirectory `lean`: the client
+vocabulary and the state, session, link, transfer, disposition, and settlement
+engines live in this repository's `lean/` package and are what the adapter
+drives.
 -/
-require specamqp from "../../lean"
+require specamqp from git "https://github.com/scidonia/specamqp" @ "314c92c662ae417261168dbf04cfe7fb7efc0932" / "lean"
+
+/--
+The pinned mathlib revision, required directly and last so an external project
+resolves the closure from this package's manifest rather than the root
+package's local mathlib requirement.
+-/
+require mathlib from git "https://github.com/leanprover-community/mathlib4" @ "56a005855ea17e0b0958f73ec801ae140b0a1679"
 
 /--
 The package's default target is its Lean library. Elaborating it needs the
-pinned Lean toolchain, the materialised LeanIn and sc_tls sources, the
-`leanin-core` sibling, and the root package's modules; building its precompiled
-modules needs the `leanin` shell's native inputs.
+pinned Lean toolchain, the pinned Git dependency closure, the `leanin-core`
+sibling, and the root package's modules; building its precompiled modules needs
+the `leanin` shell's native inputs.
 
 The glob selects the root `AmqpLeanIn` module and its submodules under
 `AmqpLeanIn/` (the error vocabulary and the TLS channel). `precompileModules`
@@ -177,6 +188,28 @@ library build.
 lean_exe «amqp-leanin-disposition-contract» where
   root := `DispositionDriver
   srcDir := "tests/disposition"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
+The sender behavior-contract driver. It lives under `tests/sender` and is a
+separate, non-default target: it links the same native archives as the other
+contract targets, and building or running it is the focused contract check rather
+than part of the library build.
+-/
+lean_exe «amqp-leanin-sender-contract» where
+  root := `SenderDriver
+  srcDir := "tests/sender"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
+The publish behavior-contract driver. It lives under `tests/publish` and is a
+separate, non-default target: it links the same native archives as the other
+contract targets, and building or running it is the focused contract check rather
+than part of the library build.
+-/
+lean_exe «amqp-leanin-publish-contract» where
+  root := `PublishDriver
+  srcDir := "tests/publish"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /--
