@@ -457,7 +457,8 @@ if [ -f packages/amqp-leanin/lakefile.lean ]; then
         amqp-leanin-addressing-contract \
         amqp-leanin-message-contract \
         amqp-leanin-disposition-contract \
-        amqp-leanin-sender-contract
+        amqp-leanin-sender-contract \
+        amqp-leanin-publish-contract
       for target in \
         amqp-leanin-echo \
         amqp-leanin-channel-contract \
@@ -468,7 +469,8 @@ if [ -f packages/amqp-leanin/lakefile.lean ]; then
         amqp-leanin-addressing-contract \
         amqp-leanin-message-contract \
         amqp-leanin-disposition-contract \
-        amqp-leanin-sender-contract; do
+        amqp-leanin-sender-contract \
+        amqp-leanin-publish-contract; do
         if ! test -x "$PWD/.lake/build/bin/$target"; then
           printf "gate: missing package target binary: %s\n" "$PWD/.lake/build/bin/$target" >&2
           exit 1

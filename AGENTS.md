@@ -80,6 +80,10 @@ proved is the point of that track's record.
   (`senderOnly`, default `false` preserving both links and receiver credit) on
   the client driver, supervisor and service source has its behavior contract
   under `tests/sender/` (Lake target `amqp-leanin-sender-contract`). The
+  publish message builder (`AmqpLeanIn.Publish`) and the connection-string
+  parser (`AmqpLeanIn.Auth.parseConnectionString` with `ConnectionStringError`)
+  have their behavior contract under `tests/publish/` (Lake target
+  `amqp-leanin-publish-contract`). The
   freeform message model's raw section
   and header accessors (`SpecAMQP.Client.Message`) have their behavior contract
   under `tests/message/`. The handler-returned disposition, reject-with-error
@@ -258,9 +262,9 @@ The LeanIn package builds from its own
 `packages/amqp-leanin/lakefile.lean`; the root `lake build` does not include it, so the
 aggregate gate must name it explicitly. The package's default library build needs native
 inputs, so `scripts/gate.sh` runs its package block in the `leanin` shell: it builds the
-default library, `amqp-leanin-echo` and all nine loopback contract drivers (channel,
-client, auth, supervisor, service, addressing, message, disposition and sender), then
-checks each target binary and `AmqpLeanIn.olean`. `scripts/gate.sh --external-only` (also
+default library, `amqp-leanin-echo` and all ten loopback contract drivers (channel,
+client, auth, supervisor, service, addressing, message, disposition, sender and publish),
+then checks each target binary and `AmqpLeanIn.olean`. `scripts/gate.sh --external-only` (also
 in the `leanin` shell) runs the external route contract: an independent Lake project
 outside the repository requires the package by its https URL, `packages/amqp-leanin`
 subdirectory and `amqp-leanin-v0.1.0` tag in both fresh-update and consumer-manifest
