@@ -75,10 +75,14 @@ proved is the point of that track's record.
   handler-returned disposition. The addressing options on
   the client driver, supervisor and service source (`AmqpLeanIn.Client`,
   `AmqpLeanIn.Supervisor`, `AmqpLeanIn.Service.Source`) have their behavior
-  contract under `tests/addressing/`. The freeform message model's raw section
+  contract under `tests/addressing/`. The sender-only connection mode
+  (`senderOnly`, default `false` preserving both links and receiver credit) on
+  the client driver, supervisor and service source has its behavior contract
+  under `tests/sender/` (Lake target `amqp-leanin-sender-contract`). The
+  freeform message model's raw section
   and header accessors (`SpecAMQP.Client.Message`) have their behavior contract
-  under `tests/message/`. The handler-returned disposition, reject-with-error and
-  send outcome (`AmqpLeanIn.Service.Handler`, `AmqpLeanIn.Client`,
+  under `tests/message/`. The handler-returned disposition, reject-with-error
+  and send outcome (`AmqpLeanIn.Service.Handler`, `AmqpLeanIn.Client`,
   `AmqpLeanIn.Supervisor`) have their behavior contract under
   `tests/disposition/`. The Service Bus profile's PLAIN selection, the
   profile-parameterised `AmqpLeanIn.Auth` handler and the off-gate live smoke

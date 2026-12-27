@@ -37,13 +37,13 @@ inputs to this package.
 The package is not part of the root `lake build`. Its default library sets
 `precompileModules := true`, so it needs the `leanin` shell's native inputs;
 build the library, the echo executable, the channel, client,
-authentication, supervisor, service, addressing, message and disposition
-contract drivers, and the Service Bus live smoke executable from the repository
-root with:
+authentication, supervisor, service, addressing, message, disposition and
+sender contract drivers, and the Service Bus live smoke executable from the
+repository root with:
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline --no-update-lock-file .#leanin --command \
-  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-message-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-disposition-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-servicebus-smoke'
+  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-message-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-disposition-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-sender-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-servicebus-smoke'
 ```
 
 The first realisation of the flake needs the network; later shell entries and
@@ -51,8 +51,9 @@ the package build are offline. `amqp-leanin-echo`,
 `amqp-leanin-channel-contract`, `amqp-leanin-client-contract`,
 `amqp-leanin-auth-contract`, `amqp-leanin-supervisor-contract`,
 `amqp-leanin-service-contract`, `amqp-leanin-addressing-contract`,
-`amqp-leanin-message-contract`, `amqp-leanin-disposition-contract` and
-`amqp-leanin-servicebus-smoke` are non-default targets, so `lake build` alone
+`amqp-leanin-message-contract`, `amqp-leanin-disposition-contract`,
+`amqp-leanin-sender-contract` and `amqp-leanin-servicebus-smoke` are
+non-default targets, so `lake build` alone
 builds only the library. The live-broker smoke driver
 `amqp-leanin-rabbitmq-smoke` is a further non-default target built in the
 `rabbitmq-smoke` shell described under
@@ -195,9 +196,12 @@ The public surface is:
 - `Options` with `clock : LeanIn.Runtime.Clock` and optional fields `caFile :=
   none`, `timeout := none`, `stop := none`, `receiveMode := .autoSettle`,
   `epoch := 1`, `sasl := none`, `writeBatchBytes := 16384` (`0` flushes
-  every append), `receiverCreditWindow := none`, `closeNotify := false`, and
+  every append), `receiverCreditWindow := none`, `closeNotify := false`,
   the addressing fields `openHostname := none`, `senderSource := none`,
-  `senderTarget := none`, `receiverSource := none` and `receiverTarget := none`;
+  `senderTarget := none`, `receiverSource := none`, `receiverTarget := none`,
+  and the sender-only option `senderOnly := false` (true attaches only the
+  sender link `"send"`, grants no receiver credit, and detaches only the sender
+  link on close);
 - `ReceiveMode` (`.autoSettle | .deferred`), `SettlementDecision` (`.accept |
   .release | .reject | .rejectWithError condition description`), `SendOutcome`
   (`.sent | .failed (condition? : Option String) (description? : Option String) |
@@ -295,19 +299,21 @@ a settled transfer with no disposition as `unknown` without offering a
 selectable settled path.
 
 `drainReceiver` emits the receiver Flow with the AMQP `drain` flag and no new
-credit; `drain` stops sends and reports the ledger; `accounting` reports the
-ledger without stopping; `observations` reports the ordered read-only counters;
-`close` is idempotent and returns the ledger.
+credit on a default two-link connection, and is an idempotent no-op writing no
+Flow on a sender-only connection; `drain` stops sends and reports the ledger;
+`accounting` reports the ledger without stopping; `observations` reports the
+ordered read-only counters; `close` is idempotent and returns the ledger.
 
-`Options.receiverCreditWindow` selects the receiver link-credit behavior and
-defaults to `none`, which keeps the fixed grant of 8 once with no replenishment
-and a bound of 8 started deliveries. `some w` grants `w` at the peer sender
-attach, refuses a configured `w = 0` at `connect` as the typed protocol
-illegal-state limit error, bounds unsettled inbound deliveries at `w` and
-refuses a transfer beyond the window before settlement, and emits one
-replenishing receiver Flow at each settlement (sender-settled, auto-settled and
-deferred settlements each count once) with the delivery-count and remaining
-credit, until the receiver drains; a repeated or no-op settlement of an
+For a default two-link connection, `Options.receiverCreditWindow` selects the
+receiver link-credit behavior and defaults to `none`, which keeps the fixed
+grant of 8 once with no replenishment and a bound of 8 started deliveries.
+`some w` grants `w` at the peer sender attach, refuses a configured `w = 0` at
+`connect` as the typed protocol illegal-state limit error, bounds unsettled
+inbound deliveries at `w` and refuses a transfer beyond the window before
+settlement, and emits one replenishing receiver Flow at each settlement
+(sender-settled, auto-settled and deferred settlements each count once) with
+the delivery-count and remaining credit, until the receiver drains; a repeated
+or no-op settlement of an
 already-settled delivery writes no Flow. `Options.closeNotify` defaults to
 `false`, which keeps the AMQP Close byte path with no TLS shutdown; `true`
 starts a clean TLS `close_notify` after the AMQP Close is flushed and leaves
@@ -315,12 +321,24 @@ the channel and connection close to episode teardown. Both defaults preserve
 the existing client behavior contracts.
 
 The protocol shape is fixed: container id `"amqp-leanin-client"`, one session
-on channel 0 with windows `(0, 64, 64)`, sender link `"send"` and receiver link
-`"receive"`, a receiver link-credit grant of 8 once when
-`receiverCreditWindow` is `none` or the configured window `some w` replenished
-at settlement, delivery-id starting at 0
-with a big-endian 4-octet delivery-tag, AMQP 1.0 message format 0, unsettled
+on channel 0 with windows `(0, 64, 64)`, sender link `"send"`, and with the
+default `Options.senderOnly := false` receiver link `"receive"` with a receiver
+link-credit grant of 8 once when `receiverCreditWindow` is `none` or the
+configured window `some w` replenished at settlement, delivery-id starting at
+0 with a big-endian 4-octet delivery-tag, AMQP 1.0 message format 0, unsettled
 transfers, and receiver-role dispositions carrying the settlement outcome.
+
+With `Options.senderOnly := true` the connection attaches only the sender link
+`"send"`, emits no receiver link attach and no receiver credit grant,
+replenishment or drain Flow, and requires the sender link handle and
+peer-granted sender credit with the receiver link handle absent for readiness.
+An inbound peer sender attach for `"receive"` and an inbound transfer are both
+refused as typed `.protocol` errors. Close detaches only the sender link, and
+a configured `receiverCreditWindow := some 0` is still refused at `connect`.
+`receive` and `receiveDeferred` keep their existing mode checks and pending
+waits, staying pending on a healthy connection and resolving with the existing
+connection failure or close; `send` and `sendOutcome` are unchanged.
+
 When `Options.sasl` is present, the handler runs inline on the owner lane after
 the verified TLS handshake and before the driver starts its read arm or emits
 any AMQP protocol header or `open` octet; a handler failure aborts `connect`
@@ -364,14 +382,15 @@ reattachment), and on `AmqpLeanIn.Service.Source` (passed per source by
 - `receiverSource` and `receiverTarget` — the `"receive"` link's source and
   target terminus addresses.
 
-With all five at `none`, the emitted `open` and `attach` bytes are unchanged,
-the link names and order stay `"send"` then `"receive"`, and receiver
-settlement behavior is unchanged. The values are opaque wire strings supplied
-already rendered by the deployment or caller: Service Bus entity node names come
-from `BrokerProfile.renderAddress` with `Profile.ServiceBus.serviceBus` (its
-open hostname is the caller-supplied non-empty host string), RabbitMQ
-`/queues/...` and `/exchanges/...` paths come from `BrokerProfile.renderAddress`
-with `Profile.RabbitMQ.Profile`, and the RabbitMQ `vhost:<name>` value is
+With all five at `none` and the default `senderOnly := false`, the emitted
+`open` and `attach` bytes are unchanged, the link names and order stay `"send"`
+then `"receive"`, and receiver settlement behavior is unchanged. The values are
+opaque wire strings supplied already rendered by the deployment or caller:
+Service Bus entity node names come from `BrokerProfile.renderAddress` with
+`Profile.ServiceBus.serviceBus` (its open hostname is the caller-supplied
+non-empty host string), RabbitMQ `/queues/...` and `/exchanges/...` paths come
+from `BrokerProfile.renderAddress` with `Profile.RabbitMQ.Profile`, and the
+RabbitMQ `vhost:<name>` value is
 supplied raw in `openHostname`.
 
 ## Authentication
@@ -562,10 +581,11 @@ and detector-validity control recorded there.
   fields `caFile := none`, `sasl := none`, `receiveMode := .autoSettle`,
   `writeBatchBytes := 16384`, `receiverCreditWindow := none`,
   `closeNotify := false`, `openHostname := none`, `senderSource := none`,
-  `senderTarget := none`, `receiverSource := none` and `receiverTarget := none`;
-  the receiver credit window, close-notify and addressing options are passed
-  through to every connection epoch and reattachment, and no connect timeout or
-  stop control is accepted, because the supervisor owns close and recovery;
+  `senderTarget := none`, `receiverSource := none`, `receiverTarget := none`
+  and `senderOnly := false`; the receiver credit window, close-notify,
+  addressing and sender-only options are passed through to every connection
+  epoch and reattachment, and no connect timeout or stop control is accepted,
+  because the supervisor owns close and recovery;
 - `Error` (`.client AmqpLeanIn.Client.Error | .linkDetached epoch | .closed |
   .foreignDelivery`);
 - `Accounting { epoch, settled, outstanding, receivedUnsettled, linkDetached }`;
@@ -590,16 +610,21 @@ failure, and a failed public `send` while attached are terminal and start no
 retry.
 
 The logical link table is fixed and re-attached in retained order on every
-epoch: sender `"send"` then receiver `"receive"`, each as a fresh AMQP Attach
-with a null unsettled map; the supervisor performs no AMQP resume and keeps
-no unsettled-delivery map across epochs. On loss, both links are marked
-detached and the lost epoch's unsettled sent (`outstanding`) and received
-(`receivedUnsettled`) entries move to `linkDetached` with their origin epoch
-and exact delivery tag preserved. `accept`, `release`, `reject` and
-`rejectWithError` refuse a delivery from another supervisor as
-`.foreignDelivery` and a delivery whose origin epoch was lost as
-`.linkDetached epoch`, before issuing any client request or writing any wire
-octet, even when a new link reuses the same numeric delivery tag.
+epoch: sender `"send"` then receiver `"receive"` with the default
+`Options.senderOnly := false`, each as a fresh AMQP Attach with a null
+unsettled map; with `Options.senderOnly := true` the retained table holds only
+the sender link `"send"`, every epoch passes `senderOnly := true` to its client
+so no receiver link attaches, no receiver credit Flow is emitted and close
+detaches only the sender link, and the internal `Client.receiveDeferred` pump
+stays in place for transport-loss detection. The supervisor performs no AMQP
+resume and keeps no unsettled-delivery map across epochs. On loss, every
+retained link is marked detached and the lost epoch's unsettled sent
+(`outstanding`) and received (`receivedUnsettled`) entries move to
+`linkDetached` with their origin epoch and exact delivery tag preserved.
+`accept`, `release`, `reject` and `rejectWithError` refuse a delivery from
+another supervisor as `.foreignDelivery` and a delivery whose origin epoch was
+lost as `.linkDetached epoch`, before issuing any client request or writing any
+wire octet, even when a new link reuses the same numeric delivery tag.
 `linkDetached` reports whether a delivery of this supervisor belongs to a lost
 epoch. The cumulative `settled` ledger is
 idempotently merged by `(epoch, deliveryId, deliveryTag)` and reported sorted
@@ -608,7 +633,12 @@ describe only the current epoch, and `Accounting.epoch` is the current or last
 epoch. `receive` works only on an auto-settling supervisor (accepting each
 inbound delivery before handing over the `Received`) and `receiveDeferred` only
 on a deferred one; the wrong mode returns a typed `.protocol` illegal-state
-error. `send` waits for the next attachment while reconnecting; a send already
+error. On a sender-only supervisor no receiver link exists, so a
+correctly-modelled `receive` or `receiveDeferred` queues a pending waiter that
+stays pending across reconnects and resolves only with the existing terminal
+failure or close. `send` and `sendOutcome` are unchanged and
+resolve on a replacement epoch without receiver attach or credit; `send` waits
+for the next attachment while reconnecting; a send already
 accepted on a lost epoch is not replayed. `sendOutcome` follows the same send
 path and resolves its classified `SendOutcome`: a message still queued unsent
 waits for the next attachment and is sent on the new epoch, a transfer already
@@ -623,7 +653,9 @@ Flow. When the connection is lost or reattaching it retains the drain intent
 and issues the client `drainReceiver` immediately after the replacement
 attaches and before pumping replacement deliveries, so the replacement
 session's initial Flow is followed by one drain Flow with `drain=true` and no
-new credit, and later settlements emit no replenishing Flow. `close` cancels
+new credit, and later settlements emit no replenishing Flow; on a sender-only
+supervisor the delegated `drainReceiver` is an idempotent no-op writing no Flow
+and the retained intent remains harmless. `close` cancels
 any pending retry timer, closes the current client, resolves pending operations
 with `.closed`, returns the cumulative `Accounting` or the retained `.client`
 failure, and is idempotent; after close, `accounting`, `linkDetached` and every
@@ -712,9 +744,11 @@ the host that serves a configured list of sources:
 - `Source` with `name : String`, `host : String`, `port : UInt16`,
   `clock : LeanIn.Runtime.HarnessClock`, `handler : Handler`,
   `prepare : AmqpLeanIn.Supervisor.Supervisor → LeanIn.Task.EAsync
-  AmqpLeanIn.Client.Error Unit := fun _ => pure ()`, and per-source addressing
+  AmqpLeanIn.Client.Error Unit := fun _ => pure ()`, per-source addressing
   fields `openHostname := none`, `senderSource := none`, `senderTarget := none`,
-  `receiverSource := none` and `receiverTarget := none`; `prepare` runs once on
+  `receiverSource := none` and `receiverTarget := none`, and `senderOnly :=
+  false` (`true` connects the source's supervisor sender-only with no receiver
+  link attach and no receiver credit Flow); `prepare` runs once on
   the source's owner lane with the connected supervisor handle before the source
   serves;
 - `Options` with `caFile : Option System.FilePath := none`, `concurrency : Nat
@@ -747,16 +781,23 @@ immediately, and close returns an empty ledger. `start` owns one dedicated OS
 thread per source, running a one-worker executor whose owner lane runs
 `AmqpLeanIn.Supervisor.connect` with the source's `HarnessClock`, deferred
 receive, receiver credit window `some 1`, `closeNotify := true`,
-`writeBatchBytes := 16384` and the source's addressing fields. Every supervisor
+`writeBatchBytes := 16384`, the source's addressing fields and
+`senderOnly := source.senderOnly`. Every supervisor
 operation for a source runs on that source's owner lane; host operations reach
 a source only through its command mailbox and resolve replies with the caller's
-captured resume push.
+captured resume push. A source with `senderOnly := true` connects sender-only:
+no receiver link attaches and no receiver credit Flow is emitted; the source
+pump's pending `Supervisor.receiveDeferred` waits without deliveries and the
+source stays serving, `Host.accounting` reports its empty row, `Host.drain`
+posts the supervisor's `drainReceiver` no-op and completes `.settled`, and
+`Host.close` completes and returns the rows.
 
 The host owns one dedicated handler-pool OS thread with an executor of
 `Options.concurrency` workers, one `WorkerBinding.forWorker` per worker and a
-capacity-one `StreamJobOwner` mailbox per worker. Inbound deliveries are
-received deferred with the window-one credit, so a link has at most one
-unsettled delivery in flight; a delivery is admitted only after reserving one
+capacity-one `StreamJobOwner` mailbox per worker. For a default source,
+inbound deliveries are received deferred with the window-one credit, so a link
+has at most one unsettled delivery in flight; a sender-only source admits no
+inbound deliveries; a delivery is admitted only after reserving one
 of the host-wide `Options.concurrency` admission slots, and the worker runs
 the handler inline on its carrier and resolves a per-job reply join with the
 source's captured push. The source owner applies the outcome in order on its
@@ -783,8 +824,9 @@ the drain wait, posts the owner-lane close command to every source, joins the
 source threads, seals the handler mailboxes, stops the handler executor and
 joins its carriers, then reports the final accounting rows or the first typed
 source error. Each source close runs `Supervisor.close`, `Client.close` and the
-driver close state machine, which detaches links, ends the session, writes and
-flushes the AMQP Close, then starts and drains this side's TLS
+driver close state machine, which detaches its attached links (the sender link
+only on a sender-only source), ends the session, writes and flushes the AMQP
+Close, then starts and drains this side's TLS
 `close_notify`; the channel and connection close follows in episode teardown.
 The peer therefore observes `CLOSE_RECEIVED` followed by a clean TLS end of
 stream in immediate order under a harness liveness bound. A repeated close
@@ -793,11 +835,14 @@ returns the stored result; after close, `accounting` and `drain` return
 
 Limits of the service host: there is no AMQP resume or unsettled-delivery map
 and no redelivery of a lost-epoch delivery; settlement of such a delivery is
-refused by the supervisor. The handler chooses the delivery disposition
-(`accept`, `release`, or `reject(condition, description)`) and the library
-holds no failure policy; a handler fault, worker mailbox refusal or lost worker
-releases the delivery or leaves it unsettled (link-detached) when release is
-refused or the epoch is lost, never accepting and never auto-rejecting it.
+refused by the supervisor. A sender-only source has no receiver link or credit,
+admits no inbound deliveries, waits on its pending receive without deliveries,
+and reports an empty accounting row while drain and close still complete. The
+handler chooses the delivery disposition (`accept`, `release`, or
+`reject(condition, description)`) and the library holds no failure policy; a
+handler fault, worker mailbox refusal or lost worker releases the delivery or
+leaves it unsettled (link-detached) when release is refused or the epoch is
+lost, never accepting and never auto-rejecting it.
 There is no condition-vocabulary validation, workflow envelope, settle-intent
 mapping, attempts convention, retry/dead-letter policy, or reporting layer in
 the library, and no handler transaction grouping, CBS re-authentication, or
@@ -1047,7 +1092,8 @@ contracts under `tests/service/`, the rejected-error, send-outcome and
 handler-disposition contracts are under `tests/disposition/`, the addressing
 mechanism has its behavior contracts under `tests/addressing/`, the freeform
 message model and its raw accessors have their behavior contracts under
-`tests/message/`, and the off-gate Service Bus live smoke evidence lives under
+`tests/message/`, the sender-only connection contracts are under
+`tests/sender/`, and the off-gate Service Bus live smoke evidence lives under
 `tests/servicebus/`.
 
 Limits of the authentication layer: `SaslHandler` carries only `Channel`, so
@@ -1064,6 +1110,68 @@ single-direction pump applies, so a write that requires peer input surfaces
 `.transport .writeNeedsRead`. The key text is carried undecoded as UTF-8. No
 live broker is part of these loopback contracts; the off-gate Service Bus
 smoke is documented under `tests/servicebus/`.
+
+## Sender behavior contracts
+
+`tests/sender/sender-contract.md` states the sender-only behavior contracts
+SE1–SE3, driven through the public `AmqpLeanIn.Client`,
+`AmqpLeanIn.Supervisor`, `AmqpLeanIn.Service` and `AmqpLeanIn.Host`
+boundaries by the compiled `SenderDriver.lean` caller (Lake target
+`amqp-leanin-sender-contract`, root module `SenderDriver`) and the independent
+Python standard-library loopback TLS peer `peer.py`, reading fixed
+certificates read-only from `tests/channel/fixtures/` and the AMQP value and
+frame codec read-only from `tests/client/peer.py`. Build the contract driver
+and run one scenario from `packages/amqp-leanin/tests/sender`, since `peer.py`
+and the fixture paths are relative to that directory:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline \
+  --no-update-lock-file .#leanin --command bash -euc '
+cd packages/amqp-leanin
+LAKE_NO_CACHE=1 lake build
+LAKE_NO_CACHE=1 lake build amqp-leanin-sender-contract
+cd tests/sender
+env -u LD_LIBRARY_PATH -u AMQP_LEANIN_POLICY_NAME -u AMQP_LEANIN_POLICY_KEY \
+  ../../../../lean/.lake/amqp-leanin/build/bin/amqp-leanin-sender-contract SE2
+'
+```
+
+Use another `SE1`–`SE3` identifier for the other scenarios. `SE1` sets the
+synthetic policy variables `AMQP_LEANIN_POLICY_NAME=B6-SYNTHETIC` and
+`AMQP_LEANIN_POLICY_KEY=B6-SYNTHETIC-KEY`; `SE2` and `SE3` run with both
+unset, as shown in `sender-contract.md`. Exit status 0 means the scenario's
+assertion holds (`<ID>: pass`), 1 means its own assertion failed, and 2 means a
+setup failure that never reached the assertion. The scenarios cover: SE1, a
+sender-only Service Bus-profile client connection (`senderOnly := true`, SASL
+PLAIN with the Service Bus profile handler, non-empty `open` hostname and
+sender target entity node name) publishing a message with string `message-id`,
+symbol `content-type` `application/json`, primitive application-properties and
+one UTF-8 `data` body via `sendOutcome` resolving `.sent`, with no receiver
+link attach and no client receiver credit Flow, beside a same-run default
+`Options` control connection that attaches both links and grants the default
+receiver credit; SE2, a sender-only supervisor reconnecting on a replacement
+epoch after a peer drop and resolving `sendOutcome` `.sent` without receiver
+attach or credit, beside a default `Options` control; and SE3, a host with a
+default and a `senderOnly := true` source paired by configured open hostname,
+where the sender-only source emits no receiver attach or credit and
+`Host.accounting` reports the source rows, `Host.drain` completes `.settled`,
+and `Host.close` completes and returns the rows. Every scenario is recorded in
+`sender-contract.md` as new surface at base
+`314c92c662ae417261168dbf04cfe7fb7efc0932`, with the base observation
+(absence evidence, equivalent-exposure check and detector-validity control)
+recorded there.
+
+Limits of the sender-only mode: the contracts are loopback TLS contracts only
+and include no live broker or Service Bus namespace; provider policy and
+routing stay outside `SpecAMQP` and the adapter, and the sender-only mode adds
+no sender settle-mode option, AMQP resume, transaction or CBS support, message
+builder or connection-string parser. The sender-only connection still refuses
+a configured `receiverCreditWindow := some 0` at `connect`. A public `receive`
+or `receiveDeferred` on a sender-only client stays pending while healthy and
+resolves only with an existing connection failure or close; on a sender-only
+supervisor it stays pending across reconnects and resolves only with an
+existing terminal failure or close. `drainReceiver` is an idempotent no-op
+writing no Flow.
 
 ## RabbitMQ live smoke
 

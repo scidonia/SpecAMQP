@@ -10,17 +10,22 @@ vocabulary types, and declares the opaque handle and operations a caller uses.
 * `Client` is an opaque connected client handle.
 * `Options` carries the TLS, clock, connect-budget, receive-mode, epoch, SASL, and
   batch-threshold settings, the additive receiver credit window
-  (`receiverCreditWindow : Option Nat := none`) and clean TLS close option
-  (`closeNotify : Bool := false`), and the optional addressing fields
+  (`receiverCreditWindow : Option Nat := none`), the clean TLS close option
+  (`closeNotify : Bool := false`), the sender-only option
+  (`senderOnly : Bool := false`), and the optional addressing fields
   (`openHostname`, `senderSource`, `senderTarget`, `receiverSource`, and
   `receiverTarget`, each `Option String := none`) whose configured strings are emitted
   verbatim at the AMQP `open` hostname and the link `source`/`target` terminus fields.
-  With the defaults, the receiver link grants a fixed credit of 8 once, close writes
-  only the AMQP Close, and the open and attach bytes carry no hostname or terminus
-  address; a configured positive window grants that credit initially, bounds unsettled
-  inbound deliveries by it, replenishes one credit at each settlement, and
-  `closeNotify := true` starts a clean TLS `close_notify` after the AMQP Close is
-  flushed. A zero window is refused at `connect` before any AMQP octet.
+  With the defaults, both links attach, the receiver link grants a fixed credit of 8
+  once, close writes only the AMQP Close and detaches both links sender then receiver,
+  and the open and attach bytes carry no hostname or terminus address; a configured
+  positive window grants that credit initially, bounds unsettled inbound deliveries by
+  it, replenishes one credit at each settlement, and `closeNotify := true` starts a
+  clean TLS `close_notify` after the AMQP Close is flushed. A zero window is refused at
+  `connect` before any AMQP octet. With `senderOnly := true` the connection attaches
+  only the sender link, grants no receiver credit or Flow, refuses a peer sender attach
+  for the receiver link, detaches only the sender link on close, and treats
+  `drainReceiver` as an idempotent no-op; `send` and `sendOutcome` are unchanged.
 * `Error` is a typed failure: `transport` carries the channel's own error, `closed` is
   the terminal client state, `authentication` names a SASL failure, `config` reports an
   environment policy failure, and `protocol` carries an engine or inbound-path refusal.
@@ -69,11 +74,15 @@ def sendOutcome (client : Client) (message : Message) :
   submitSendOutcome (client ClientKey.key).control message
 
 /-- Wait for one message the peer delivered on the client's receiver link, on an
-auto-settling client. -/
+auto-settling client. On a sender-only client no receiver link exists, so the wait
+stays pending while the connection is healthy and resolves with the existing
+connection failure or close. -/
 def receive (client : Client) : LeanIn.Task.EAsync Error Received :=
   submitReceive (client ClientKey.key).control
 
-/-- Wait for one unsettled delivery on a deferred-mode client. -/
+/-- Wait for one unsettled delivery on a deferred-mode client. On a sender-only client
+no receiver link exists, so the wait stays pending while the connection is healthy and
+resolves with the existing connection failure or close. -/
 def receiveDeferred (client : Client) : LeanIn.Task.EAsync Error Delivery :=
   submitReceiveDeferred (client ClientKey.key).control
 
@@ -95,7 +104,8 @@ def rejectWithError (client : Client) (delivery : Delivery)
   submitSettlement (client ClientKey.key).control delivery
     (.rejectWithError condition description)
 
-/-- Emit the receiver Flow with the AMQP `drain` flag and no new link credit. -/
+/-- Emit the receiver Flow with the AMQP `drain` flag and no new link credit; on a
+sender-only client it is an idempotent no-op that writes no Flow. -/
 def drainReceiver (client : Client) : LeanIn.Task.EAsync Error Unit :=
   submitDrainReceiver (client ClientKey.key).control
 
