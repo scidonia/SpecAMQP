@@ -542,6 +542,28 @@ vectors.
           "to": "AmqpLeanIn provides a public publish message builder that produces the freeform Message for a publish-only message (string message-id, symbol content-type application/json, optional string and ulong application-properties, one UTF-8 Data body) and a connection-string parser that yields Auth.Credentials from SharedAccessKeyName and SharedAccessKey, accepting Endpoint=sb://<namespace>.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=... and tolerating an optional EntityPath=... segment; it refuses only genuinely incomplete or unsupported authentication (for example a missing or empty key name or key) and withholds the key and the full connection string from renderings and errors. Both are exercised by a loopback contract and pure tests and leave the existing Message and Auth surfaces unchanged."
         }
       ]
+    },
+    {
+      "revision": 11,
+      "source": "#steering",
+      "reason": "B7 verified Shape A: Lake 4.35 rebases a committed leanin-core path entry under an external dependency's directory and LeanIn v0.34.1 hardcodes its sibling core build dir, so the package requires leanin, sc_tls and specamqp (subdir lean) directly by git revision and resolves leanin-core from the pinned LeanIn checkout (in-repo via the closure-derived package-overrides.json, externally via LeanIn's own manifest); the external route contract verifies the https+subDir+tag stanza via local Git transport in fresh-update and committed-manifest build-only modes.",
+      "changes": [
+        {
+          "item": "B7",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "packages/amqp-leanin/lakefile.lean requires leanin, leanin-core, sc_tls and specamqp from pinned git revisions with no relative path into lean/.lake, and the in-repository package build and loopback contracts still pass offline in the pinned shell; the aggregate gate passes",
+            "the flake pins LeanIn v0.34.1, sc_tls v0.9.0 and Lean 4.35.0, the package README, root README.md and AGENTS.md record the pins, and tests/contracts/s0_lean_environment.sh checks the materialized pin",
+            "an external Lake project outside the repository requires the package by git URL, subdirectory and revision, builds it, and runs the sender loopback contract green; the accepted revision is tagged amqp-leanin-v0.1.0 with release notes stating the exact Lake require stanza (git URL, subDir packages/amqp-leanin, rev or tag) for an external project's lakefile"
+          ],
+          "to": [
+            "packages/amqp-leanin/lakefile.lean requires leanin, sc_tls and specamqp (subDir lean) from pinned git revisions, with mathlib and its eight inherited dependencies pinned in the manifest, and resolves leanin-core from the pinned LeanIn v0.34.1 sibling checkout (in-repo via the closure-derived .lake/package-overrides.json, externally via LeanIn's own manifest path entry), with no relative path into ../../lean/.lake; the in-repository package build and loopback contracts pass offline in the pinned shell and the aggregate gate passes",
+            "the flake pins LeanIn v0.34.1, sc_tls v0.9.0 and Lean 4.35.0, the package README, root README.md and AGENTS.md record the pins, and tests/contracts/s0_lean_environment.sh checks the materialized pin",
+            "an external Lake project outside the repository requires the package by its https URL, packages/amqp-leanin subdirectory and amqp-leanin-v0.1.0 tag through local Git transport with the pinned dependency closure pre-seeded, builds it in a fresh lake update plus build mode and a clean committed-manifest lake build-only mode, and runs the sender loopback contract green; the accepted revision is tagged amqp-leanin-v0.1.0 with release notes stating the exact Lake require stanza (git URL, subDir packages/amqp-leanin, rev or tag) for an external project's lakefile"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/publish-support",
@@ -1570,9 +1592,9 @@ vectors.
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
-        "packages/amqp-leanin/lakefile.lean requires leanin, leanin-core, sc_tls and specamqp from pinned git revisions with no relative path into lean/.lake, and the in-repository package build and loopback contracts still pass offline in the pinned shell; the aggregate gate passes",
+        "packages/amqp-leanin/lakefile.lean requires leanin, sc_tls and specamqp (subDir lean) from pinned git revisions, with mathlib and its eight inherited dependencies pinned in the manifest, and resolves leanin-core from the pinned LeanIn v0.34.1 sibling checkout (in-repo via the closure-derived .lake/package-overrides.json, externally via LeanIn's own manifest path entry), with no relative path into ../../lean/.lake; the in-repository package build and loopback contracts pass offline in the pinned shell and the aggregate gate passes",
         "the flake pins LeanIn v0.34.1, sc_tls v0.9.0 and Lean 4.35.0, the package README, root README.md and AGENTS.md record the pins, and tests/contracts/s0_lean_environment.sh checks the materialized pin",
-        "an external Lake project outside the repository requires the package by git URL, subdirectory and revision, builds it, and runs the sender loopback contract green; the accepted revision is tagged amqp-leanin-v0.1.0 with release notes stating the exact Lake require stanza (git URL, subDir packages/amqp-leanin, rev or tag) for an external project's lakefile"
+        "an external Lake project outside the repository requires the package by its https URL, packages/amqp-leanin subdirectory and amqp-leanin-v0.1.0 tag through local Git transport with the pinned dependency closure pre-seeded, builds it in a fresh lake update plus build mode and a clean committed-manifest lake build-only mode, and runs the sender loopback contract green; the accepted revision is tagged amqp-leanin-v0.1.0 with release notes stating the exact Lake require stanza (git URL, subDir packages/amqp-leanin, rev or tag) for an external project's lakefile"
       ],
       "commit": "leanin: package the adapter as a pinned dependency",
       "branch": "wi/b7-packaging"
