@@ -10,21 +10,67 @@ under `lean/Client/`; this package is the runtime boundary beneath it.
 | component | pin |
 |---|---|
 | Lean | `leanprover/lean4:v4.35.0` (`lean-toolchain`) |
-| LeanIn | `scidonia/leanin` `v0.34.0`, commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` |
+| LeanIn | `scidonia/leanin` `v0.34.1`, commit `8fd028ee28d00368e40c2fcfad1c31258f4ef099` |
 | sc_tls | `scidonia/sc-tls-lean` `v0.9.0`, commit `d6496a88f9a08288b9fb418a40144095175deb86` |
 
-The root `flake.lock` records the upstream LeanIn and sc_tls revisions and their
-content hashes, and the root flake materialises those sources. The `leanin`
-shell copies them to the gitignored `lean/.lake/amqp-leanin/packages`, where
-`LeanIn/` carries its sibling `leanin-core` package at
-`LeanIn/leanin-core/` and `sc_tls/` holds the OpenSSL session bridge. The
-package's `lake-manifest.json` records `leanin`, `«leanin-core»`, `tls`, and
-`specamqp` as path dependencies pointing at those trees and the repository's
-`lean/` package, keeping the inherited mathlib closure entries, so a build
-resolves every dependency locally instead of fetching a Git revision. LeanIn
-0.34 declares only its sibling `leanin-core`; it declares no `sc_tls`
-requirement, so `tls` is a direct requirement of this package. Build results
-are written to `lean/.lake/amqp-leanin/build`.
+The package's `lakefile.lean` declares every direct dependency as a pinned Git
+requirement with a full 40-hex commit revision and no relative path into
+`lean/.lake`:
+
+- `leanin` — LeanIn v0.34.1 from `https://github.com/scidonia/leanin` at
+  `8fd028ee28d00368e40c2fcfad1c31258f4ef099`;
+- `tls` — sc_tls v0.9.0 from `https://github.com/scidonia/sc-tls-lean` at
+  `d6496a88f9a08288b9fb418a40144095175deb86` (LeanIn v0.34.1 declares no
+  `sc_tls` requirement, so `tls` is a direct requirement of this package);
+- `specamqp` — this repository's root `lean/` package from
+  `https://github.com/scidonia/specamqp` at
+  `314c92c662ae417261168dbf04cfe7fb7efc0932`, with `subDir lean`;
+- `mathlib` — from `https://github.com/leanprover-community/mathlib4` at
+  `56a005855ea17e0b0958f73ec801ae140b0a1679`, required last so its manifest
+  entry wins over an external project's transitive requirements.
+
+The committed `packages/amqp-leanin/lake-manifest.json` records 12 Git entries
+with exact full-SHA revisions — those four direct requirements plus mathlib's
+eight inherited dependencies `plausible`, `LeanSearchClient`, `importGraph`,
+`proofwidgets`, `aesop`, `Qq`, `batteries` and `Cli` — and
+`packagesDir: .lake/packages`. It contains no relative path into `lean/.lake`
+or `../../lean` and no `«leanin-core»` entry.
+
+`«leanin-core»` is pinned through LeanIn v0.34.1 itself, not as a direct Git
+requirement: it is LeanIn's sibling path package, the `leanin/leanin-core/`
+directory inside the pinned LeanIn v0.34.1 checkout. LeanIn declares it by its
+own relative path requirement (`require «leanin-core» from "leanin-core"`) and
+its committed manifest carries that path entry (`dir: "leanin-core"`). A direct
+`leanin-core` Git requirement is omitted because LeanIn v0.34.1 hardcodes its
+sibling core build directory as `__dir__/leanin-core/.lake/build`
+(`lakefile.lean:34,50,54`), so a separate top-level Git package would
+materialise `leanin-core` outside the LeanIn checkout and break the
+`LeanIn:shared` link. A committed `«leanin-core»` path entry in this package's
+manifest is also omitted: external Lake rebases a dependency's manifest path
+entry by that dependency's package directory when it inherits the entry, so it
+would resolve outside the materialised LeanIn checkout. External consumers
+therefore receive `dir: ".lake/packages/leanin/leanin-core"` from LeanIn's own
+manifest, rebased once into the leanin checkout.
+
+The pinned shell materialises the offline closure from the 12 repaired Git
+dependency repositories: `flake.nix` pins each upstream source as a `fetchgit`
+fixed-output derivation by content hash, and the flake's `leanin` and `sc_tls`
+inputs (with their upstream revisions in `flake.lock`) record the same pins, so
+no network is needed after realisation. The shell stages a writable copy of the
+12 repositories under the gitignored `packages/amqp-leanin/.lake/packages`
+(named by `SPECAMQP_LEANIN_PACKAGES`) with a marker keyed on the closure store
+path, and installs the closure-derived
+`packages/amqp-leanin/.lake/package-overrides.json` path override so an
+in-repository offline `lake build` resolves `«leanin-core»` from
+`.lake/packages/leanin/leanin-core` without `lake update`. External consumers
+receive the same path entry from LeanIn's own committed manifest; this
+package's own manifest omits it.
+
+Build results are written to `packages/amqp-leanin/.lake/build`. The pinned
+shell keeps the compatibility symlink `lean/.lake/amqp-leanin/build` ->
+`../../../packages/amqp-leanin/.lake/build`, so the binary path examples in the
+contract documents below, which name `lean/.lake/amqp-leanin/build/bin/...`,
+resolve to the same binaries.
 
 The `leanin` shell is the pinned `spec` shell plus libuv and OpenSSL
 development and runtime inputs, which the LeanIn runtime and the sc_tls C
@@ -36,14 +82,14 @@ inputs to this package.
 
 The package is not part of the root `lake build`. Its default library sets
 `precompileModules := true`, so it needs the `leanin` shell's native inputs;
-build the library, the echo executable, the channel, client,
-authentication, supervisor, service, addressing, message, disposition and
-sender contract drivers, and the Service Bus live smoke executable from the
+build the library, the echo executable, and the nine loopback contract drivers
+(channel, client, authentication, supervisor, service, addressing, message,
+disposition and sender — ten executables with `amqp-leanin-echo`) from the
 repository root with:
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline --no-update-lock-file .#leanin --command \
-  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-message-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-disposition-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-sender-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-servicebus-smoke'
+  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-message-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-disposition-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-sender-contract'
 ```
 
 The first realisation of the flake needs the network; later shell entries and
@@ -51,18 +97,35 @@ the package build are offline. `amqp-leanin-echo`,
 `amqp-leanin-channel-contract`, `amqp-leanin-client-contract`,
 `amqp-leanin-auth-contract`, `amqp-leanin-supervisor-contract`,
 `amqp-leanin-service-contract`, `amqp-leanin-addressing-contract`,
-`amqp-leanin-message-contract`, `amqp-leanin-disposition-contract`,
-`amqp-leanin-sender-contract` and `amqp-leanin-servicebus-smoke` are
-non-default targets, so `lake build` alone
-builds only the library. The live-broker smoke driver
-`amqp-leanin-rabbitmq-smoke` is a further non-default target built in the
-`rabbitmq-smoke` shell described under
-[RabbitMQ live smoke](#rabbitmq-live-smoke); the Service Bus smoke driver
-`amqp-leanin-servicebus-smoke` is built in the `leanin` shell and run by its
-script as described under
-[Service Bus live smoke](#service-bus-live-smoke). Lake 4.35
-keeps a compiled configuration cache in the package's own `.lake/config`, which
-is not configurable; it is transient build state.
+`amqp-leanin-message-contract`, `amqp-leanin-disposition-contract` and
+`amqp-leanin-sender-contract` are non-default targets, so `lake build` alone
+builds only the library. The aggregate gate `scripts/gate.sh` runs this package
+block offline in the `leanin` shell: it builds the default library,
+`amqp-leanin-echo` and all nine loopback contract drivers, then checks that each
+target binary exists under `packages/amqp-leanin/.lake/build/bin` and that the
+compiled library artifact `AmqpLeanIn.olean` was produced.
+`scripts/gate.sh --external-only` (also run in the `leanin` shell) runs the
+external route contract described in the release notes section below: an
+independent Lake project outside the repository requires the package by its
+https URL,
+`packages/amqp-leanin` subdirectory and `amqp-leanin-v0.1.0` tag in both a fresh
+`lake update` + build mode and a clean consumer-manifest `lake build`-only
+mode, and runs the sender loopback contract SE1–SE3. The Service Bus smoke
+driver `amqp-leanin-servicebus-smoke` is not built by the gate; it remains a
+separate target built in the `leanin` shell, with a script described under
+[Service Bus live smoke](#service-bus-live-smoke):
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline \
+  --no-update-lock-file .#leanin --command \
+  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-servicebus-smoke'
+```
+
+The live-broker smoke driver `amqp-leanin-rabbitmq-smoke` is a further
+non-default target built in the `rabbitmq-smoke` shell described under
+[RabbitMQ live smoke](#rabbitmq-live-smoke). Lake 4.35 keeps a compiled
+configuration cache in the package's own `.lake/config`, which is not
+configurable; it is transient build state.
 
 ## API surface
 
@@ -82,7 +145,7 @@ configured source on its own owner-lane supervisor with bounded handler
 admission on worker carriers.
 
 `AmqpLeanIn.lean` is the package's root module and the echo smoke. It drives
-LeanIn 0.34's owner-lane transport: a dedicated listener thread serves one
+LeanIn v0.34.1's owner-lane transport: a dedicated listener thread serves one
 loopback connection with `Runtime.serveGroupCarriers` and echoes
 length-prefixed frames on the connection's `PinnedConn`; a client episode on
 `Runtime.connectPinned` sends one framed payload containing every byte value
@@ -1253,3 +1316,40 @@ This package, the client driver, the authentication layer, the connection
 supervisor and the service host are unproved IO code, separate from the root
 `lake build`, and not part of the specification or covered by the endpoint
 conformance proof.
+
+## Release notes — `amqp-leanin-v0.1.0`
+
+The tag `amqp-leanin-v0.1.0` carries these release notes and the exact Lake
+require stanza an external project pastes into its own `lakefile.lean`:
+
+```lean
+require «amqp-leanin» from git "https://github.com/scidonia/specamqp" @ "amqp-leanin-v0.1.0" / "packages/amqp-leanin"
+```
+
+The Git URL is `https://github.com/scidonia/specamqp` with
+`subDir packages/amqp-leanin` and revision tag `amqp-leanin-v0.1.0`. The package is
+pinned on LeanIn v0.34.1 (commit
+`8fd028ee28d00368e40c2fcfad1c31258f4ef099`), sc_tls v0.9.0 (commit
+`d6496a88f9a08288b9fb418a40144095175deb86`) and Lean 4.35.0
+(`leanprover/lean4:v4.35.0`). Its committed `lake-manifest.json` records the 12
+pinned Git entries with full revisions and `packagesDir: .lake/packages` and
+omits the `«leanin-core»` path entry, so an external project receives
+`dir: ".lake/packages/leanin/leanin-core"` from LeanIn's own manifest and
+resolves `«leanin-core»` inside the pinned LeanIn checkout; the dependency and
+offline-closure details are recorded under [Pins](#pins) above.
+
+The tag is created by the tagger on acceptance, not by this branch. Its
+proposed annotated tag message is:
+
+```text
+amqp-leanin-v0.1.0
+
+Packaged amqp-leanin Lake dependency on LeanIn v0.34.1, sc_tls v0.9.0
+and Lean 4.35.0.
+
+External Lake require stanza:
+
+  require «amqp-leanin» from git "https://github.com/scidonia/specamqp" @ "amqp-leanin-v0.1.0" / "packages/amqp-leanin"
+
+Release notes and the pinned revisions are in packages/amqp-leanin/README.md.
+```

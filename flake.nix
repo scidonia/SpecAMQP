@@ -58,13 +58,13 @@
       flake = false;
     };
 
-    # The LeanIn runtime package v0.34.0 and the sc_tls session bridge v0.9.0
-    # (the package requires both directly; LeanIn 0.34 declares only its
-    # sibling leanin-core). These are the upstream release commits;
-    # `flake.lock` records them, and the shells materialise the trees so the
+    # The LeanIn runtime package v0.34.1 and the sc_tls session bridge v0.9.0
+    # (the package requires both directly; LeanIn declares only its sibling
+    # leanin-core). These are the upstream release commits; `flake.lock`
+    # records them, and the shells materialise the pinned Git closure so the
     # package builds offline.
     leanin = {
-      url = "github:scidonia/leanin/49e73fd50da0d53ab2f9dbf07b659b24ef84397d";
+      url = "github:scidonia/leanin/8fd028ee28d00368e40c2fcfad1c31258f4ef099";
       flake = false;
     };
     sc_tls = {
@@ -255,24 +255,337 @@
         '';
       };
 
+      # The `amqp-leanin` package resolves every dependency as a pinned Git
+      # requirement. Lake's offline fast path accepts an existing repository
+      # when its HEAD equals the manifest revision, its origin URL equals the
+      # manifest URL, and `git diff --exit-code HEAD` is clean, and it writes
+      # the origin only when it differs, so the repositories must already carry
+      # the right metadata. Each upstream repository is fetched with `fetchgit`
+      # retaining `.git`, then repaired into a standalone repository with that
+      # origin URL, an index built from HEAD, and a local pin ref.
+      #
+      # The closure holds one directory per pinned dependency repository
+      # `dirName`: 12 directories (`leanin`, `tls`, `specamqp`, `mathlib` and
+      # mathlib's eight inherited dependencies). `«leanin-core»` is not a
+      # direct Git requirement of the package: LeanIn's sibling `leanin-core/`
+      # source tree lives inside the pinned `leanin` checkout at v0.34.1, so no
+      # separate top-level `leanin-core` directory is materialised. The
+      # committed package manifest omits the `«leanin-core»` path entry;
+      # external consumers resolve it from LeanIn's own manifest path entry,
+      # while the closure carries a `package-overrides.json` outside the 12
+      # repository directories derived from the pinned `leanin` checkout's
+      # committed manifest, and the shells copy it to the package-local
+      # `.lake/package-overrides.json` path entry for in-repository builds
+      # without `lake update`. The closure is a read-only store path; the
+      # shells stage a writable copy because Lake compiles dependency modules
+      # into each package's own `.lake/build`.
+      leaninDependencySources = {
+        leanin = pkgs.fetchgit {
+          url = "https://github.com/scidonia/leanin";
+          rev = "8fd028ee28d00368e40c2fcfad1c31258f4ef099";
+          leaveDotGit = true;
+          deepClone = false;
+          fetchSubmodules = false;
+          hash = "sha256-VhBcv4Vefsj/Yp3kkR9IApXgGHydefFU+5kMinbjT+c=";
+        };
+        scTls = pkgs.fetchgit {
+          url = "https://github.com/scidonia/sc-tls-lean";
+          rev = "d6496a88f9a08288b9fb418a40144095175deb86";
+          leaveDotGit = true;
+          deepClone = false;
+          fetchSubmodules = false;
+          hash = "sha256-30Z9cBO7Zu9rED4hFNIXaZymF3wq2MsSxZo2kXPPXd8=";
+        };
+        specamqp = pkgs.fetchgit {
+          url = "https://github.com/scidonia/specamqp";
+          rev = "314c92c662ae417261168dbf04cfe7fb7efc0932";
+          leaveDotGit = true;
+          deepClone = false;
+          fetchSubmodules = false;
+          hash = "sha256-Ef+zXAGfs5C5jwjsFWdJ6mx3IWjpzWEq6owwBZFjUg4=";
+        };
+        mathlib = pkgs.fetchgit {
+          url = "https://github.com/leanprover-community/mathlib4";
+          rev = "56a005855ea17e0b0958f73ec801ae140b0a1679";
+          leaveDotGit = true;
+          deepClone = false;
+          fetchSubmodules = false;
+          hash = "sha256-VI/9uU+2R3TRcL8TRYoPtdLY8SbDzf+HLuMadSf63Rc=";
+        };
+        plausible = pkgs.fetchgit {
+          url = "https://github.com/leanprover-community/plausible";
+          rev = "dfa4f38190d07c37e315953e08b90fe2d95b3c24";
+          leaveDotGit = true;
+          deepClone = false;
+          fetchSubmodules = false;
+          hash = "sha256-Snq3lmQa2wWLbRw6TE4Cvf9g3S0TEgFeiYTWkWI2YwA=";
+        };
+        leanSearchClient = pkgs.fetchgit {
+          url = "https://github.com/leanprover-community/LeanSearchClient";
+          rev = "d6b4c7be5be75ec4917c873ac50c756dc1436372";
+          leaveDotGit = true;
+          deepClone = false;
+          fetchSubmodules = false;
+          hash = "sha256-oY5OugxrJ2mQQjP9NDrp9TPRo1jHK0PudoCiYZ1uSbI=";
+        };
+        importGraph = pkgs.fetchgit {
+          url = "https://github.com/leanprover-community/import-graph";
+          rev = "a41f0e9a4dea23188ea9cc1c41ac9f8bbafe0b93";
+          leaveDotGit = true;
+          deepClone = false;
+          fetchSubmodules = false;
+          hash = "sha256-DvbdapcyKICcYmd65PpLWnl/E4c5NgTmqKRP5U4snIU=";
+        };
+        proofwidgets = pkgs.fetchgit {
+          url = "https://github.com/leanprover-community/ProofWidgets4";
+          rev = "df72b022e558978a1c50264cfc4d7fec86fa8e04";
+          leaveDotGit = true;
+          deepClone = false;
+          fetchSubmodules = false;
+          hash = "sha256-z2oJNtpeDVGqRVwxWwAuo3QA0vAT+I6/BuqOulh3+50=";
+        };
+        aesop = pkgs.fetchgit {
+          url = "https://github.com/leanprover-community/aesop";
+          rev = "4a174c490d8707121c4a9290800489f105d85e07";
+          leaveDotGit = true;
+          deepClone = false;
+          fetchSubmodules = false;
+          hash = "sha256-7bmgvZeYjc0MhBUtorPDCr1QxOPFXkg1dDmQXJ9to4Q=";
+        };
+        quote4 = pkgs.fetchgit {
+          url = "https://github.com/leanprover-community/quote4";
+          rev = "dce0ad79c486cb1fb504af04f953c3466b0c6db8";
+          leaveDotGit = true;
+          deepClone = false;
+          fetchSubmodules = false;
+          hash = "sha256-I+ZYY+xq0JP3HbdOVnJ92W1aZTmTbtlLafg39Cf9msk=";
+        };
+        batteries = pkgs.fetchgit {
+          url = "https://github.com/leanprover-community/batteries";
+          rev = "66e469188fe07963e5cf666c7d4433f45b8131c5";
+          leaveDotGit = true;
+          deepClone = false;
+          fetchSubmodules = false;
+          hash = "sha256-Ag9zSwBu3Wi5BM4jjn8R7gZV2ki8fiO1wRs4cGWDZmM=";
+        };
+        lean4cli = pkgs.fetchgit {
+          url = "https://github.com/leanprover/lean4-cli";
+          rev = "c24fe6078c630e89b489bffe59b3e20ac30d12c8";
+          leaveDotGit = true;
+          deepClone = false;
+          fetchSubmodules = false;
+          hash = "sha256-5YnYQh8f+lhQrwAPBqBvuQ25pQsguyrKPG0Ye5FJcGY=";
+        };
+      };
+
+      repairLeaninRepo =
+        {
+          name,
+          source,
+          url,
+          rev,
+        }:
+        pkgs.stdenv.mkDerivation {
+          pname = "specamqp-leanin-repo-${name}";
+          version = "1";
+
+          nativeBuildInputs = [ pkgs.git ];
+          dontUnpack = true;
+          dontFixup = true;
+
+          installPhase = ''
+            runHook preInstall
+            export HOME="$TMPDIR"
+            cp -a ${source} $out
+            chmod -R u+w $out
+            cd $out
+            if [ ! -d .git ]; then
+              printf 'repairing %s: the fetched tree has no .git directory\n' "$out" >&2
+              exit 1
+            fi
+            git config --local --replace-all remote.origin.url ${pkgs.lib.escapeShellArg url}
+            git read-tree HEAD
+            git update-ref "refs/tags/pin-${name}" HEAD
+            actual_rev="$(git rev-parse HEAD)"
+            if [ "$actual_rev" != "${rev}" ]; then
+              printf 'repairing %s: HEAD is %s, expected the pinned revision %s\n' "$out" "$actual_rev" "${rev}" >&2
+              exit 1
+            fi
+            actual_url="$(git remote get-url origin)"
+            if [ "$actual_url" != "${url}" ]; then
+              printf 'repairing %s: origin is %s, expected %s\n' "$out" "$actual_url" "${url}" >&2
+              exit 1
+            fi
+            git diff --exit-code HEAD
+            runHook postInstall
+          '';
+        };
+
+      leaninRepos = {
+        leanin = {
+          source = leaninDependencySources.leanin;
+          url = "https://github.com/scidonia/leanin";
+          rev = "8fd028ee28d00368e40c2fcfad1c31258f4ef099";
+        };
+        tls = {
+          source = leaninDependencySources.scTls;
+          url = "https://github.com/scidonia/sc-tls-lean";
+          rev = "d6496a88f9a08288b9fb418a40144095175deb86";
+        };
+        specamqp = {
+          source = leaninDependencySources.specamqp;
+          url = "https://github.com/scidonia/specamqp";
+          rev = "314c92c662ae417261168dbf04cfe7fb7efc0932";
+        };
+        mathlib = {
+          source = leaninDependencySources.mathlib;
+          url = "https://github.com/leanprover-community/mathlib4";
+          rev = "56a005855ea17e0b0958f73ec801ae140b0a1679";
+        };
+        plausible = {
+          source = leaninDependencySources.plausible;
+          url = "https://github.com/leanprover-community/plausible";
+          rev = "dfa4f38190d07c37e315953e08b90fe2d95b3c24";
+        };
+        LeanSearchClient = {
+          source = leaninDependencySources.leanSearchClient;
+          url = "https://github.com/leanprover-community/LeanSearchClient";
+          rev = "d6b4c7be5be75ec4917c873ac50c756dc1436372";
+        };
+        importGraph = {
+          source = leaninDependencySources.importGraph;
+          url = "https://github.com/leanprover-community/import-graph";
+          rev = "a41f0e9a4dea23188ea9cc1c41ac9f8bbafe0b93";
+        };
+        proofwidgets = {
+          source = leaninDependencySources.proofwidgets;
+          url = "https://github.com/leanprover-community/ProofWidgets4";
+          rev = "df72b022e558978a1c50264cfc4d7fec86fa8e04";
+        };
+        aesop = {
+          source = leaninDependencySources.aesop;
+          url = "https://github.com/leanprover-community/aesop";
+          rev = "4a174c490d8707121c4a9290800489f105d85e07";
+        };
+        Qq = {
+          source = leaninDependencySources.quote4;
+          url = "https://github.com/leanprover-community/quote4";
+          rev = "dce0ad79c486cb1fb504af04f953c3466b0c6db8";
+        };
+        batteries = {
+          source = leaninDependencySources.batteries;
+          url = "https://github.com/leanprover-community/batteries";
+          rev = "66e469188fe07963e5cf666c7d4433f45b8131c5";
+        };
+        Cli = {
+          source = leaninDependencySources.lean4cli;
+          url = "https://github.com/leanprover/lean4-cli";
+          rev = "c24fe6078c630e89b489bffe59b3e20ac30d12c8";
+        };
+      };
+
+      repairedLeaninRepos =
+        pkgs.lib.mapAttrs
+          (name: spec: repairLeaninRepo (spec // { inherit name; }))
+          leaninRepos;
+
+      leaninPackages = pkgs.stdenv.mkDerivation {
+        pname = "specamqp-leanin-packages";
+        version = "1";
+
+        dontUnpack = true;
+        dontFixup = true;
+
+        nativeBuildInputs = [ pkgs.python3 ];
+
+        installPhase = ''
+          runHook preInstall
+          mkdir -p $out
+          ${pkgs.lib.concatStringsSep "\n" (
+            pkgs.lib.mapAttrsToList
+              (name: repo: "cp -a ${repo} $out/${name}")
+              repairedLeaninRepos
+          )}
+          # The package-local override is derived from the pinned LeanIn
+          # checkout's committed manifest rather than duplicated as a literal,
+          # so its schema version and entry `configFile` follow that pin.
+          python3 - "$out" <<'PY'
+          import json
+          import os
+          import sys
+
+          out = sys.argv[1]
+          manifest_path = os.path.join(out, "leanin", "lake-manifest.json")
+          with open(manifest_path, encoding="utf-8") as handle:
+              manifest = json.load(handle)
+          manifest_version = manifest.get("version") or manifest.get("schemaVersion")
+          if manifest_version is None:
+              sys.exit(f"{manifest_path} has neither version nor schemaVersion")
+          matches = [
+              entry
+              for entry in manifest["packages"]
+              if entry.get("name") == "«leanin-core»"
+          ]
+          if len(matches) != 1:
+              sys.exit(
+                  f"expected one «leanin-core» entry in {manifest_path}, found {len(matches)}"
+              )
+          core = matches[0]
+          if core.get("type") != "path":
+              sys.exit(
+                  f"expected «leanin-core» entry type path in {manifest_path}, got {core.get('type')!r}"
+              )
+          if core.get("dir") != "leanin-core":
+              sys.exit(
+                  f"expected «leanin-core» entry dir leanin-core in {manifest_path}, got {core.get('dir')!r}"
+              )
+          if "configFile" not in core:
+              sys.exit(f"«leanin-core» entry in {manifest_path} has no configFile")
+          overrides = {
+              "schemaVersion": manifest_version,
+              "packages": [
+                  {
+                      "type": "path",
+                      "scope": "",
+                      "name": "«leanin-core»",
+                      "manifestFile": "lake-manifest.json",
+                      "inherited": True,
+                      "dir": ".lake/packages/leanin/leanin-core",
+                      "copy": False,
+                      "configFile": core["configFile"],
+                  }
+              ],
+          }
+          overrides_path = os.path.join(out, "package-overrides.json")
+          with open(overrides_path, "w", encoding="utf-8") as handle:
+              json.dump(overrides, handle, ensure_ascii=False, indent=2)
+              handle.write("\n")
+          PY
+          runHook postInstall
+        '';
+      };
+
       # Lake reads the `HEAD` of every materialised dependency through `git`.
-      # The prewarmed workspace lives in the read-only store, so git's ownership
-      # check reports it as a dubious repository and Lake would try to re-fetch
-      # it. Mark exactly those trees as trusted instead of weakening the check
-      # globally.
+      # The prewarmed workspace and the repaired amqp-leanin closure live in
+      # the read-only store, so git's ownership check reports them as dubious
+      # repositories. Lake reads and writes only the user-owned writable copy
+      # of the package closure; these entries allow direct read-only Git access
+      # to the store trees instead of weakening the check globally.
       leanWorkspaceGitSafeDirectory =
         let
-          repositories = map (name: "${leanWorkspace}/.lake/packages/${name}") [
-            "mathlib"
-            "batteries"
-            "Qq"
-            "aesop"
-            "proofwidgets"
-            "importGraph"
-            "LeanSearchClient"
-            "plausible"
-            "Cli"
-          ];
+          repositories =
+            map (name: "${leanWorkspace}/.lake/packages/${name}") [
+              "mathlib"
+              "batteries"
+              "Qq"
+              "aesop"
+              "proofwidgets"
+              "importGraph"
+              "LeanSearchClient"
+              "plausible"
+              "Cli"
+            ]
+            ++ map (name: "${leaninPackages}/${name}") (builtins.attrNames repairedLeaninRepos);
           entries = pkgs.lib.imap0
             (index: path: [
               {
@@ -302,6 +615,7 @@
           packages = [
             leanDistribution
             leanWorkspace
+            leaninPackages
             pkgs.git
             pkgs.python3
           ] ++ nativePackages;
@@ -314,14 +628,20 @@
             # so nothing is fetched.
             SPECAMQP_LEAN_WORKSPACE = "${leanWorkspace}";
 
-            # The LeanIn and sc_tls sources at the revisions in `flake.lock`.
-            # The shell copies them into the package's configured path
-            # dependencies; every byte comes from these store paths, so the
-            # copies are the locked sources and nothing is fetched. The LeanIn
-            # tree includes its sibling `leanin-core` package. These are
-            # sources only: the `leanin` shell adds the native inputs.
-            SPECAMQP_LEANIN_SOURCE = "${leanin}";
-            SPECAMQP_SC_TLS_SOURCE = "${sc_tls}";
+            # The repaired closure of pinned Git dependency repositories, one
+            # directory per manifest Git dirName (12 repositories; the `leanin`
+            # checkout carries its sibling `leanin-core/` source and there is
+            # no top-level `leanin-core`). The shell hook stages a writable
+            # copy into the gitignored `packages/amqp-leanin/.lake/packages`
+            # because Lake compiles dependency modules into each package's own
+            # build directory; the store closure itself is never written.
+            # The closure also carries `package-overrides.json`, derived from
+            # the pinned `leanin` checkout's committed manifest; the hook copies
+            # it to the package-local
+            # `packages/amqp-leanin/.lake/package-overrides.json` resolving
+            # `«leanin-core»` inside the pinned `leanin` checkout, because the
+            # committed package manifest omits that entry.
+            SPECAMQP_LEANIN_PACKAGES = "${leaninPackages}";
           };
 
           shellHook = ''
@@ -411,8 +731,8 @@
           # dependency copy. The hook decides whether that failure is fatal; the
           # marker stays absent after any failure, so the next entry retries.
           provision_step_failed() {
-            printf '${name}: provisioning the writable Lean workspace failed: %s\n' "$1" >&2
-            printf '${name}: the Lean project would resolve against an incomplete %s/.lake\n' "$PWD/lean" >&2
+            printf '${name}: provisioning the writable dependency tree failed: %s\n' "$1" >&2
+            printf '${name}: the Lean project or the amqp-leanin package would resolve against an incomplete .lake\n' >&2
           }
 
           provision_lean_project() {
@@ -454,41 +774,88 @@
             done
           }
 
-          # The package's two path dependencies are materialised through the
-          # flake at the revisions in `flake.lock` and copied into the ignored
-          # `lean/.lake/amqp-leanin/packages` tree that the package's Lake
-          # configuration names. The LeanIn copy carries its sibling
-          # `leanin-core` package, which the package requires by its own path.
-          # Lake therefore resolves them without a Git revision to fetch, and
-          # the package directory holds no dependency copy. The marker names
-          # the source store path, so a changed pin replaces both copies while
-          # an unchanged one is left alone.
-          provision_leanin_dependencies() {
-            local project="$PWD/lean" root marker dep source stamp
-            [ -n "''${SPECAMQP_LEANIN_SOURCE:-}" ] || return 0
-            [ -n "''${SPECAMQP_SC_TLS_SOURCE:-}" ] || return 0
+          # The amqp-leanin package resolves its dependencies as pinned Git
+          # requirements, one directory per manifest Git dirName under the
+          # gitignored package-local `packages/amqp-leanin/.lake/packages`.
+          # `«leanin-core»` is LeanIn's sibling path package inside the pinned
+          # `leanin` checkout; the committed package manifest omits it because
+          # external Lake rebases a committed path entry, so this hook copies
+          # the closure's manifest-derived `package-overrides.json` to the
+          # package-local `.lake/package-overrides.json` inherited path entry
+          # resolving it in-repository without `lake update`.
+          # Lake accepts the offline closure only when every repository's HEAD
+          # and origin already match its manifest, and it compiles dependency
+          # modules into each package's own `.lake/build`, which the read-only
+          # store cannot allow. The shell therefore stages a writable copy of
+          # the repaired closure, preserving `.git`, and reuses it while its
+          # marker names the current closure store path; a partial copy carries
+          # no marker and is never accepted, and staging renames into place so
+          # a failure leaves no accepted marker and the next entry retries. It
+          # also provisions the package build directory and the compatibility
+          # symlink that older scripts use for the built package binaries.
+          # The override file is copied from the closure on every entry, even
+          # when the closure marker matches, so a missing or stale override is
+          # repaired before an in-repository build.
+          provision_leanin_packages() {
+            local project="$PWD/packages/amqp-leanin" lake cache marker staging build
+            local override override_tmp
+            [ -n "''${SPECAMQP_LEANIN_PACKAGES:-}" ] || return 0
             [ -d "$project" ] || return 0
-            root="$project/.lake/amqp-leanin"
-            marker="$root/.specamqp-source"
-            stamp="$SPECAMQP_LEANIN_SOURCE:$SPECAMQP_SC_TLS_SOURCE"
-            if [ "$(cat "$marker" 2>/dev/null)" != "$stamp" ]; then
-              mkdir -p "$root/packages" ||
-                { provision_step_failed "mkdir -p $root/packages"; return 1; }
-              for dep in LeanIn sc_tls; do
-                case "$dep" in
-                  LeanIn) source="$SPECAMQP_LEANIN_SOURCE" ;;
-                  sc_tls) source="$SPECAMQP_SC_TLS_SOURCE" ;;
-                esac
-                rm -rf "$root/packages/$dep" ||
-                  { provision_step_failed "rm -rf $root/packages/$dep"; return 1; }
-                cp -a "$source" "$root/packages/$dep" ||
-                  { provision_step_failed "cp -a $source $root/packages/$dep"; return 1; }
-                chmod -R u+w "$root/packages/$dep" ||
-                  { provision_step_failed "chmod -R u+w $root/packages/$dep"; return 1; }
-              done
-              printf '%s\n' "$stamp" >"$marker" ||
-                { provision_step_failed "writing $marker"; return 1; }
+            lake="$project/.lake"
+            cache="$lake/packages"
+            marker="$cache/.specamqp-source"
+            build="$lake/build"
+            override="$lake/package-overrides.json"
+            override_tmp="$lake/.package-overrides.json.tmp"
+            mkdir -p "$lake" ||
+              { provision_step_failed "mkdir -p $lake"; return 1; }
+            mkdir -p "$build" ||
+              { provision_step_failed "mkdir -p $build"; return 1; }
+            chmod u+w "$build" ||
+              { provision_step_failed "chmod u+w $build"; return 1; }
+            if [ "$(cat "$marker" 2>/dev/null)" != "$SPECAMQP_LEANIN_PACKAGES" ]; then
+              staging="$lake/.packages.staging"
+              rm -rf "$staging" ||
+                { provision_step_failed "rm -rf $staging"; return 1; }
+              cp -a "$SPECAMQP_LEANIN_PACKAGES" "$staging" ||
+                { provision_step_failed "cp -a $SPECAMQP_LEANIN_PACKAGES $staging"; return 1; }
+              chmod -R u+w "$staging" ||
+                { provision_step_failed "chmod -R u+w $staging"; return 1; }
+              printf '%s\n' "$SPECAMQP_LEANIN_PACKAGES" >"$staging/.specamqp-source" ||
+                { provision_step_failed "writing $staging/.specamqp-source"; return 1; }
+              rm -rf "$cache" ||
+                { provision_step_failed "rm -rf $cache"; return 1; }
+              mv "$staging" "$cache" ||
+                { provision_step_failed "mv $staging $cache"; return 1; }
             fi
+            rm -f "$cache/package-overrides.json" ||
+              { provision_step_failed "rm -f $cache/package-overrides.json"; return 1; }
+            cp "$SPECAMQP_LEANIN_PACKAGES/package-overrides.json" "$override_tmp" ||
+              { provision_step_failed "cp $SPECAMQP_LEANIN_PACKAGES/package-overrides.json $override_tmp"; rm -f "$override_tmp"; return 1; }
+            mv -f "$override_tmp" "$override" ||
+              { provision_step_failed "mv $override_tmp $override"; rm -f "$override_tmp"; return 1; }
+          }
+
+          # Scripts and contract documents that predate the package-local build
+          # directory still look for the package binaries under the root
+          # project's ignored tree, so the shell keeps a compatibility symlink
+          # there pointing at the writable package build directory, replacing a
+          # stale directory or wrong link left by an earlier layout.
+          provision_leanin_build_link() {
+            local link="$PWD/lean/.lake/amqp-leanin/build" target="../../../packages/amqp-leanin/.lake/build" parent
+            [ -d "$PWD/packages/amqp-leanin" ] || return 0
+            parent="$(dirname "$link")"
+            mkdir -p "$parent" ||
+              { provision_step_failed "mkdir -p $parent"; return 1; }
+            if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
+              return 0
+            fi
+            if [ -e "$link" ] || [ -L "$link" ]; then
+              rm -rf "$link" ||
+                { provision_step_failed "rm -rf $link"; return 1; }
+            fi
+            ln -s "$target" "$link" ||
+              { provision_step_failed "ln -s $target $link"; return 1; }
           }
 
           # Automation (including `nix develop --command`) must fail loudly
@@ -504,7 +871,7 @@
             esac
           }
 
-          if ! provision_lean_project || ! provision_leanin_dependencies; then
+          if ! provision_lean_project || ! provision_leanin_packages || ! provision_leanin_build_link; then
             provision_failed
           fi
         '';
