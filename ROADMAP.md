@@ -491,6 +491,57 @@ vectors.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 10,
+      "source": "#steering",
+      "reason": "The publish-only consumer asks the B8 connection-string parser to accept Endpoint plus SharedAccessKeyName and SharedAccessKey while tolerating an optional EntityPath segment, refusing only incomplete or unsupported auth and redacting key and string in errors; and asks B7 to record the exact external Lake require stanza in the amqp-leanin-v0.1.0 tag release notes.",
+      "changes": [
+        {
+          "item": "B7",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "packages/amqp-leanin/lakefile.lean requires leanin, leanin-core, sc_tls and specamqp from pinned git revisions with no relative path into lean/.lake, and the in-repository package build and loopback contracts still pass offline in the pinned shell; the aggregate gate passes",
+            "the flake pins LeanIn v0.34.1, sc_tls v0.9.0 and Lean 4.35.0, the package README, root README.md and AGENTS.md record the pins, and tests/contracts/s0_lean_environment.sh checks the materialized pin",
+            "an external Lake project outside the repository requires the package by git URL, subdirectory and revision, builds it, and runs the sender loopback contract green; the accepted revision is tagged amqp-leanin-v0.1.0"
+          ],
+          "to": [
+            "packages/amqp-leanin/lakefile.lean requires leanin, leanin-core, sc_tls and specamqp from pinned git revisions with no relative path into lean/.lake, and the in-repository package build and loopback contracts still pass offline in the pinned shell; the aggregate gate passes",
+            "the flake pins LeanIn v0.34.1, sc_tls v0.9.0 and Lean 4.35.0, the package README, root README.md and AGENTS.md record the pins, and tests/contracts/s0_lean_environment.sh checks the materialized pin",
+            "an external Lake project outside the repository requires the package by git URL, subdirectory and revision, builds it, and runs the sender loopback contract green; the accepted revision is tagged amqp-leanin-v0.1.0 with release notes stating the exact Lake require stanza (git URL, subDir packages/amqp-leanin, rev or tag) for an external project's lakefile"
+          ]
+        },
+        {
+          "item": "B7",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "packages/amqp-leanin resolves its dependencies through pinned git revisions rather than relative paths into lean/.lake, is pinned on LeanIn v0.34.1 with sc_tls v0.9.0 and Lean 4.35.0, and builds and runs the sender loopback contract from an external Lake project that requires it by git URL and subdirectory at a tagged revision. The in-repository gate keeps building the package offline from the pinned closure.",
+          "to": "packages/amqp-leanin resolves its dependencies through pinned git revisions rather than relative paths into lean/.lake, is pinned on LeanIn v0.34.1 with sc_tls v0.9.0 and Lean 4.35.0, and builds and runs the sender loopback contract from an external Lake project that requires it by git URL and subdirectory at a tagged revision. The tag amqp-leanin-v0.1.0 carries release notes recording the exact Lake require stanza (git URL, subDir packages/amqp-leanin, revision or tag) an external project pastes into its lakefile. The in-repository gate keeps building the package offline from the pinned closure."
+        },
+        {
+          "item": "B8",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "pure tests pin the builder output to the expected sections: properties with string message-id and symbol content-type application/json, application-properties of string and ulong values, one Data body of the UTF-8 bytes, and a round trip through encodeMessage and decodeMessage",
+            "a loopback contract parses a connection string with Endpoint, SharedAccessKeyName and SharedAccessKey into credentials, runs the Service Bus profile PLAIN exchange on the loopback peer, sends the built message and resolves sendOutcome sent; malformed or incomplete strings are refused with a typed error before any byte is written, and the key never appears in Repr or error text",
+            "the existing auth, message and disposition scenarios pass unchanged and the aggregate gate passes"
+          ],
+          "to": [
+            "pure tests pin the builder output to the expected sections: properties with string message-id and symbol content-type application/json, application-properties of string and ulong values, one Data body of the UTF-8 bytes, and a round trip through encodeMessage and decodeMessage",
+            "a loopback contract parses a connection string with Endpoint, SharedAccessKeyName and SharedAccessKey, including an optional EntityPath segment accepted and ignored, into credentials, runs the Service Bus profile PLAIN exchange on the loopback peer, sends the built message and resolves sendOutcome sent; a missing or empty SharedAccessKeyName or SharedAccessKey or an unsupported authentication field is refused with a typed error before any byte is written, and neither the key nor the full connection string appears in Repr or error text",
+            "the existing auth, message and disposition scenarios pass unchanged and the aggregate gate passes"
+          ]
+        },
+        {
+          "item": "B8",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "AmqpLeanIn provides a public publish message builder that produces the freeform Message for a publish-only message (string message-id, symbol content-type application/json, optional string and ulong application-properties, one UTF-8 Data body) and a connection-string parser that yields Auth.Credentials from SharedAccessKeyName and SharedAccessKey with secrets withheld from renderings and errors; both are exercised by a loopback contract and pure tests and leave the existing Message and Auth surfaces unchanged.",
+          "to": "AmqpLeanIn provides a public publish message builder that produces the freeform Message for a publish-only message (string message-id, symbol content-type application/json, optional string and ulong application-properties, one UTF-8 Data body) and a connection-string parser that yields Auth.Credentials from SharedAccessKeyName and SharedAccessKey, accepting Endpoint=sb://<namespace>.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=... and tolerating an optional EntityPath=... segment; it refuses only genuinely incomplete or unsupported authentication (for example a missing or empty key name or key) and withholds the key and the full connection string from renderings and errors. Both are exercised by a loopback contract and pure tests and leave the existing Message and Auth surfaces unchanged."
+        }
+      ]
     }
   ],
   "collector": "dag/publish-support",
@@ -1453,8 +1504,18 @@ vectors.
       "id": "B6",
       "title": "Sender-only connection without receiver attach or credit",
       "outcome": "A client, supervisor or host connection can be sender-only: it emits no receiver link attach and grants no receiver credit, while the existing default still attaches both links and grants the receiver credit. A publish-only Service Bus caller opens with a non-empty host name, a sender target entity node name and SASL PLAIN, sends a message carrying a string message-id, symbol content-type application/json, primitive application-properties and one UTF-8 Data body on the sender link only, and resolves sendOutcome as sent; the loopback peer observes no receiver attach or credit and the existing contracts stay green.",
-      "dependsOn": ["B1", "B2", "B3", "B5"],
-      "consumes": ["CLIENT", "SERVICE", "MESSAGE", "SERVICEBUS-PROFILE"],
+      "dependsOn": [
+        "B1",
+        "B2",
+        "B3",
+        "B5"
+      ],
+      "consumes": [
+        "CLIENT",
+        "SERVICE",
+        "MESSAGE",
+        "SERVICEBUS-PROFILE"
+      ],
       "ownedPaths": [
         "packages/amqp-leanin/AmqpLeanIn/Driver.lean",
         "packages/amqp-leanin/AmqpLeanIn/Client.lean",
@@ -1483,9 +1544,15 @@ vectors.
     {
       "id": "B7",
       "title": "Packaged Lake dependency and LeanIn v0.34.1",
-      "outcome": "packages/amqp-leanin resolves its dependencies through pinned git revisions rather than relative paths into lean/.lake, is pinned on LeanIn v0.34.1 with sc_tls v0.9.0 and Lean 4.35.0, and builds and runs the sender loopback contract from an external Lake project that requires it by git URL and subdirectory at a tagged revision. The in-repository gate keeps building the package offline from the pinned closure.",
-      "dependsOn": ["B6"],
-      "consumes": ["CLIENT", "SERVICE", "SERVICEBUS-PROFILE"],
+      "outcome": "packages/amqp-leanin resolves its dependencies through pinned git revisions rather than relative paths into lean/.lake, is pinned on LeanIn v0.34.1 with sc_tls v0.9.0 and Lean 4.35.0, and builds and runs the sender loopback contract from an external Lake project that requires it by git URL and subdirectory at a tagged revision. The tag amqp-leanin-v0.1.0 carries release notes recording the exact Lake require stanza (git URL, subDir packages/amqp-leanin, revision or tag) an external project pastes into its lakefile. The in-repository gate keeps building the package offline from the pinned closure.",
+      "dependsOn": [
+        "B6"
+      ],
+      "consumes": [
+        "CLIENT",
+        "SERVICE",
+        "SERVICEBUS-PROFILE"
+      ],
       "ownedPaths": [
         "flake.nix",
         "flake.lock",
@@ -1505,7 +1572,7 @@ vectors.
       "evidence": [
         "packages/amqp-leanin/lakefile.lean requires leanin, leanin-core, sc_tls and specamqp from pinned git revisions with no relative path into lean/.lake, and the in-repository package build and loopback contracts still pass offline in the pinned shell; the aggregate gate passes",
         "the flake pins LeanIn v0.34.1, sc_tls v0.9.0 and Lean 4.35.0, the package README, root README.md and AGENTS.md record the pins, and tests/contracts/s0_lean_environment.sh checks the materialized pin",
-        "an external Lake project outside the repository requires the package by git URL, subdirectory and revision, builds it, and runs the sender loopback contract green; the accepted revision is tagged amqp-leanin-v0.1.0"
+        "an external Lake project outside the repository requires the package by git URL, subdirectory and revision, builds it, and runs the sender loopback contract green; the accepted revision is tagged amqp-leanin-v0.1.0 with release notes stating the exact Lake require stanza (git URL, subDir packages/amqp-leanin, rev or tag) for an external project's lakefile"
       ],
       "commit": "leanin: package the adapter as a pinned dependency",
       "branch": "wi/b7-packaging"
@@ -1513,9 +1580,16 @@ vectors.
     {
       "id": "B8",
       "title": "Publish message builder and connection-string PLAIN credentials",
-      "outcome": "AmqpLeanIn provides a public publish message builder that produces the freeform Message for a publish-only message (string message-id, symbol content-type application/json, optional string and ulong application-properties, one UTF-8 Data body) and a connection-string parser that yields Auth.Credentials from SharedAccessKeyName and SharedAccessKey with secrets withheld from renderings and errors; both are exercised by a loopback contract and pure tests and leave the existing Message and Auth surfaces unchanged.",
-      "dependsOn": ["B2", "B5"],
-      "consumes": ["MESSAGE", "CLIENT", "SERVICEBUS-PROFILE"],
+      "outcome": "AmqpLeanIn provides a public publish message builder that produces the freeform Message for a publish-only message (string message-id, symbol content-type application/json, optional string and ulong application-properties, one UTF-8 Data body) and a connection-string parser that yields Auth.Credentials from SharedAccessKeyName and SharedAccessKey, accepting Endpoint=sb://<namespace>.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=... and tolerating an optional EntityPath=... segment; it refuses only genuinely incomplete or unsupported authentication (for example a missing or empty key name or key) and withholds the key and the full connection string from renderings and errors. Both are exercised by a loopback contract and pure tests and leave the existing Message and Auth surfaces unchanged.",
+      "dependsOn": [
+        "B2",
+        "B5"
+      ],
+      "consumes": [
+        "MESSAGE",
+        "CLIENT",
+        "SERVICEBUS-PROFILE"
+      ],
       "ownedPaths": [
         "packages/amqp-leanin/AmqpLeanIn/Publish.lean",
         "packages/amqp-leanin/AmqpLeanIn/Auth.lean",
@@ -1532,7 +1606,7 @@ vectors.
       "workflow": "build-first",
       "evidence": [
         "pure tests pin the builder output to the expected sections: properties with string message-id and symbol content-type application/json, application-properties of string and ulong values, one Data body of the UTF-8 bytes, and a round trip through encodeMessage and decodeMessage",
-        "a loopback contract parses a connection string with Endpoint, SharedAccessKeyName and SharedAccessKey into credentials, runs the Service Bus profile PLAIN exchange on the loopback peer, sends the built message and resolves sendOutcome sent; malformed or incomplete strings are refused with a typed error before any byte is written, and the key never appears in Repr or error text",
+        "a loopback contract parses a connection string with Endpoint, SharedAccessKeyName and SharedAccessKey, including an optional EntityPath segment accepted and ignored, into credentials, runs the Service Bus profile PLAIN exchange on the loopback peer, sends the built message and resolves sendOutcome sent; a missing or empty SharedAccessKeyName or SharedAccessKey or an unsupported authentication field is refused with a typed error before any byte is written, and neither the key nor the full connection string appears in Repr or error text",
         "the existing auth, message and disposition scenarios pass unchanged and the aggregate gate passes"
       ],
       "commit": "leanin: add publish message and credential helpers",
