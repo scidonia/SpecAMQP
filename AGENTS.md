@@ -60,8 +60,9 @@ proved is the point of that track's record.
   land, the client's state, broker-profile vocabulary and emitters. It imports `lean/Spec/` and
   not the proof tree, is unproved, and is planned and evidenced in `ROADMAP.md`; it is not part
   of the specification and not covered by the endpoint conformance proof.
-- `packages/amqp-leanin/` — the LeanIn adapter package on LeanIn v0.34.0
-  and `sc_tls` v0.9.0 (`RECORD/LeanIn034Reshape.md`): it holds the pinned
+- `packages/amqp-leanin/` — the LeanIn adapter package on LeanIn v0.34.1,
+  `sc_tls` v0.9.0 and Lean 4.35.0 (pins in `packages/amqp-leanin/README.md`;
+  design record in `RECORD/LeanIn034Reshape.md`): it holds the pinned
   `connectPinned`/`PinnedConn` echo scaffold, the pinned TLS byte carrier over sc_tls
   sessions (`AmqpLeanIn.Channel`, `AmqpLeanIn.Error`), the owner-lane client driver
   (`AmqpLeanIn.Client`, `AmqpLeanIn.Driver`) with its behavior contract under
@@ -89,8 +90,29 @@ proved is the point of that track's record.
   driver/script (`tests/servicebus/`, `scripts/servicebus-smoke.sh`,
   `amqp-leanin-servicebus-smoke`) are covered by the authentication contract
   (`tests/auth/`, AUTH9) and the Service Bus smoke contract under
-  `tests/servicebus/`. It is unproved IO code, a separate Lake
-  package, and not part of the root `lake build`.
+  `tests/servicebus/`. Its `lakefile.lean` requires every dependency from a
+  pinned Git revision — `leanin` (LeanIn v0.34.1), `tls` (sc_tls v0.9.0),
+  `specamqp` (the root `lean/` subdirectory) and `mathlib` last — with no
+  relative path into `lean/.lake`; the committed `lake-manifest.json` records
+  12 Git entries (`leanin`, `tls`, `specamqp`, `mathlib` and mathlib's eight
+  inherited dependencies) and `packagesDir: .lake/packages`. `«leanin-core»` is
+  pinned at LeanIn v0.34.1 as LeanIn's sibling path package inside the pinned
+  LeanIn checkout (`leanin/leanin-core/`); a direct Git require is omitted
+  because upstream LeanIn hardcodes `__dir__/leanin-core/.lake/build`, and the
+  committed manifest omits the `«leanin-core»` path entry because external Lake
+  rebases a committed path entry. The pinned shells stage a writable copy of
+  the 12-repository closure (fetchgit-pinned repositories from `flake.nix`) into
+  the gitignored `packages/amqp-leanin/.lake/packages` with a marker keyed on
+  the closure store path, and install the closure-derived
+  `packages/amqp-leanin/.lake/package-overrides.json` path override so
+  in-repository offline `lake build` resolves `«leanin-core»` at
+  `.lake/packages/leanin/leanin-core` without `lake update`; external consumers
+  receive that path entry from LeanIn's own manifest. Build output goes to
+  `packages/amqp-leanin/.lake/build`, and the shell keeps the compatibility
+  symlink `lean/.lake/amqp-leanin/build` ->
+  `../../../packages/amqp-leanin/.lake/build` for scripts and contract docs
+  that predate the package-local build directory. It is unproved IO code, a
+  separate Lake package, and not part of the root `lake build`.
 - `scripts/` — generators, the ledger, the fetch/verify script, the endpoint drivers, and
   `loopback/`'s two-process transport evidence and shim.
 - `tests/contracts/` — the observable contracts; `fixtures/` holds planted
@@ -234,9 +256,16 @@ shell python3 scripts/gen-oasis-lean.py              # regenerate after an artif
 
 The LeanIn package builds from its own
 `packages/amqp-leanin/lakefile.lean`; the root `lake build` does not include it, so the
-aggregate gate must name it explicitly. With LeanIn 0.34 the package's default library
-build needs native inputs, so `scripts/gate.sh` runs that build in the `leanin` shell;
-the root build and contracts stay in the compiler-only `spec` shell.
+aggregate gate must name it explicitly. The package's default library build needs native
+inputs, so `scripts/gate.sh` runs its package block in the `leanin` shell: it builds the
+default library, `amqp-leanin-echo` and all nine loopback contract drivers (channel,
+client, auth, supervisor, service, addressing, message, disposition and sender), then
+checks each target binary and `AmqpLeanIn.olean`. `scripts/gate.sh --external-only` (also
+in the `leanin` shell) runs the external route contract: an independent Lake project
+outside the repository requires the package by its https URL, `packages/amqp-leanin`
+subdirectory and `amqp-leanin-v0.1.0` tag in both fresh-update and consumer-manifest
+modes and runs sender SE1–SE3. The root build and contracts stay in the compiler-only
+`spec` shell; the Service Bus smoke target remains a separately built off-gate target.
 
 `scripts/fetch-oasis.sh --verify` checks the vendored bytes offline;
 `scripts/fetch-oasis.sh` (without `--verify`) is the only step that fetches, and
@@ -251,6 +280,11 @@ until TemperMint moves or pins an older SpecAMQP revision.
 
 The `spec` shell provisions a writable copy of the pinned mathlib closure into the
 gitignored `lean/.lake` from the prewarmed store path named by
-`SPECAMQP_LEAN_WORKSPACE`, reusing it while its marker matches. A toolchain move needs
-a new closure and store path; the first build after the move may be long. The LeanIn
-package needs libuv and OpenSSL, which the `spec` shell does not currently provide.
+`SPECAMQP_LEAN_WORKSPACE`, reusing it while its marker matches. The pinned shells also
+stage the writable 12-repository dependency closure for `packages/amqp-leanin` from the
+fetchgit-pinned closure store path named by `SPECAMQP_LEANIN_PACKAGES` into the
+package-local `.lake/packages`, marker-keyed on that store path, and install the
+closure-derived `.lake/package-overrides.json` override on every entry. A toolchain or
+closure move needs a new closure and store path; the first build after the move may be
+long. The LeanIn package needs libuv and OpenSSL, which the `spec` shell does not
+currently provide.
