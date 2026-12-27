@@ -11,7 +11,14 @@ This module holds one long-lived owner-lane root above the public
 each episode through one pending `Client.receiveDeferred` pump, reconnects from
 transport loss and clean episode end with bounded exponential backoff on the
 injected `Runtime.HarnessClock`, and re-attaches the fixed logical links in
-retained order on every new epoch.
+retained order on every new epoch. With the default
+`Options.senderOnly := false` the retained table holds the sender then the
+receiver link and every epoch attaches both, grants receiver credit and detaches
+both on close; with `Options.senderOnly := true` the retained table holds only
+the sender link `"send"`, every epoch passes `senderOnly := true` to its client
+(so no receiver link attaches, no receiver credit Flow is emitted and close
+detaches only the sender link), and the internal `Client.receiveDeferred` pump
+stays in place for transport-loss detection.
 
 The public surface is `Supervisor`, an opaque keyed handle; `Delivery`, an
 opaque keyed handle retaining its origin epoch, delivery id, exact delivery
@@ -26,9 +33,10 @@ callers reach it only through the mutex-guarded event queue and wake join of
 `drainReceiver` records a retained drain intent on the root: attached, it
 delegates to the current epoch's idempotent `Client.drainReceiver`; reconnecting,
 it resolves and retains the intent so the replacement epoch drains immediately
-after attaching and before its deferred pump starts.
+after attaching and before its deferred pump starts. On a sender-only supervisor
+the delegated `Client.drainReceiver` is an idempotent no-op that emits no Flow.
 
-On loss the pure policy marks both retained links detached and moves the lost
+On loss the pure policy marks every retained link detached and moves the lost
 epoch's unsettled sent and received entries into `linkDetached`, retaining
 their origin epoch and exact delivery tags; the replacement epoch attaches
 fresh links in the retained order and never replays a settled delivery or
@@ -73,7 +81,8 @@ deriving Repr, BEq
 /-- Options for one supervised connection. The clock is the injected harness clock the
 retry deadlines are scheduled on; the supervisor owns close and recovery, so no connect
 budget or stop is passed to the client episodes. The client's additive receiver credit
-window and close-notify options are passed through to every connection epoch. -/
+window, close-notify and sender-only options are passed through to every connection
+epoch. -/
 structure Options where
   /-- The harness clock the retry deadlines are scheduled on. -/
   clock : LeanIn.Runtime.HarnessClock
@@ -100,6 +109,11 @@ structure Options where
   receiverSource : Option String := none
   /-- The receiver link's optional `target` terminus address. -/
   receiverTarget : Option String := none
+  /-- Attach only the sender link `"send"` on every connection epoch and re-attach only
+  that link after loss, emit no receiver credit Flow, and detach only the sender link on
+  close; a sender-only supervisor retains only the sender logical link. `false` (the
+  default) attaches both links, grants receiver credit and detaches both as before. -/
+  senderOnly : Bool := false
 
 /-- The key a deferred delivery's representation is held behind. -/
 private inductive DeliveryKey where
@@ -167,16 +181,19 @@ private structure LinkEntry where
   epoch : Nat
   attached : Bool
 
-/-- The fixed logical link table in retained order: the sender then the receiver. -/
-private def retainedLinkTable : List (String × LinkRole) :=
-  [("send", .sender), ("receive", .receiver)]
+/-- The fixed logical link table in retained order: the sender then the receiver;
+sender-only mode retains only the sender link. -/
+private def retainedLinkTable (senderOnly : Bool) : List (String × LinkRole) :=
+  if senderOnly then [("send", .sender)]
+  else [("send", .sender), ("receive", .receiver)]
 
-/-- Install the retained link order attached at `epoch`. -/
-private def reattach (epoch : Nat) : List LinkEntry :=
-  retainedLinkTable.map
+/-- Install the retained link order attached at `epoch`, keeping only the sender link in
+sender-only mode. -/
+private def reattach (senderOnly : Bool) (epoch : Nat) : List LinkEntry :=
+  (retainedLinkTable senderOnly).map
     (fun pair => { name := pair.1, role := pair.2, epoch := epoch, attached := true })
 
-/-- Mark both retained links detached on loss. -/
+/-- Mark every retained link detached on loss. -/
 private def onLossLinks (links : List LinkEntry) : List LinkEntry :=
   links.map (fun entry => { entry with attached := false })
 
@@ -416,11 +433,12 @@ private structure RootState where
   closing : Bool := false
   drainRequested : Bool := false
 
-private def initialRootState (client : AmqpLeanIn.Client.Client) : RootState :=
+private def initialRootState (client : AmqpLeanIn.Client.Client)
+    (senderOnly : Bool) : RootState :=
   { ledger :=
       { epoch := 1, settled := [], outstanding := [], receivedUnsettled := [],
         linkDetached := [], detachedEpochs := [] }
-    links := reattach 1
+    links := reattach senderOnly 1
     attached := some (client, 1)
     retainedFailure := none
     failures := 0
@@ -502,7 +520,8 @@ private def clientOptionsFor (clock : LeanIn.Runtime.HarnessClock) (opts : Optio
     senderSource := opts.senderSource
     senderTarget := opts.senderTarget
     receiverSource := opts.receiverSource
-    receiverTarget := opts.receiverTarget }
+    receiverTarget := opts.receiverTarget
+    senderOnly := opts.senderOnly }
 
 /-! ## Episode pump, loss, recovery, terminal -/
 
@@ -688,7 +707,7 @@ private def attemptConnect {cap : Nat} (e : LeanIn.Runtime.Executor cap)
       setState root { current with
         attached := some (client, nextEpoch)
         ledger := ledger
-        links := reattach nextEpoch
+        links := reattach root.opts.senderOnly nextEpoch
         failures := 0
         timer := none
         pumpInFlight := false }
@@ -1142,7 +1161,7 @@ def connect {cap : Nat} (e : LeanIn.Runtime.Executor cap)
   | .error error => throw (.client error)
   | .ok client => do
       let control ← ioE (newControlImpl e)
-      let stateRef ← ioE (IO.mkRef (initialRootState client))
+      let stateRef ← ioE (IO.mkRef (initialRootState client opts.senderOnly))
       let origin ← ioE (IO.mkRef ())
       let root : Root :=
         { control := control, state := stateRef, origin := origin,
@@ -1170,12 +1189,16 @@ def sendOutcome (supervisor : Supervisor) (message : Message) :
     LeanIn.Task.EAsync Error SendOutcome :=
   submitOpen (supervisorControl supervisor) (fun reply => .sendOutcome message reply)
 
-/-- Wait for one message on the receiver link on an auto-settling supervisor. -/
+/-- Wait for one message on the receiver link on an auto-settling supervisor. In
+sender-only mode no receiver link exists, so the pending wait resolves only with the
+existing connection failure or close. -/
 def receive (supervisor : Supervisor) :
     LeanIn.Task.EAsync Error Received :=
   submitOpen (supervisorControl supervisor) (fun reply => .receive reply)
 
-/-- Wait for one unsettled delivery on a deferred-mode supervisor. -/
+/-- Wait for one unsettled delivery on a deferred-mode supervisor. In sender-only mode no
+delivery can arrive, so the pending wait resolves only with the existing connection
+failure or close. -/
 def receiveDeferred (supervisor : Supervisor) :
     LeanIn.Task.EAsync Error Delivery :=
   submitOpen (supervisorControl supervisor) (fun reply => .receiveDeferred reply)
@@ -1220,7 +1243,8 @@ def linkDetached (supervisor : Supervisor) (delivery : Delivery) :
 /-- Emit the receiver Flow with the AMQP `drain` flag and no new link credit on the
 current epoch, or record the intent and return immediately while reconnecting so the
 replacement epoch drains as soon as it attaches. Idempotent: repeated calls resolve
-`.ok` and emit no second drain Flow. -/
+`.ok` and emit no second drain Flow. On a sender-only supervisor the delegated client
+drain is an idempotent no-op that emits no Flow. -/
 def drainReceiver (supervisor : Supervisor) :
     LeanIn.Task.EAsync Error Unit :=
   submitDrainReceiver (supervisorControl supervisor)

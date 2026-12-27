@@ -37,10 +37,16 @@ connection state. The shared vocabulary types are declared here in namespace
 
 The protocol shape is fixed: one session on channel 0 with windows (0, 64, 64),
 sender link `"send"`, receiver link `"receive"`, container id
-`"amqp-leanin-client"`, and AMQP 1.0 message format 0. The receiver link-credit
-grant is 8 when `Options.receiverCreditWindow` is `none`, and a configured window
-grants its value initially and replenishes at settlement; `Options.closeNotify`
-opt-in starts a clean TLS `close_notify` after the AMQP Close on close.
+`"amqp-leanin-client"`, and AMQP 1.0 message format 0. With the default
+`Options.senderOnly := false` both links attach, the receiver link-credit grant is
+8 when `Options.receiverCreditWindow` is `none`, and a configured window grants its
+value initially and replenishes at settlement; `Options.closeNotify` opt-in starts
+a clean TLS `close_notify` after the AMQP Close on close. With
+`Options.senderOnly := true` the connection attaches only the sender link, emits no
+receiver Flow credit grant, replenishment or drain, refuses a peer sender attach
+for the receiver link, detaches only the sender link on close, and resolves
+`drainReceiver` as an idempotent no-op; `receive` and `receiveDeferred` keep their
+pending-wait machinery and resolve with the existing connection failure or close.
 -/
 
 namespace AmqpLeanIn.Client
@@ -163,6 +169,10 @@ structure Options where
   receiverSource : Option String := none
   /-- The receiver link's optional `target` terminus address; `none` leaves the field null. -/
   receiverTarget : Option String := none
+  /-- Attach only the sender link `"send"`, emit no receiver credit Flow, refuse a
+  peer sender attach for the receiver link, and detach only the sender link on close;
+  `false` attaches both links, grants receiver credit and detaches both as before. -/
+  senderOnly : Bool := false
 
 /-- A message the peer delivered on the client's receiver link. -/
 structure Received where
@@ -489,6 +499,7 @@ private structure State where
   failure : Option Error
   epoch : Nat
   receiveMode : ReceiveMode
+  senderOnly : Bool
   origin : IO.Ref Unit
   nextDelivery : Nat
   peerRoutes : List PeerRoute
@@ -732,11 +743,15 @@ private def flowOctets (_st : State) (fields : List Value) : Except Error Octets
   | .ok octets => pure octets
 
 private def receiverHandleOf (st : State) : Except Error Nat :=
-  match SpecAMQP.Client.Link.Link.handleFor st.link receiveLinkName .receiver with
-  | some handle => .ok handle
-  | none =>
-      .error (protocolError internalErrorCondition "illegalState"
-        s!"the receiver link {receiveLinkName} has no local handle to grant credit on")
+  if st.senderOnly then
+    .error (protocolError illegalStateCondition "illegalState"
+      "the connection is sender-only and attaches no receiver link, so the receiver link has no local handle to grant credit on")
+  else
+    match SpecAMQP.Client.Link.Link.handleFor st.link receiveLinkName .receiver with
+    | some handle => .ok handle
+    | none =>
+        .error (protocolError internalErrorCondition "illegalState"
+          s!"the receiver link {receiveLinkName} has no local handle to grant credit on")
 
 private def receiverInitialCredit (st : State) : Nat :=
   match st.receiverCreditWindow with
@@ -744,41 +759,46 @@ private def receiverInitialCredit (st : State) : Nat :=
   | none => linkCreditGrant
 
 private def sendReceiverFlow (st : State) (initialCount : Nat) : Except Error State := do
-  let handle ← receiverHandleOf st
-  let fields := sessionFlowFields st ++
-    [ .uint handle
-    , .uint (initialCount + st.receivedDeliveries)
-    , .uint (receiverInitialCredit st) ]
-  let octets ← flowOctets st fields
-  pure (appendOctets { st with receiverInitialCount := some initialCount } octets)
+  if st.senderOnly then pure st
+  else do
+    let handle ← receiverHandleOf st
+    let fields := sessionFlowFields st ++
+      [ .uint handle
+      , .uint (initialCount + st.receivedDeliveries)
+      , .uint (receiverInitialCredit st) ]
+    let octets ← flowOctets st fields
+    pure (appendOctets { st with receiverInitialCount := some initialCount } octets)
 
 /-- Count one newly settled inbound delivery and, for a configured receiver credit window
 that is not draining, append one replenishing receiver Flow with delivery-count
 `initialCount + receivedDeliveries` and the remaining window credit. Idempotence belongs
 to the callers: a repeated or unknown settlement never reaches this helper. -/
 private def settleReceiverCredit (st : State) : Except Error State := do
-  let settled := { st with receiverSettled := st.receiverSettled + 1 }
-  match settled.receiverCreditWindow with
-  | none => pure settled
-  | some window =>
-      if settled.receiverDraining then pure settled
-      else
-        match settled.receiverInitialCount with
-        | none =>
-            .error (protocolError internalErrorCondition "illegalState"
-              s!"the receiver link {receiveLinkName} has no peer sender attach to replenish credit on")
-        | some initialCount => do
-            let handle ← receiverHandleOf settled
-            let outstanding := settled.receivedDeliveries - settled.receiverSettled
-            let fields := sessionFlowFields settled ++
-              [ .uint handle
-              , .uint (initialCount + settled.receivedDeliveries)
-              , .uint (window - outstanding) ]
-            let octets ← flowOctets settled fields
-            pure (appendOctets settled octets)
+  if st.senderOnly then pure st
+  else do
+    let settled := { st with receiverSettled := st.receiverSettled + 1 }
+    match settled.receiverCreditWindow with
+    | none => pure settled
+    | some window =>
+        if settled.receiverDraining then pure settled
+        else
+          match settled.receiverInitialCount with
+          | none =>
+              .error (protocolError internalErrorCondition "illegalState"
+                s!"the receiver link {receiveLinkName} has no peer sender attach to replenish credit on")
+          | some initialCount => do
+              let handle ← receiverHandleOf settled
+              let outstanding := settled.receivedDeliveries - settled.receiverSettled
+              let fields := sessionFlowFields settled ++
+                [ .uint handle
+                , .uint (initialCount + settled.receivedDeliveries)
+                , .uint (window - outstanding) ]
+              let octets ← flowOctets settled fields
+              pure (appendOctets settled octets)
 
 private def sendReceiverDrain (st : State) : Except Error State := do
-  if st.receiverDraining then pure st
+  if st.senderOnly then pure st
+  else if st.receiverDraining then pure st
   else
     match st.receiverInitialCount with
     | none =>
@@ -830,14 +850,18 @@ private def handleAttach (st : State) (octets : Octets) (body : Value) :
           .error (protocolError framingErrorCondition "malformed"
             "a peer attach accepted by the link engine carries no routable handle")
       | some route =>
-          let st2 := { st1 with peerRoutes := route :: st1.peerRoutes }
-          if route.role == .sender && route.name == receiveLinkName then
-            match route.initialDeliveryCount with
-            | none =>
-                .error (protocolError framingErrorCondition "malformed"
-                  s!"the peer sender attach for {receiveLinkName} carries no initial-delivery-count")
-            | some initialCount => sendReceiverFlow st2 initialCount
-          else .ok st2
+          if st.senderOnly && route.role == .sender && route.name == receiveLinkName then
+            throw (protocolError illegalStateCondition "illegalState"
+              s!"the connection is sender-only and attaches no receiver link, so the peer sender attach for {receiveLinkName} is refused")
+          else do
+            let st2 := { st1 with peerRoutes := route :: st1.peerRoutes }
+            if route.role == .sender && route.name == receiveLinkName then
+              match route.initialDeliveryCount with
+              | none =>
+                  .error (protocolError framingErrorCondition "malformed"
+                    s!"the peer sender attach for {receiveLinkName} carries no initial-delivery-count")
+              | some initialCount => sendReceiverFlow st2 initialCount
+            else .ok st2
 
 private def parseErrorComposite (value : Value) : Option String × Option String :=
   match value with
@@ -985,7 +1009,11 @@ private def handleTransfer (st : State) (frame : SpecAMQP.Spec.Frame.Frame) :
         .error (protocolError framingErrorCondition "malformed"
           "the transfer names no handle")
   match routeOfHandle st handle with
-  | .ok _ => pure ()
+  | .ok _ =>
+      if st.senderOnly then
+        throw (protocolError illegalStateCondition "illegalState"
+          "the connection is sender-only and attaches no receiver link, so an inbound transfer is refused")
+      else pure ()
   | .error failure => throw failure
   let more ← booleanField "transfer" "more" body
   let aborted ← booleanField "transfer" "aborted" body
@@ -1485,9 +1513,12 @@ private def advanceHandshakeOnce (opts : Options) (st : State) :
         match stepLinkRequest st (.attach sendLinkName .sender 0 opts.senderSource opts.senderTarget) with
         | .error e => .error e
         | .ok st1 =>
-            match stepLinkRequest st1 (.attach receiveLinkName .receiver 0 opts.receiverSource opts.receiverTarget) with
-            | .error e => .error e
-            | .ok st2 => .ok ({ st2 with handshake := .awaitReady }, false)
+            if st.senderOnly then
+              .ok ({ st1 with handshake := .awaitReady }, false)
+            else
+              match stepLinkRequest st1 (.attach receiveLinkName .receiver 0 opts.receiverSource opts.receiverTarget) with
+              | .error e => .error e
+              | .ok st2 => .ok ({ st2 with handshake := .awaitReady }, false)
       else .ok (st, false)
   | .awaitReady => .ok (st, false)
 
@@ -1503,9 +1534,12 @@ private def readyForOpen (st : State) : Bool :=
   st.connection.endpoint.state == .opened &&
   SpecAMQP.Client.Session.Session.status st.session == .mapped &&
   (SpecAMQP.Client.Link.Link.handleFor st.link sendLinkName .sender).isSome &&
-  (SpecAMQP.Client.Link.Link.handleFor st.link receiveLinkName .receiver).isSome &&
   st.senderCreditLimit > st.senderDeliveryCount &&
-  st.receiverInitialCount.isSome
+  (if st.senderOnly then
+    (SpecAMQP.Client.Link.Link.handleFor st.link receiveLinkName .receiver).isNone
+  else
+    (SpecAMQP.Client.Link.Link.handleFor st.link receiveLinkName .receiver).isSome &&
+    st.receiverInitialCount.isSome)
 
 private def afterEvent (owner : Owner) : DM Unit := do
   advanceHandshake owner
@@ -1694,7 +1728,7 @@ private def handleClose (owner : Owner)
         if skipTeardown then (stBase, none)
         else attemptState stBase (fun s => stepLinkRequest s (.detach sendLinkName))
       let (stB, eB) :=
-        if skipTeardown then (stA, none)
+        if skipTeardown || st.senderOnly then (stA, none)
         else attemptState stA (fun s => stepLinkRequest s (.detach receiveLinkName))
       let (stC, eC) :=
         if skipTeardown then (stB, none)
@@ -1846,12 +1880,15 @@ private def handleCommand (owner : Owner) : Command → DM Unit
       | some failure => resolveReply owner reply (.error failure)
       | none =>
           if st.phase == .open || st.phase == .draining then
-            match sendReceiverDrain st with
-            | .error e => resolveReply owner reply (.error e)
-            | .ok st1 => do
-                setState owner st1
-                flushAfterEvent owner
-                resolveReply owner reply (.ok ())
+            if st.senderOnly then
+              resolveReply owner reply (.ok ())
+            else
+              match sendReceiverDrain st with
+              | .error e => resolveReply owner reply (.error e)
+              | .ok st1 => do
+                  setState owner st1
+                  flushAfterEvent owner
+                  resolveReply owner reply (.ok ())
           else resolveReply owner reply (.error Error.closed)
   | .accounting reply => do
       let st ← getState owner
@@ -1942,6 +1979,7 @@ private def initialHandshakeState (origin : IO.Ref Unit) (opts : Options)
     failure := none
     epoch := opts.epoch
     receiveMode := opts.receiveMode
+    senderOnly := opts.senderOnly
     origin := origin
     nextDelivery := 0
     peerRoutes := []
@@ -2166,7 +2204,8 @@ def submitSendOutcome (control : Control) (message : Message) :
     LeanIn.Task.EAsync Error SendOutcome :=
   submitOpen control (fun reply => .sendOutcome message reply)
 
-/-- Wait for one message on an auto-settling client. -/
+/-- Wait for one message on an auto-settling client; on a sender-only connection no
+receiver link exists, so the wait stays pending until the connection fails or closes. -/
 def submitReceive (control : Control) : LeanIn.Task.EAsync Error Received := do
   if (controlOf control).mode != .autoSettle then
     throw (protocolError illegalStateCondition "illegalState"
@@ -2174,7 +2213,9 @@ def submitReceive (control : Control) : LeanIn.Task.EAsync Error Received := do
   else pure ()
   submitOpen control (fun reply => .receive reply)
 
-/-- Wait for one unsettled delivery on a deferred-mode client. -/
+/-- Wait for one unsettled delivery on a deferred-mode client; on a sender-only
+connection no receiver link exists, so the wait stays pending until the connection
+fails or closes. -/
 def submitReceiveDeferred (control : Control) : LeanIn.Task.EAsync Error Delivery := do
   if (controlOf control).mode != .deferred then
     throw (protocolError illegalStateCondition "illegalState"
@@ -2203,7 +2244,8 @@ def submitSettlement (control : Control) (delivery : Delivery)
   submitOpen control
     (fun reply => .settle detail.deliveryId detail.deliveryTag detail.epoch decision reply)
 
-/-- Emit the receiver Flow with the AMQP `drain` flag and no new link credit. -/
+/-- Emit the receiver Flow with the AMQP `drain` flag and no new link credit; on a
+sender-only connection it resolves as an idempotent no-op that writes no Flow. -/
 def submitDrainReceiver (control : Control) : LeanIn.Task.EAsync Error Unit :=
   submitOpen control (fun reply => .drainReceiver reply)
 
