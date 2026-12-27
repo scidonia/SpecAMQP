@@ -564,6 +564,38 @@ vectors.
           ]
         }
       ]
+    },
+    {
+      "revision": 12,
+      "source": "#proposal",
+      "reason": "B8 adds a new package contract target whose target and binary the aggregate gate's package block must check; scripts/gate.sh is the shared surface already owned by B7/P0/F1 and no item is in flight.",
+      "changes": [
+        {
+          "item": "B8",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/amqp-leanin/AmqpLeanIn/Publish.lean",
+            "packages/amqp-leanin/AmqpLeanIn/Auth.lean",
+            "packages/amqp-leanin/tests/publish",
+            "packages/amqp-leanin/lakefile.lean",
+            "packages/amqp-leanin/README.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "packages/amqp-leanin/AmqpLeanIn/Publish.lean",
+            "packages/amqp-leanin/AmqpLeanIn/Auth.lean",
+            "packages/amqp-leanin/tests/publish",
+            "packages/amqp-leanin/lakefile.lean",
+            "packages/amqp-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "scripts/gate.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/publish-support",
@@ -1619,7 +1651,8 @@ vectors.
         "packages/amqp-leanin/lakefile.lean",
         "packages/amqp-leanin/README.md",
         "README.md",
-        "AGENTS.md"
+        "AGENTS.md",
+        "scripts/gate.sh"
       ],
       "overlap": "serialize",
       "order": 6,
