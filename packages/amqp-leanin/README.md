@@ -82,14 +82,14 @@ inputs to this package.
 
 The package is not part of the root `lake build`. Its default library sets
 `precompileModules := true`, so it needs the `leanin` shell's native inputs;
-build the library, the echo executable, and the nine loopback contract drivers
+build the library, the echo executable, and the ten loopback contract drivers
 (channel, client, authentication, supervisor, service, addressing, message,
-disposition and sender — ten executables with `amqp-leanin-echo`) from the
-repository root with:
+disposition, sender and publish — eleven executables with `amqp-leanin-echo`)
+from the repository root with:
 
 ```sh
 nix --extra-experimental-features "nix-command flakes" develop --offline --no-update-lock-file .#leanin --command \
-  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-message-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-disposition-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-sender-contract'
+  bash -euc 'cd packages/amqp-leanin && LAKE_NO_CACHE=1 lake build && LAKE_NO_CACHE=1 lake build amqp-leanin-echo && LAKE_NO_CACHE=1 lake build amqp-leanin-channel-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-client-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-auth-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-supervisor-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-service-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-addressing-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-message-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-disposition-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-sender-contract && LAKE_NO_CACHE=1 lake build amqp-leanin-publish-contract'
 ```
 
 The first realisation of the flake needs the network; later shell entries and
@@ -97,11 +97,12 @@ the package build are offline. `amqp-leanin-echo`,
 `amqp-leanin-channel-contract`, `amqp-leanin-client-contract`,
 `amqp-leanin-auth-contract`, `amqp-leanin-supervisor-contract`,
 `amqp-leanin-service-contract`, `amqp-leanin-addressing-contract`,
-`amqp-leanin-message-contract`, `amqp-leanin-disposition-contract` and
-`amqp-leanin-sender-contract` are non-default targets, so `lake build` alone
-builds only the library. The aggregate gate `scripts/gate.sh` runs this package
-block offline in the `leanin` shell: it builds the default library,
-`amqp-leanin-echo` and all nine loopback contract drivers, then checks that each
+`amqp-leanin-message-contract`, `amqp-leanin-disposition-contract`,
+`amqp-leanin-sender-contract` and `amqp-leanin-publish-contract` are non-default
+targets, so `lake build` alone builds only the library. The aggregate gate
+`scripts/gate.sh` runs this package block offline in the `leanin` shell: it
+builds the default library, `amqp-leanin-echo` and all ten loopback contract
+drivers, then checks that each
 target binary exists under `packages/amqp-leanin/.lake/build/bin` and that the
 compiled library artifact `AmqpLeanIn.olean` was produced.
 `scripts/gate.sh --external-only` (also run in the `leanin` shell) runs the
@@ -129,13 +130,14 @@ configurable; it is transient build state.
 
 ## API surface
 
-The package has nine modules: the root `AmqpLeanIn` module holding the loopback
+The package has ten modules: the root `AmqpLeanIn` module holding the loopback
 echo smoke, `AmqpLeanIn.Error` holding the typed failure vocabulary,
 `AmqpLeanIn.Channel` holding the verified TLS byte carrier,
 `AmqpLeanIn.Driver` holding the owner-lane connection machine and the shared
 vocabulary types in namespace `AmqpLeanIn.Client`, `AmqpLeanIn.Client`
 holding the public opaque boundary that re-exports those types and operations,
-`AmqpLeanIn.Auth` holding the SASL PLAIN credential layer,
+`AmqpLeanIn.Auth` holding the SASL PLAIN credential layer and connection-string
+parser, `AmqpLeanIn.Publish` holding the publish message builder,
 `AmqpLeanIn.Supervisor` holding the long-lived owner-lane connection supervisor
 that reconnects client episodes and re-attaches its links,
 `AmqpLeanIn.Service` holding the service configuration vocabulary
@@ -490,6 +492,33 @@ profile selects exact `PLAIN` when it is offered and `none` otherwise, so the
 Service Bus caller route is `Options.sasl := some (AmqpLeanIn.Auth.handlerWith
 SpecAMQP.Client.Profile.ServiceBus.serviceBus)`. `AmqpLeanIn.Auth` has no
 broker-name branch: the supplied profile value alone chooses the mechanism.
+
+`parseConnectionString : String → Except ConnectionStringError Credentials` is
+the pure connection-string rule for a Service Bus SAS policy of the form
+`Endpoint=sb://<namespace>.servicebus.windows.net/;SharedAccessKeyName=<name>;SharedAccessKey=<key>`
+(with an optional single trailing `/` on the endpoint). Segments are split on
+`;` and empty segments are ignored; each non-empty segment splits at its first
+`=`, so further `=` in a value are kept verbatim. The recognized field names are
+case-sensitive: `Endpoint`, `SharedAccessKeyName`, `SharedAccessKey` and an
+optional `EntityPath`, whose value is accepted and ignored. A segment without
+`=`, an unknown field, or a second occurrence of any recognized field
+(including `EntityPath`) is refused. After scanning, the endpoint must be
+`sb://<namespace>.servicebus.windows.net` with an optional single trailing `/`,
+an exact lowercase `sb://` prefix and `.servicebus.windows.net` suffix, and a
+non-empty namespace of ASCII letters, digits and `-`; the key name and key must
+both be present and non-empty. `ConnectionStringError` is a public payload-free
+inductive (`malformedSegment`, `duplicateField`, `unsupportedField`,
+`missingEndpoint`, `invalidEndpoint`, `missingSharedAccessKeyName`,
+`emptySharedAccessKeyName`, `missingSharedAccessKey`, `emptySharedAccessKey`)
+with `Repr`, `BEq`, `DecidableEq` and a `ToString` that returns only the
+constructor label, so no key or connection-string text appears in an error
+value, error rendering or thrown text. On success it returns the opaque
+`Credentials`; the endpoint is validated but not returned, so the caller still
+supplies `openHostname` and `senderTarget`. For a publish-only Service Bus
+connection the caller route is `Options.senderOnly := true` with
+`Options.sasl := some (AmqpLeanIn.Auth.plainHandlerWith
+SpecAMQP.Client.Profile.ServiceBus.serviceBus creds)`, where `creds` comes from
+`parseConnectionString`.
 
 When `Options.sasl` is supplied, the handler runs inline on the connection owner
 lane after the verified TLS handshake and before any AMQP protocol header or
@@ -1227,14 +1256,103 @@ recorded there.
 Limits of the sender-only mode: the contracts are loopback TLS contracts only
 and include no live broker or Service Bus namespace; provider policy and
 routing stay outside `SpecAMQP` and the adapter, and the sender-only mode adds
-no sender settle-mode option, AMQP resume, transaction or CBS support, message
-builder or connection-string parser. The sender-only connection still refuses
+no sender settle-mode option, AMQP resume, transaction or CBS support. The
+publish message builder (`AmqpLeanIn.Publish`) and the connection-string parser
+(`AmqpLeanIn.Auth.parseConnectionString`) are separate modules documented
+above. The sender-only connection still refuses
 a configured `receiverCreditWindow := some 0` at `connect`. A public `receive`
 or `receiveDeferred` on a sender-only client stays pending while healthy and
 resolves only with an existing connection failure or close; on a sender-only
 supervisor it stays pending across reconnects and resolves only with an
 existing terminal failure or close. `drainReceiver` is an idempotent no-op
 writing no Flow.
+
+## Publish message builder
+
+`AmqpLeanIn.Publish` is the publish message builder. `ApplicationPropertyValue`
+is an inductive with constructors `.string (value : String)` and `.ulong
+(value : Nat)` (deriving `Repr`, `BEq` and `DecidableEq`); `PublishMessage`
+carries `messageId : String`, `applicationProperties : List (String ×
+ApplicationPropertyValue) := []` and `body : String`, deriving `Repr`; and
+`buildMessage : PublishMessage → SpecAMQP.Client.Message` is pure and total.
+
+`buildMessage` returns one freeform `SpecAMQP.Client.Message` with its sections
+in wire order, resolving each section descriptor through `descriptorOf` rather
+than writing a descriptor literal:
+
+- `properties` always, described with the `descriptorOf "properties"` value
+  (domain 0, code 115), as an eight-field list in the declared field order
+  `message-id`, `user-id`, `to`, `subject`, `reply-to`, `correlation-id`,
+  `content-type`, `content-encoding`: `[.string messageId, .null, .null, .null,
+  .null, .null, .symbol "application/json", .null]`;
+- `application-properties` only when `applicationProperties` is non-empty,
+  described with the `descriptorOf "application-properties"` value (domain 0,
+  code 116), as a map of string keys and `.string` or `.ulong` values in caller
+  list order (each pair `.string key` with `.string value` or `.ulong value`);
+  no section is emitted for an empty list, and the builder adds no duplicate-key
+  validation (the value codec's duplicate-key refusal remains the only rule);
+- `data` always, described with the `descriptorOf "data"` value (domain 0, code
+  117), as `.binary message.body.toUTF8.data`, the UTF-8 bytes of the body.
+
+Each section is `.described (.ulong (domain * 2^32 + code)) body` from the
+generated descriptor table. Every section stays in its freeform
+`Spec.Codec.Value` form: the builder performs no typed resolution, defaulting,
+reordering or mutation of any section, and the built message round-trips
+through `SpecAMQP.Client.encodeMessage` and `SpecAMQP.Client.decodeMessage`
+with its descriptor values and freeform bodies preserved. `PUB1` pins the
+generated descriptor codes 115, 116 and 117 and the exact section values.
+
+## Publish behavior contracts
+
+`tests/publish/publish-contract.md` states the publish behavior contracts
+PUB1–PUB5, driven through the public `AmqpLeanIn.Publish` builder and the
+`AmqpLeanIn.Auth` connection-string parser, error and PLAIN surfaces, plus
+`AmqpLeanIn.Client.connect`, `sendOutcome` and `close` for the loopback publish
+connections, by the compiled `PublishDriver.lean` caller (Lake target
+`amqp-leanin-publish-contract`, root module `PublishDriver`) and the
+independent Python standard-library loopback TLS peer `peer.py` in its `pub`
+mode, reading fixed certificates read-only from `tests/channel/fixtures/` and
+the AMQP value and frame codec read-only from `tests/client/peer.py`. PUB1 and
+PUB5 are in-process; PUB2–PUB4 drive `peer.py pub` over loopback TLS. Build the
+contract driver and run one scenario from `packages/amqp-leanin/tests/publish`,
+since `peer.py` and the fixture paths are relative to that directory:
+
+```sh
+nix --extra-experimental-features "nix-command flakes" develop --offline \
+  --no-update-lock-file .#leanin --command bash -euc '
+cd packages/amqp-leanin
+LAKE_NO_CACHE=1 lake build
+LAKE_NO_CACHE=1 lake build amqp-leanin-publish-contract
+cd tests/publish
+env -u LD_LIBRARY_PATH -u AMQP_LEANIN_POLICY_NAME -u AMQP_LEANIN_POLICY_KEY \
+  ../../../../lean/.lake/amqp-leanin/build/bin/amqp-leanin-publish-contract PUB1
+'
+```
+
+Use another `PUB1`–`PUB5` identifier for the other scenarios; PUB1 runs
+in-process, and all five run with the policy environment variables unset, as
+shown in `publish-contract.md`. Exit status 0 means the scenario's assertion
+holds (`<ID>: pass`), 1 means its own assertion failed, and 2 means a setup
+failure that never reached the assertion. The scenarios cover: PUB1, the
+publish message shape, descriptor bindings, empty application-properties
+omission and freeform `encodeMessage`/`decodeMessage` round trip; PUB2, a
+connection string without `EntityPath` parsed to credentials, the Service Bus
+PLAIN exchange on a sender-only (`senderOnly := true`) loopback connection, and
+`sendOutcome` resolving `.sent` with no receiver link attach or client receiver
+credit Flow; PUB3, an optional `EntityPath` segment accepted and ignored, with
+its value absent from credentials, the SASL initial response, the AMQP target,
+the outbound message and failure output; PUB4, typed `ConnectionStringError`
+refusals for missing, empty, unsupported, malformed, invalid-endpoint and
+duplicate fields before any byte is written, with no operand echoed in the
+error label; and
+PUB5, redaction of the sentinel key and the full connection string from
+`Credentials`/`ConnectionStringError` `Repr`, `ToString` and error text with
+affirmative detector controls. Every scenario is recorded in
+`publish-contract.md` as new surface at base
+`3ca4e26e5f08f6bd236c23d2b599ae2162d97a3b`, with the base observation
+(absence evidence, equivalent-exposure check and detector-validity control)
+recorded there; the gate builds the `amqp-leanin-publish-contract` target
+binary but does not run the PUB scenarios.
 
 ## RabbitMQ live smoke
 

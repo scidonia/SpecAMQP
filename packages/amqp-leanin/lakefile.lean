@@ -202,6 +202,17 @@ lean_exe «amqp-leanin-sender-contract» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /--
+The publish behavior-contract driver. It lives under `tests/publish` and is a
+separate, non-default target: it links the same native archives as the other
+contract targets, and building or running it is the focused contract check rather
+than part of the library build.
+-/
+lean_exe «amqp-leanin-publish-contract» where
+  root := `PublishDriver
+  srcDir := "tests/publish"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/--
 The RabbitMQ live-smoke driver. It lives under `tests/rabbitmq` and is a separate,
 non-default target: it links the same native archives as the other contract drivers,
 and building or running it is the focused live check rather than part of the library
