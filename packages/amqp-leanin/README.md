@@ -10,17 +10,17 @@ under `lean/Client/`; this package is the runtime boundary beneath it.
 | component | pin |
 |---|---|
 | Lean | `leanprover/lean4:v4.35.0` (`lean-toolchain`) |
-| LeanIn | `scidonia/leanin` `v0.34.1`, commit `8fd028ee28d00368e40c2fcfad1c31258f4ef099` |
+| LeanIn | `scidonia/leanin` `v0.36.0`, commit `02b5feb520ee03e2a33eef7cb38591c84be6e70a` |
 | sc_tls | `scidonia/sc-tls-lean` `v0.9.0`, commit `d6496a88f9a08288b9fb418a40144095175deb86` |
 
 The package's `lakefile.lean` declares every direct dependency as a pinned Git
 requirement with a full 40-hex commit revision and no relative path into
 `lean/.lake`:
 
-- `leanin` — LeanIn v0.34.1 from `https://github.com/scidonia/leanin` at
-  `8fd028ee28d00368e40c2fcfad1c31258f4ef099`;
+- `leanin` — LeanIn v0.36.0 from `https://github.com/scidonia/leanin` at
+  `02b5feb520ee03e2a33eef7cb38591c84be6e70a`;
 - `tls` — sc_tls v0.9.0 from `https://github.com/scidonia/sc-tls-lean` at
-  `d6496a88f9a08288b9fb418a40144095175deb86` (LeanIn v0.34.1 declares no
+  `d6496a88f9a08288b9fb418a40144095175deb86` (LeanIn v0.36.0 declares no
   `sc_tls` requirement, so `tls` is a direct requirement of this package);
 - `specamqp` — this repository's root `lean/` package from
   `https://github.com/scidonia/specamqp` at
@@ -36,12 +36,12 @@ eight inherited dependencies `plausible`, `LeanSearchClient`, `importGraph`,
 `packagesDir: .lake/packages`. It contains no relative path into `lean/.lake`
 or `../../lean` and no `«leanin-core»` entry.
 
-`«leanin-core»` is pinned through LeanIn v0.34.1 itself, not as a direct Git
+`«leanin-core»` is pinned through LeanIn v0.36.0 itself, not as a direct Git
 requirement: it is LeanIn's sibling path package, the `leanin/leanin-core/`
-directory inside the pinned LeanIn v0.34.1 checkout. LeanIn declares it by its
+directory inside the pinned LeanIn v0.36.0 checkout. LeanIn declares it by its
 own relative path requirement (`require «leanin-core» from "leanin-core"`) and
 its committed manifest carries that path entry (`dir: "leanin-core"`). A direct
-`leanin-core` Git requirement is omitted because LeanIn v0.34.1 hardcodes its
+`leanin-core` Git requirement is omitted because LeanIn v0.36.0 hardcodes its
 sibling core build directory as `__dir__/leanin-core/.lake/build`
 (`lakefile.lean:34,50,54`), so a separate top-level Git package would
 materialise `leanin-core` outside the LeanIn checkout and break the
@@ -147,7 +147,7 @@ configured source on its own owner-lane supervisor with bounded handler
 admission on worker carriers.
 
 `AmqpLeanIn.lean` is the package's root module and the echo smoke. It drives
-LeanIn v0.34.1's owner-lane transport: a dedicated listener thread serves one
+LeanIn v0.36.0's owner-lane transport: a dedicated listener thread serves one
 loopback connection with `Runtime.serveGroupCarriers` and echoes
 length-prefixed frames on the connection's `PinnedConn`; a client episode on
 `Runtime.connectPinned` sends one framed payload containing every byte value
@@ -1434,6 +1434,48 @@ This package, the client driver, the authentication layer, the connection
 supervisor and the service host are unproved IO code, separate from the root
 `lake build`, and not part of the specification or covered by the endpoint
 conformance proof.
+
+## Release notes — `amqp-leanin-v0.1.2`
+
+The tag `amqp-leanin-v0.1.2` carries these release notes and the exact Lake
+require stanza an external project pastes into its own `lakefile.lean`:
+
+```lean
+require «amqp-leanin» from git "https://github.com/scidonia/specamqp" @ "amqp-leanin-v0.1.2" / "packages/amqp-leanin"
+```
+
+The Git URL is `https://github.com/scidonia/specamqp` with
+`subDir packages/amqp-leanin` and revision tag `amqp-leanin-v0.1.2`. The package
+is pinned on LeanIn v0.36.0 (commit
+`02b5feb520ee03e2a33eef7cb38591c84be6e70a`), sc_tls v0.9.0 (commit
+`d6496a88f9a08288b9fb418a40144095175deb86`) and Lean 4.35.0
+(`leanprover/lean4:v4.35.0`), and carries the LeanIn v0.36.0 `Pinned.local` /
+`Pinned.withLocal` ambient-local API alongside the sender-only connection
+mode, the publish message builder and the connection-string credential parser.
+Its committed `lake-manifest.json` records the 12 pinned Git entries with full
+revisions and `packagesDir: .lake/packages` and omits the `«leanin-core»` path
+entry, so an external project receives `dir: ".lake/packages/leanin/leanin-core"`
+from LeanIn's own manifest and resolves `«leanin-core»` inside the pinned LeanIn
+checkout; the dependency and offline-closure details are recorded under
+[Pins](#pins) above.
+
+The tag is created by the tagger on acceptance, not by this branch. Its
+proposed annotated tag message is:
+
+```text
+amqp-leanin-v0.1.2
+
+Packaged amqp-leanin Lake dependency on LeanIn v0.36.0, sc_tls v0.9.0
+and Lean 4.35.0, with the sender-only connection mode, the publish
+message builder (AmqpLeanIn.Publish) and the Service Bus connection-string
+credential parser (AmqpLeanIn.Auth.parseConnectionString).
+
+External Lake require stanza:
+
+  require «amqp-leanin» from git "https://github.com/scidonia/specamqp" @ "amqp-leanin-v0.1.2" / "packages/amqp-leanin"
+
+Release notes and the pinned revisions are in packages/amqp-leanin/README.md.
+```
 
 ## Release notes — `amqp-leanin-v0.1.0`
 

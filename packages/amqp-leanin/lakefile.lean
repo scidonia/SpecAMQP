@@ -12,7 +12,7 @@ adapter drives, so elaborating its library compiles those modules from source
 as well.
 
 Every direct dependency is a pinned Git requirement: `leanin` from
-scidonia/leanin at the v0.34.1 release commit, `tls` from scidonia/sc-tls-lean
+scidonia/leanin at the v0.36.0 release commit, `tls` from scidonia/sc-tls-lean
 at v0.9.0, `specamqp` from scidonia/specamqp at the pinned revision in the
 `lean` subdirectory, and `mathlib` from leanprover-community/mathlib4 at the
 pinned revision (required last, so its manifest entry wins over transitive
@@ -21,7 +21,7 @@ package's manifest). LeanIn declares no `sc_tls` requirement, so `tls` is a
 direct requirement of this package alongside `leanin`.
 
 `«leanin-core»` is not a separate direct Git requirement: it is LeanIn's
-sibling package, pinned by the LeanIn v0.34.1 commit and resolved from the
+sibling package, pinned by the LeanIn v0.36.0 commit and resolved from the
 pinned LeanIn checkout through LeanIn's own manifest path requirement. Upstream
 LeanIn hardcodes its sibling core build path as `__dir__/leanin-core`, so a
 separate direct Git require would materialise `leanin-core` outside the LeanIn
@@ -47,7 +47,7 @@ package «amqp-leanin» where
   -- the required packages' shared libraries while Lean emits its C.
   precompileModules := true
 
-require leanin from git "https://github.com/scidonia/leanin" @ "8fd028ee28d00368e40c2fcfad1c31258f4ef099"
+require leanin from git "https://github.com/scidonia/leanin" @ "02b5feb520ee03e2a33eef7cb38591c84be6e70a"
 
 require tls from git "https://github.com/scidonia/sc-tls-lean" @ "d6496a88f9a08288b9fb418a40144095175deb86"
 

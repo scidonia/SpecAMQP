@@ -18,7 +18,7 @@
 #      disabled;
 #   4. a probe module importing the specification's mathlib surface compiles
 #      offline, which is what every later `Spec` module depends on;
-#   5. the packaged `amqp-leanin` dependency pins (LeanIn v0.34.1, sc_tls
+#   5. the packaged `amqp-leanin` dependency pins (LeanIn v0.36.0, sc_tls
 #      v0.9.0, Lean 4.35.0), its committed 12-entry Git manifest without a
 #      `«leanin-core»` entry, the writable materialised closure copy, the
 #      package-local `«leanin-core»` path override and the build directory /
@@ -126,12 +126,12 @@ readonly pkg_lakefile="$pkg_root/lakefile.lean"
 readonly pkg_manifest="$pkg_root/lake-manifest.json"
 readonly pkg_lake="$pkg_root/.lake"
 readonly pkg_packages="$pkg_lake/packages"
-readonly leanin_rev="8fd028ee28d00368e40c2fcfad1c31258f4ef099"
+readonly leanin_rev="02b5feb520ee03e2a33eef7cb38591c84be6e70a"
 readonly sc_tls_rev="d6496a88f9a08288b9fb418a40144095175deb86"
 readonly specamqp_rev="314c92c662ae417261168dbf04cfe7fb7efc0932"
 readonly mathlib_rev="56a005855ea17e0b0958f73ec801ae140b0a1679"
 
-# The flake declares the pinned LeanIn v0.34.1, sc_tls v0.9.0 and Lean 4.35.0
+# The flake declares the pinned LeanIn v0.36.0, sc_tls v0.9.0 and Lean 4.35.0
 # closure; the lockfile records the same upstream revisions.
 leanin_label="$(
   sed -n 's/.*LeanIn runtime package v\([0-9][0-9.]*\).*/\1/p' "$root/flake.nix" | head -1
@@ -164,14 +164,14 @@ flake_lean_version="$(printf '%s\n' "$flake_pins" | sed -n '3p')"
 flake_tarball_version="$(printf '%s\n' "$flake_pins" | sed -n '4p')"
 
 [ "$flake_leanin_url" = "github:scidonia/leanin/$leanin_rev" ] ||
-  die "flake.nix pins LeanIn '$flake_leanin_url' (v${leanin_label:-unknown}); expected v0.34.1 at 'github:scidonia/leanin/$leanin_rev'"
+  die "flake.nix pins LeanIn '$flake_leanin_url' (v${leanin_label:-unknown}); expected v0.36.0 at 'github:scidonia/leanin/$leanin_rev'"
 [ "$flake_sc_tls_url" = "github:scidonia/sc-tls-lean/$sc_tls_rev" ] ||
   die "flake.nix pins sc_tls '$flake_sc_tls_url'; expected v0.9.0 at 'github:scidonia/sc-tls-lean/$sc_tls_rev'"
 [ "$flake_lean_version" = "4.35.0" ] && [ "$flake_tarball_version" = "4.35.0" ] ||
   die "flake.nix pins Lean version '$flake_lean_version' (tarball '$flake_tarball_version'), expected '4.35.0'"
-note "flake pins LeanIn v0.34.1 (${leanin_rev:0:12}), sc_tls v0.9.0 (${sc_tls_rev:0:12}) and Lean 4.35.0"
+note "flake pins LeanIn v0.36.0 (${leanin_rev:0:12}), sc_tls v0.9.0 (${sc_tls_rev:0:12}) and Lean 4.35.0"
 
-python3 - "$root/flake.lock" "$leanin_rev" "$sc_tls_rev" <<'PY' || die "flake.lock does not record the pinned LeanIn v0.34.1 and sc_tls v0.9.0 revisions"
+python3 - "$root/flake.lock" "$leanin_rev" "$sc_tls_rev" <<'PY' || die "flake.lock does not record the pinned LeanIn v0.36.0 and sc_tls v0.9.0 revisions"
 import json, sys
 
 lock_path, leanin_rev, sc_tls_rev = sys.argv[1:4]
@@ -347,7 +347,7 @@ done <<<"$manifest_entries"
 
 readonly leanin_repo="$closure_dir/leanin"
 [ "$(git -C "$leanin_repo" rev-parse HEAD)" = "$leanin_rev" ] ||
-  die "materialised leanin checkout HEAD is $(git -C "$leanin_repo" rev-parse HEAD), expected v0.34.1 at $leanin_rev"
+  die "materialised leanin checkout HEAD is $(git -C "$leanin_repo" rev-parse HEAD), expected v0.36.0 at $leanin_rev"
 [ "$(git -C "$leanin_repo" remote get-url origin)" = "https://github.com/scidonia/leanin" ] ||
   die "materialised leanin checkout origin is $(git -C "$leanin_repo" remote get-url origin), expected 'https://github.com/scidonia/leanin'"
 [ -f "$leanin_repo/leanin-core/lakefile.lean" ] ||
