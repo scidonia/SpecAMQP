@@ -43,10 +43,10 @@
    "type": "git",
    "subDir": null,
    "scope": "",
-   "rev": "8fd028ee28d00368e40c2fcfad1c31258f4ef099",
+   "rev": "02b5feb520ee03e2a33eef7cb38591c84be6e70a",
    "name": "leanin",
    "manifestFile": "lake-manifest.json",
-   "inputRev": "8fd028ee28d00368e40c2fcfad1c31258f4ef099",
+   "inputRev": "02b5feb520ee03e2a33eef7cb38591c84be6e70a",
    "inherited": false,
    "configFile": "lakefile.lean"
   },

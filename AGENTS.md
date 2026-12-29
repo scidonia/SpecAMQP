@@ -60,7 +60,7 @@ proved is the point of that track's record.
   land, the client's state, broker-profile vocabulary and emitters. It imports `lean/Spec/` and
   not the proof tree, is unproved, and is planned and evidenced in `ROADMAP.md`; it is not part
   of the specification and not covered by the endpoint conformance proof.
-- `packages/amqp-leanin/` — the LeanIn adapter package on LeanIn v0.34.1,
+- `packages/amqp-leanin/` — the LeanIn adapter package on LeanIn v0.36.0,
   `sc_tls` v0.9.0 and Lean 4.35.0 (pins in `packages/amqp-leanin/README.md`;
   design record in `RECORD/LeanIn034Reshape.md`): it holds the pinned
   `connectPinned`/`PinnedConn` echo scaffold, the pinned TLS byte carrier over sc_tls
@@ -95,12 +95,12 @@ proved is the point of that track's record.
   `amqp-leanin-servicebus-smoke`) are covered by the authentication contract
   (`tests/auth/`, AUTH9) and the Service Bus smoke contract under
   `tests/servicebus/`. Its `lakefile.lean` requires every dependency from a
-  pinned Git revision — `leanin` (LeanIn v0.34.1), `tls` (sc_tls v0.9.0),
+  pinned Git revision — `leanin` (LeanIn v0.36.0), `tls` (sc_tls v0.9.0),
   `specamqp` (the root `lean/` subdirectory) and `mathlib` last — with no
   relative path into `lean/.lake`; the committed `lake-manifest.json` records
   12 Git entries (`leanin`, `tls`, `specamqp`, `mathlib` and mathlib's eight
   inherited dependencies) and `packagesDir: .lake/packages`. `«leanin-core»` is
-  pinned at LeanIn v0.34.1 as LeanIn's sibling path package inside the pinned
+  pinned at LeanIn v0.36.0 as LeanIn's sibling path package inside the pinned
   LeanIn checkout (`leanin/leanin-core/`); a direct Git require is omitted
   because upstream LeanIn hardcodes `__dir__/leanin-core/.lake/build`, and the
   committed manifest omits the `«leanin-core»` path entry because external Lake

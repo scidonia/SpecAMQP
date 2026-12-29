@@ -58,13 +58,13 @@
       flake = false;
     };
 
-    # The LeanIn runtime package v0.34.1 and the sc_tls session bridge v0.9.0
+    # The LeanIn runtime package v0.36.0 and the sc_tls session bridge v0.9.0
     # (the package requires both directly; LeanIn declares only its sibling
     # leanin-core). These are the upstream release commits; `flake.lock`
     # records them, and the shells materialise the pinned Git closure so the
     # package builds offline.
     leanin = {
-      url = "github:scidonia/leanin/8fd028ee28d00368e40c2fcfad1c31258f4ef099";
+      url = "github:scidonia/leanin/02b5feb520ee03e2a33eef7cb38591c84be6e70a";
       flake = false;
     };
     sc_tls = {
@@ -268,7 +268,7 @@
       # `dirName`: 12 directories (`leanin`, `tls`, `specamqp`, `mathlib` and
       # mathlib's eight inherited dependencies). `«leanin-core»` is not a
       # direct Git requirement of the package: LeanIn's sibling `leanin-core/`
-      # source tree lives inside the pinned `leanin` checkout at v0.34.1, so no
+      # source tree lives inside the pinned `leanin` checkout at v0.36.0, so no
       # separate top-level `leanin-core` directory is materialised. The
       # committed package manifest omits the `«leanin-core»` path entry;
       # external consumers resolve it from LeanIn's own manifest path entry,
@@ -282,11 +282,11 @@
       leaninDependencySources = {
         leanin = pkgs.fetchgit {
           url = "https://github.com/scidonia/leanin";
-          rev = "8fd028ee28d00368e40c2fcfad1c31258f4ef099";
+          rev = "02b5feb520ee03e2a33eef7cb38591c84be6e70a";
           leaveDotGit = true;
           deepClone = false;
           fetchSubmodules = false;
-          hash = "sha256-VhBcv4Vefsj/Yp3kkR9IApXgGHydefFU+5kMinbjT+c=";
+          hash = "sha256-muE0MOZbzSBEkq5ZPkyyT88Wci1Yj5HpWDvuE2wwAqc=";
         };
         scTls = pkgs.fetchgit {
           url = "https://github.com/scidonia/sc-tls-lean";
@@ -425,7 +425,7 @@
         leanin = {
           source = leaninDependencySources.leanin;
           url = "https://github.com/scidonia/leanin";
-          rev = "8fd028ee28d00368e40c2fcfad1c31258f4ef099";
+          rev = "02b5feb520ee03e2a33eef7cb38591c84be6e70a";
         };
         tls = {
           source = leaninDependencySources.scTls;

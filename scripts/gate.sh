@@ -12,7 +12,7 @@
 # `--external-only` runs the external package-route contract instead: an
 # independent Lake project outside the repository requires `«amqp-leanin»` by
 # its documented https URL, `packages/amqp-leanin` subdirectory and
-# `amqp-leanin-v0.1.0` tag through local Git transport, then builds and runs
+# `amqp-leanin-v0.1.2` tag through local Git transport, then builds and runs
 # the sender loopback contract in both fresh-update and consumer-manifest
 # modes. It must be run inside the pinned `leanin` shell.
 set -euo pipefail
@@ -161,7 +161,7 @@ if [ "$external_only" = 1 ]; then
     ext_fail "cannot import snapshot commit $snapshot_commit into the local mirror"
   git -C "$external_mirror" symbolic-ref HEAD refs/heads/b7-external-snapshot ||
     ext_fail "cannot set the mirror HEAD"
-  git -C "$external_mirror" update-ref refs/tags/amqp-leanin-v0.1.0 "$snapshot_commit" ||
+  git -C "$external_mirror" update-ref refs/tags/amqp-leanin-v0.1.2 "$snapshot_commit" ||
     ext_fail "cannot tag snapshot commit in the local mirror"
   git -C "$external_mirror" cat-file -e \
     '314c92c662ae417261168dbf04cfe7fb7efc0932^{commit}' 2>/dev/null ||
@@ -170,9 +170,9 @@ if [ "$external_only" = 1 ]; then
   git -C "$external_mirror" update-ref refs/tags/pin-specamqp \
     314c92c662ae417261168dbf04cfe7fb7efc0932 ||
     ext_fail "cannot expose the pinned specamqp commit in the local mirror"
-  [ "$(git -C "$external_mirror" rev-parse --verify 'refs/tags/amqp-leanin-v0.1.0^{commit}')" = "$snapshot_commit" ] ||
-    ext_fail "mirror tag amqp-leanin-v0.1.0 does not resolve to snapshot commit $snapshot_commit"
-  printf 'external: mirror tag amqp-leanin-v0.1.0 -> %s\n' "$snapshot_commit"
+  [ "$(git -C "$external_mirror" rev-parse --verify 'refs/tags/amqp-leanin-v0.1.2^{commit}')" = "$snapshot_commit" ] ||
+    ext_fail "mirror tag amqp-leanin-v0.1.2 does not resolve to snapshot commit $snapshot_commit"
+  printf 'external: mirror tag amqp-leanin-v0.1.2 -> %s\n' "$snapshot_commit"
 
   check_external_manifest() {
     local label="$1" project="$2" manifest="$3"
@@ -183,7 +183,7 @@ label, project, manifest_path, snapshot_commit, repo_root = sys.argv[1:6]
 raw = open(manifest_path, encoding="utf-8").read()
 manifest = json.loads(raw)
 expected = {
-    "leanin": ("https://github.com/scidonia/leanin", "8fd028ee28d00368e40c2fcfad1c31258f4ef099", None),
+    "leanin": ("https://github.com/scidonia/leanin", "02b5feb520ee03e2a33eef7cb38591c84be6e70a", None),
     "tls": ("https://github.com/scidonia/sc-tls-lean", "d6496a88f9a08288b9fb418a40144095175deb86", None),
     "specamqp": ("https://github.com/scidonia/specamqp", "314c92c662ae417261168dbf04cfe7fb7efc0932", "lean"),
     "mathlib": ("https://github.com/leanprover-community/mathlib4", "56a005855ea17e0b0958f73ec801ae140b0a1679", None),
@@ -217,8 +217,8 @@ else:
         problems.append(f"«amqp-leanin» subDir {amqp.get('subDir')!r}, expected 'packages/amqp-leanin'")
     if amqp.get("rev") != snapshot_commit:
         problems.append(f"«amqp-leanin» rev {amqp.get('rev')!r}, expected snapshot commit {snapshot_commit!r}")
-    if amqp.get("inputRev") != "amqp-leanin-v0.1.0":
-        problems.append(f"«amqp-leanin» inputRev {amqp.get('inputRev')!r}, expected 'amqp-leanin-v0.1.0'")
+    if amqp.get("inputRev") != "amqp-leanin-v0.1.2":
+        problems.append(f"«amqp-leanin» inputRev {amqp.get('inputRev')!r}, expected 'amqp-leanin-v0.1.2'")
 for name, (url, rev, subdir) in expected.items():
     entry = git_entries.get(name)
     if entry is None:
@@ -307,7 +307,7 @@ open Lake DSL
 package «external-probe» where
   fixedToolchain := true
 
-require «amqp-leanin» from git "https://github.com/scidonia/specamqp" @ "amqp-leanin-v0.1.0" / "packages/amqp-leanin"
+require «amqp-leanin» from git "https://github.com/scidonia/specamqp" @ "amqp-leanin-v0.1.2" / "packages/amqp-leanin"
 
 @[default_target] lean_lib ExternalProbe
 LAKEFILE
